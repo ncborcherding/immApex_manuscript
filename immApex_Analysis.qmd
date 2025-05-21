@@ -27,13 +27,37 @@ library(dplyr)
 ## Data Import & Processing
 
 ```{r}
-repertoire.files <- list.files("./data/Sanders_IA_2024/tsvs") 
+# Defining directories and setting up path ########################
+data_dir <- "./data/Sanders_IA_2024/tsvs"
+repertoire.files <- list.files(data_dir) 
+repertoire.files <- repertoire.files[-grep("Urine", 
+                      repertoire.files)] #remove urine samples
+file_paths <- file.path(data_dir, repertoire.files)
 
-# Filter out urine samples
-repertoire.files <- repertoire.files[-grep("Urine", repertoire.files)]
 
-# Make meta data file
 
-# Load sequences
+# Make meta data file ###########################################
+
+# Load sequences ##################################################
+
+# Define a function to clean and process each file
+process_repertoire_file <- function(path) {
+  read_delim(path, delim = "\t", skip = 22, show_col_types = FALSE) %>%
+    filter(sequenceStatus == "In", 
+           locus == "TCRB") %>% #Filter for inframe and TCRB seq
+    mutate(
+      vGeneName = if_else(vGeneName == "", 
+                          vGeneNameTies, vGeneName),
+      dGeneName = if_else(dGeneName == "", 
+                          dGeneNameTies, dGeneName),
+      jGeneName = if_else(jGeneName == "", 
+                          jGeneNameTies, jGeneName)
+    ) %>%
+    select(nucleotide, aminoAcid, vGeneName, dGeneName, jGeneName,
+           copy, copyNormalized, count)
+}
+
+# Apply function to all files
+repertoire.list <- map(file_paths, process_repertoire_file)
 
 ```
