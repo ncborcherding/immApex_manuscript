@@ -22,6 +22,7 @@ knitr::opts_chunk$set(echo = TRUE,
                       tidy = FALSE)
 
 library(dplyr)
+source("./R/utils.R")
 ```
 
 ## Data Import & Processing
@@ -34,30 +35,31 @@ repertoire.files <- repertoire.files[-grep("Urine",
                       repertoire.files)] #remove urine samples
 file_paths <- file.path(data_dir, repertoire.files)
 
+# Make meta data file #############################################
+meta_df <- tibble(file_name = repertoire.files) %>%
+  mutate(base = str_remove(file_name, ".tsv.gz")) %>% #getting base name
+  mutate(
+    sample_id = str_extract(base, "^[0-9]{2}R|^R[0-9]{2}"),
+    assay     = if_else(str_detect(base, "DRTC"), "DRTCs", "TCRB")) %>%
+  mutate(
+    cell_subset = if_else(assay == "DRTCs",
+                          str_extract(base, "CD4|CD8"),
+                          "All"),
+    tissue = case_when(
+      assay == "DRTCs" ~ "PBMC",
+      TRUE ~ toupper(str_extract(base,"Kidney|PBMC|kidney"))),
+    timepoint_label = case_when(
+      assay == "DRTCs" ~ "PreTx",
+      TRUE  ~ str_extract(base,
+                         "(00?PreTx|PreTx|[0-9]{1,2}-Month|[0-9]{1,2}-month|[0-9]{1,2}M)"))) %>%
+  mutate(
+    timepoint_months = to_months(timepoint_label)) %>%
+  select(file_name, sample_id, tissue, cell_subset,
+         assay, timepoint_label, timepoint_months) %>%
+  arrange(sample_id, tissue, timepoint_months, cell_subset)
 
-
-# Make meta data file ###########################################
 
 # Load sequences ##################################################
-
-# Define a function to clean and process each file
-process_repertoire_file <- function(path) {
-  read_delim(path, delim = "\t", skip = 22, show_col_types = FALSE) %>%
-    filter(sequenceStatus == "In", 
-           locus == "TCRB") %>% #Filter for inframe and TCRB seq
-    mutate(
-      vGeneName = if_else(vGeneName == "", 
-                          vGeneNameTies, vGeneName),
-      dGeneName = if_else(dGeneName == "", 
-                          dGeneNameTies, dGeneName),
-      jGeneName = if_else(jGeneName == "", 
-                          jGeneNameTies, jGeneName)
-    ) %>%
-    select(nucleotide, aminoAcid, vGeneName, dGeneName, jGeneName,
-           copy, copyNormalized, count)
-}
-
-# Apply function to all files
 repertoire.list <- map(file_paths, process_repertoire_file)
 
 ```
