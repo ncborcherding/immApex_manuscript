@@ -1,0 +1,39 @@
+---
+title: "Pooled Negative Sample Validation"
+author: "Nick Borcherding"
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+format:
+  pdf:
+    pdf-engine: xelatex
+    keep-tex: true
+    toc: true
+    number-sections: true
+    fig-cap-location: top
+    include-in-header: header.tex  
+    geometry: margin=1in
+    fontsize: 11pt
+editor: visual
+---
+
+```{r include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, 
+                      message = FALSE, 
+                      warning = FALSE, 
+                      tidy = FALSE)
+
+library(dplyr)
+```
+
+## Data Import & Processing
+
+```{r}
+repertoire.files <- list.files("./data/Sanders_IA_2024/tsvs") 
+
+# Filter out urine samples
+repertoire.files <- repertoire.files[-grep("Urine", repertoire.files)]
+
+# Make meta data file
+
+# Load sequences
+
+```
