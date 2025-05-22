@@ -58,8 +58,11 @@ meta_df <- tibble(file_name = repertoire.files) %>%
          assay, timepoint_label, timepoint_months) %>%
   arrange(sample_id, tissue, timepoint_months, cell_subset)
 
+saveRDS(meta_df, "output/ProcessedData/Overall_MetaData.rds")
+
 
 # Load sequences ##################################################
 repertoire.list <- map(file_paths, process_repertoire_file)
 
+saveRDS(repertoire.list, "output/ProcessedData/Overall_RepertoireList.rds")
 ```
