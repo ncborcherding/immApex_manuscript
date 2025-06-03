@@ -109,6 +109,7 @@ hill_funs <- set_names(map(qs, hill_q), paste0("q", qs))
 
 # Examining PBMC ##################################################
 pbmc.list <- repertoire.list[pbmc.idx]
+pbmc.list <- pbmc.list[-which(as.numeric(unlist(lapply(pbmc.list, nrow))) < 1000)]
 pbmc.hill_long <- imap_dfr(
   hill_funs,
   ~ bootstrap_diversity(pbmc.list,
@@ -120,6 +121,7 @@ saveRDS(pbmc.hill_long, "output/ProcessedData/PBMC_Diversity.rds")
 
 # Examining Kidney ###############################################
 kidney.list <- repertoire.list[kidney.idx]
+kidney.list <- kidney.list[-which(as.numeric(unlist(lapply(kidney.list, nrow))) < 500)]
 kidney.hill_long <- imap_dfr(
   hill_funs,
   ~ bootstrap_diversity(kidney.list,
@@ -131,6 +133,7 @@ saveRDS(kidney.hill_long, "output/ProcessedData/KIDNEY_Diversity.rds")
 
 # Examining DRTC ################################################
 DRTC.list <- repertoire.list[DRTC.idx]
+DRTC.list <- DRTC.list[-which(as.numeric(unlist(lapply(DRTC.list, nrow))) < 500)]
 DRTC.hill_long <- imap_dfr(
   hill_funs,
   ~ bootstrap_diversity(DRTC.list,
