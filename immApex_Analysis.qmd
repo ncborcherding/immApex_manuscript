@@ -29,6 +29,7 @@ library(rlang)
 library(viridis)
 library(ggpubr)
 library(rstatix)
+library(lme4)
 source("./R/utils.R")
 source("./R/bootstrap_diversity.R")
 source("~/Documents/GitHub/ImmApex/R/Diversity.R")
@@ -55,7 +56,7 @@ meta_df <- tibble(file_name = repertoire.files) %>%
   select(file_name, sample_id, cell_subset, assay) %>%
   arrange(sample_id, assay, cell_subset)
 
-#  2. Parse Manuscript Sample Tags ---------------------------------
+# Parse Manuscript Sample Tags ---------------------------------
 manuscript_meta <- read.delim("data/Sanders_IA_2024/Sanders_IA_2024_sample_overview.tsv")
 manuscript_tags <- str_split(manuscript_meta$sample_tags, "\\|", simplify = TRUE)[, 2:5]
 
@@ -66,7 +67,7 @@ manuscript_tags <- as.data.frame(apply(manuscript_tags, 2, function(x) {
 colnames(manuscript_tags) <- c("timePoint", "tissue", "status", "induction")
 manuscript_tags$file_name <- paste0(manuscript_meta$sample_name, ".tsv.gz")
 
-#  3. Merge Meta Info & Fix PreTx ---------------------------------
+#  Merge Meta Info & Fix PreTx ---------------------------------
 meta_df <- meta_df %>%
   left_join(manuscript_tags) %>%
   mutate(
@@ -80,6 +81,16 @@ meta_df <- meta_df %>%
     )
   )
 
+# Parse Supplemental Table 2 -----------------------------------
+supplemental_meta <- readxl::read_xlsx("data/Sanders_IA_2024/SupplementalTable2.xlsx")
+colnames(supplemental_meta) <- janitor::make_clean_names(colnames(supplemental_meta))
+colnames(supplemental_meta)[1] <- "sample_id"
+
+supplemental_meta <- supplemental_meta %>%
+  select(!primary_induction) %>%
+  mutate(hla_mismatch = as.numeric(str_extract(hla_mismatch, "\\d+")))
+meta_df <- meta_df %>%
+            left_join(supplemental_meta)
 saveRDS(meta_df, "output/ProcessedData/Overall_MetaData.rds")
 
 
@@ -88,6 +99,14 @@ repertoire.list <- map(file_paths, process_repertoire_file)
 names(repertoire.list) <- repertoire.files
 
 saveRDS(repertoire.list, "output/ProcessedData/Overall_RepertoireList.rds")
+```
+
+## Making a universal Count
+
+```{r}
+meta_df <- readRDS("output/ProcessedData/Overall_MetaData.rds")
+repertoire.list <- readRDS("output/ProcessedData/Overall_RepertoireList.rds")
+repertoire.df <- bind_rows(repertoire.list, .id = "file")
 ```
 
 # Examining the Diversity in Repertoires
@@ -156,6 +175,12 @@ saveRDS(DRTC.hill_long, "output/ProcessedData/DRTC_Diversity.rds")
 ```{r}
 pbmc.hill_long <- readRDS("output/ProcessedData/PBMC_Diversity.rds")
 pbmc.hill_long <- merge(pbmc.hill_long, meta_df, by = 1)
+
+pbmc.hill_long %>%
+  filter(time_numeric %in% c(0,3,6,12)) %>%
+  filter(!is.na(hla_mismatch)) %>%
+ggplot(aes(x = as.factor(hla_mismatch), y = median)) + 
+  geom_point(aes(color = status)) 
 
 plot_diversity_ribbon(pbmc.hill_long,
                       hill_order = "q0",
@@ -249,4 +274,60 @@ plot_diversity_ribbon(kidney.hill_long,
                       x_var = "time_numeric",
                       time_keep  = c(0, 3, 6, 12), 
                       facet_by = "status")
+```
+
+```{r}
+d0 <- pbmc.hill_long |>
+  filter(hill_order == "q2") |>            # inverse-Simpson is popular
+  select(sample_id, status,                # outcome
+         mean_div   = mean,                # predictor 1
+         induction, hla_mismatch,
+         pra_class_i, pra_class_ii, age,   # predictors 2-6
+         time_numeric) |>                  # useful for plotting later
+  mutate(
+    status = factor(status),               # ensure categorical
+    induction = factor(induction),
+    sample_id = factor(sample_id)          # for random effects
+  ) |> 
+  arrange(sample_id, time_numeric)
+
+d0$status[d0$status == "Borderline"] <- "Reject"
+d0$status <- factor(d0$status, levels = c("Stable", "Reject"))
+d0$status <- relevel(d0$status, ref = "Stable")
+d0 <- d0 %>%
+  dplyr::filter(!is.na(status)) %>%
+  dplyr::filter(time_numeric %in% c(0,3,6,12))
+
+d0 <- d0 %>%
+  mutate(across(c(mean_div, hla_mismatch, pra_class_i, pra_class_ii, age, time_numeric),
+                ~ scale(.x, scale = FALSE)))  # centre but don’t scale
+
+m1c <- glmer(status ~ mean_div + hla_mismatch + time_numeric +
+                       pra_class_i + pra_class_ii + age +
+                       (1 | sample_id),
+             data = d0,
+             family = binomial)
+
+summary(m1c)             # Wald p-values & ORs
+car::Anova(m1, type = 3) # likelihood-ratio tests if you prefer
+```
+
+```{r}
+coef_df <- broom.mixed::tidy(m1, effects = "fixed", conf.int = TRUE) |>
+  mutate(term = recode(term,
+                       mean_div     = "Diversity (q2)",
+                       hla_mismatch = "HLA mismatch",
+                       pra_class_i  = "PRA class I",
+                       pra_class_ii = "PRA class II",
+                       age          = "Recipient age"))
+
+ggplot(coef_df, aes(x = term, y = exp(estimate))) +
+  geom_pointrange(aes(ymin = exp(conf.low), ymax = exp(conf.high))) +
+  geom_hline(yintercept = 1, linetype = 2) +
+  coord_flip() +
+  scale_y_log10() +
+  labs(y = "Odds ratio (reject vs stable)",
+       x = NULL,
+       title = "Predictors of graft status")
+
 ```
