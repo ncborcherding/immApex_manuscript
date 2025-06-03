@@ -22,7 +22,11 @@ knitr::opts_chunk$set(echo = TRUE,
                       tidy = FALSE)
 
 library(dplyr)
+library(stringr)
+library(purrr)
+library(readr)
 source("./R/utils.R")
+source("~/Documents/GitHub/ImmApex/R/Diversity.R")
 ```
 
 ## Data Import & Processing
@@ -37,32 +41,48 @@ file_paths <- file.path(data_dir, repertoire.files)
 
 # Make meta data file #############################################
 meta_df <- tibble(file_name = repertoire.files) %>%
-  mutate(base = str_remove(file_name, ".tsv.gz")) %>% #getting base name
   mutate(
-    sample_id = str_extract(base, "^[0-9]{2}R|^R[0-9]{2}"),
-    assay     = if_else(str_detect(base, "DRTC"), "DRTCs", "TCRB")) %>%
+    base        = str_remove(file_name, ".tsv.gz"),                                # Strip extension
+    sample_id   = str_extract(base, "^[0-9]{2}R|^R[0-9]{2}"),                      # Sample ID
+    assay       = if_else(str_detect(base, "DRTC"), "DRTCs", "TCRB"),             # Assay type
+    cell_subset = if_else(assay == "DRTCs", str_extract(base, "CD4|CD8"), "All")  # Subset if DRTC
+  ) %>%
+  select(file_name, sample_id, cell_subset, assay) %>%
+  arrange(sample_id, assay, cell_subset)
+
+#  2. Parse Manuscript Sample Tags ---------------------------------
+manuscript_meta <- read.delim("data/Sanders_IA_2024/Sanders_IA_2024_sample_overview.tsv")
+manuscript_tags <- str_split(manuscript_meta$sample_tags, "\\|", simplify = TRUE)[, 2:5]
+
+# Clean values by removing the 'key:' part
+manuscript_tags <- as.data.frame(apply(manuscript_tags, 2, function(x) {
+  str_split(x, ":", simplify = TRUE)[, 2]
+}))
+colnames(manuscript_tags) <- c("timePoint", "tissue", "status", "induction")
+manuscript_tags$file_name <- paste0(manuscript_meta$sample_name, ".tsv.gz")
+
+#  3. Merge Meta Info & Fix PreTx ---------------------------------
+meta_df <- meta_df %>%
+  left_join(manuscript_tags) %>%
   mutate(
-    cell_subset = if_else(assay == "DRTCs",
-                          str_extract(base, "CD4|CD8"),
-                          "All"),
-    tissue = case_when(
-      assay == "DRTCs" ~ "PBMC",
-      TRUE ~ toupper(str_extract(base,"Kidney|PBMC|kidney"))),
-    timepoint_label = case_when(
-      assay == "DRTCs" ~ "PreTx",
-      TRUE  ~ str_extract(base,
-                         "(00?PreTx|PreTx|[0-9]{1,2}-Month|[0-9]{1,2}-month|[0-9]{1,2}M)"))) %>%
-  mutate(
-    timepoint_months = to_months(timepoint_label)) %>%
-  select(file_name, sample_id, tissue, cell_subset,
-         assay, timepoint_label, timepoint_months) %>%
-  arrange(sample_id, tissue, timepoint_months, cell_subset)
+    timePoint = if_else(timePoint %in% c("CD4", "CD8"), "PreTx", timePoint),      # Fix mislabeled PreTx
+    time_numeric = case_when(                                                      # Convert to numeric months
+      str_detect(timePoint, "PreTx") ~ 0,
+      str_detect(timePoint, "day")   ~ as.numeric(str_extract(timePoint, "[\\d\\.]+")) / 30.44,
+      str_detect(timePoint, "Week")  ~ as.numeric(str_extract(timePoint, "[\\d\\.]+")) / 4.348,
+      str_detect(timePoint, "Month") ~ as.numeric(str_extract(timePoint, "[\\d\\.]+")),
+      TRUE                           ~ NA_real_
+    )
+  )
 
 saveRDS(meta_df, "output/ProcessedData/Overall_MetaData.rds")
 
 
 # Load sequences ##################################################
 repertoire.list <- map(file_paths, process_repertoire_file)
+names(repertoire.list) <- repertoire.files
 
 saveRDS(repertoire.list, "output/ProcessedData/Overall_RepertoireList.rds")
 ```
+
+Examining the Diversity in Repertoires
