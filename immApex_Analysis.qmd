@@ -25,12 +25,16 @@ library(dplyr)
 library(stringr)
 library(purrr)
 library(readr)
+library(rlang)
+library(viridis)
+library(ggpubr)
+library(rstatix)
 source("./R/utils.R")
 source("./R/bootstrap_diversity.R")
 source("~/Documents/GitHub/ImmApex/R/Diversity.R")
 ```
 
-## Data Import & Processing
+# Data Import & Processing
 
 ```{r}
 # Defining directories and setting up path ########################
@@ -86,7 +90,7 @@ names(repertoire.list) <- repertoire.files
 saveRDS(repertoire.list, "output/ProcessedData/Overall_RepertoireList.rds")
 ```
 
-Examining the Diversity in Repertoires
+# Examining the Diversity in Repertoires
 
 Here we are using Hill numbers:
 
@@ -143,4 +147,106 @@ DRTC.hill_long <- imap_dfr(
 )
 saveRDS(DRTC.hill_long, "output/ProcessedData/DRTC_Diversity.rds")
 
+```
+
+## Plotting Diversity Measures
+
+### Peripheral Blood Dynamics
+
+```{r}
+pbmc.hill_long <- readRDS("output/ProcessedData/PBMC_Diversity.rds")
+pbmc.hill_long <- merge(pbmc.hill_long, meta_df, by = 1)
+
+plot_diversity_ribbon(pbmc.hill_long,
+                      hill_order = "q0",
+                      group_var  = "status",
+                      x_var = "time_numeric",
+                      time_keep  = c(0, 3, 6, 12), 
+                      facet_by = "induction")
+
+plot_diversity_ribbon(pbmc.hill_long,
+                      hill_order = "q1",
+                      group_var  = "status",
+                      x_var = "time_numeric",
+                      time_keep  = c(0, 3, 6, 12), 
+                      facet_by = "induction")
+
+plot_diversity_ribbon(pbmc.hill_long,
+                      hill_order = "q0",
+                      group_var  = "status",
+                      x_var = "time_numeric",
+                      time_keep  = c(0, 3, 6, 12), 
+                      facet_by = "induction")
+
+
+plot_diversity_ribbon(pbmc.hill_long,
+                      hill_order = "q0",
+                      group_var  = "induction",
+                      x_var = "time_numeric",
+                      time_keep  = c(0, 3, 6, 12), 
+                      facet_by = "status")
+
+plot_diversity_ribbon(pbmc.hill_long,
+                      hill_order = "q1",
+                      group_var  = "induction",
+                      x_var = "time_numeric",
+                      time_keep  = c(0, 3, 6, 12), 
+                      facet_by = "status")
+
+plot_diversity_ribbon(pbmc.hill_long,
+                      hill_order = "q0",
+                      group_var  = "induction",
+                      x_var = "time_numeric",
+                      time_keep  = c(0, 3, 6, 12), 
+                      facet_by = "status")
+```
+
+### Kidney Dynamics
+
+```{r}
+kidney.hill_long <- readRDS("output/ProcessedData/KIDNEY_Diversity.rds")
+kidney.hill_long <- merge(kidney.hill_long, meta_df, by = 1)
+
+plot_diversity_ribbon(kidney.hill_long,
+                      hill_order = "q0",
+                      group_var  = "status",
+                      x_var = "time_numeric",
+                      time_keep  = c(0, 3, 6, 12), 
+                      facet_by = "induction")
+
+plot_diversity_ribbon(kidney.hill_long,
+                      hill_order = "q1",
+                      group_var  = "status",
+                      x_var = "time_numeric",
+                      time_keep  = c(0, 3, 6, 12), 
+                      facet_by = "induction")
+
+plot_diversity_ribbon(kidney.hill_long,
+                      hill_order = "q0",
+                      group_var  = "status",
+                      x_var = "time_numeric",
+                      time_keep  = c(0, 3, 6, 12), 
+                      facet_by = "induction")
+
+
+plot_diversity_ribbon(kidney.hill_long,
+                      hill_order = "q0",
+                      group_var  = "induction",
+                      x_var = "time_numeric",
+                      time_keep  = c(0, 3, 6, 12), 
+                      facet_by = "status")
+
+plot_diversity_ribbon(kidney.hill_long,
+                      hill_order = "q1",
+                      group_var  = "induction",
+                      x_var = "time_numeric",
+                      time_keep  = c(0, 3, 6, 12), 
+                      facet_by = "status")
+
+plot_diversity_ribbon(kidney.hill_long,
+                      hill_order = "q0",
+                      group_var  = "induction",
+                      x_var = "time_numeric",
+                      time_keep  = c(0, 3, 6, 12), 
+                      facet_by = "status")
 ```
