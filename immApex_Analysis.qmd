@@ -33,6 +33,7 @@ library(lme4)
 source("./R/utils.R")
 source("./R/bootstrap_diversity.R")
 source("~/Documents/GitHub/ImmApex/R/Diversity.R")
+source("~/Documents/GitHub/ImmApex/R/utils.R")
 ```
 
 # Data Import & Processing
@@ -107,6 +108,8 @@ saveRDS(repertoire.list, "output/ProcessedData/Overall_RepertoireList.rds")
 meta_df <- readRDS("output/ProcessedData/Overall_MetaData.rds")
 repertoire.list <- readRDS("output/ProcessedData/Overall_RepertoireList.rds")
 repertoire.df <- bind_rows(repertoire.list, .id = "file")
+repertoire.df <- formatGenes(repertoire.df, technology = "Adaptive")
+
 ```
 
 # Examining the Diversity in Repertoires
