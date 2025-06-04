@@ -108,7 +108,24 @@ saveRDS(repertoire.list, "output/ProcessedData/Overall_RepertoireList.rds")
 meta_df <- readRDS("output/ProcessedData/Overall_MetaData.rds")
 repertoire.list <- readRDS("output/ProcessedData/Overall_RepertoireList.rds")
 repertoire.df <- bind_rows(repertoire.list, .id = "file")
-repertoire.df <- formatGenes(repertoire.df, technology = "Adaptive")
+
+colnames(meta_df)[1] <- "file"
+repertoire.df <- repertoire.df %>% left_join(meta_df)
+
+repertoire_collapsed <- repertoire.df %>% 
+  group_by(aminoAcid, v, j) %>%                     
+  summarise(
+    count            = sum(count,            na.rm = TRUE),
+    copy             = sum(copy,             na.rm = TRUE),
+    copyNormalized   = sum(copyNormalized,   na.rm = TRUE),
+    across(
+      c(sample_id, cell_subset, timePoint, tissue, status, assay,
+        induction, etiology_of_renal_disease, prior_transplant, hla_mismatch),
+      collapse_unique
+    ),
+    n_group = n(),                                  
+    .groups = "drop"
+  )
 
 ```
 

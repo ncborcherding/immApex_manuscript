@@ -44,3 +44,8 @@ process_repertoire_file <- function(path) {
     filter(nchar(aminoAcid) >= 5 & nchar(aminoAcid) <= 30) %>%
     select(nucleotide, aminoAcid, v, j, copy, copyNormalized, count)
 }
+
+collapse_unique <- function(x) {
+  out <- sort(unique(na.omit(x)))
+  paste(out, collapse = ", ")
+}
