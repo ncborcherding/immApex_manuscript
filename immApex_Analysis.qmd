@@ -122,7 +122,7 @@ clone_summary <- repertoire.df %>%
     copyNormalized = sum(copyNormalized, na.rm = TRUE),
     across(
       c(sample_id, cell_subset, timePoint, tissue, status, induction,
-        etiology_renal_disease, prior_transplant, hla_mismatch),
+        etiology_of_renal_disease, prior_transplant, hla_mismatch),
       collapse_unique
     ),
     drtc_present      = any(is_drtc),                                
@@ -137,7 +137,9 @@ clone_summary <- repertoire.df %>%
         TRUE                                                 ~ "Never DRTC"))
 
 
-repertoire_collapsed[repertoire_collapsed == ""] <- NA
+clone_summary[clone_summary == ""] <- NA
+
+saveRDS(clone_summary, "output/ProcessedData/Clone_Summary.rds")
 ```
 
 # Examining the Diversity in Repertoires
