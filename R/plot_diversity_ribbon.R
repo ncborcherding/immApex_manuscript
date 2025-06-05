@@ -5,6 +5,7 @@ plot_diversity_ribbon <- function(data,
                                   x_var        = NULL,
                                   facet_by     = NULL,
                                   time_keep    = NULL,
+                                  levels       = NULL,
                                   n_boot_label = "Median") {
   
   # --- 2. Build the data processing pipeline ---
@@ -57,8 +58,22 @@ plot_diversity_ribbon <- function(data,
   
   # --- 6. Add faceting using the correct ggplot2 syntax ---
   if (!is.null(facet_by)) {
+    
     colnames(d_summary)[grep("is.null", colnames(d_summary))] <- facet_by
-    # facet_wrap or facet_grid is the standard way to facet
+    
+    if (is.null(levels)) {
+      d_summary[[facet_by]] <- factor(d_summary[[facet_by]], 
+                                      levels = sort(unique(d_summary[[facet_by]])))
+    } else {
+      if (all(levels %in% d_summary[[facet_by]])) {
+        d_summary[[facet_by]] <- factor(d_summary[[facet_by]], levels = levels)
+      } else {
+        message("Not all levels are in the facet_by column, ordering alphabetically")
+        d_summary[[facet_by]] <- factor(d_summary[[facet_by]], 
+                                        levels = sort(unique(d_summary[[facet_by]])))
+      }
+    }
+    
     p <- p + facet_wrap(~ d_summary[[facet_by]])
   }
   

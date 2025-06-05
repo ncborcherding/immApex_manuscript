@@ -32,6 +32,7 @@ library(rstatix)
 library(lme4)
 source("./R/utils.R")
 source("./R/bootstrap_diversity.R")
+source("./R/plot_diversity_ribbon.R")
 source("~/Documents/GitHub/ImmApex/R/Diversity.R")
 source("~/Documents/GitHub/ImmApex/R/utils.R")
 ```
@@ -102,7 +103,7 @@ names(repertoire.list) <- repertoire.files
 saveRDS(repertoire.list, "output/ProcessedData/Overall_RepertoireList.rds")
 ```
 
-## Making a universal Count
+## Making a universal count data frame
 
 ```{r}
 meta_df <- readRDS("output/ProcessedData/Overall_MetaData.rds")
@@ -112,32 +113,54 @@ repertoire.df <- bind_rows(repertoire.list, .id = "file")
 colnames(meta_df)[1] <- "file"
 repertoire.df <- repertoire.df %>% left_join(meta_df)
 
-repertoire_collapsed <- repertoire.df %>% 
+clone_summary <- repertoire.flagged %>% 
+  mutate(is_drtc = assay == "DRTCs") %>%
   group_by(aminoAcid, v, j) %>%                     
   summarise(
-    count            = sum(count,            na.rm = TRUE),
-    copy             = sum(copy,             na.rm = TRUE),
-    copyNormalized   = sum(copyNormalized,   na.rm = TRUE),
+    count          = sum(count,          na.rm = TRUE),
+    copy           = sum(copy,           na.rm = TRUE),
+    copyNormalized = sum(copyNormalized, na.rm = TRUE),
     across(
-      c(sample_id, cell_subset, timePoint, tissue, status, assay,
-        induction, etiology_of_renal_disease, prior_transplant, hla_mismatch),
+      c(sample_id, cell_subset, timePoint, tissue, status, induction,
+        etiology_renal_disease, prior_transplant, hla_mismatch),
       collapse_unique
     ),
-    n_group = n(),                                  
-    .groups = "drop"
-  )
+    drtc_present      = any(is_drtc),                                
+    drtc_sample_ids   = collapse_unique(sample_id[is_drtc]),          
+    drtc_n_patients   = n_distinct(sample_id[is_drtc]),               
+    non_drtc_n_patients = n_distinct(sample_id[!is_drtc]),         
+    clone_obs         = n(),                                         
+    .groups = "drop") %>% 
+ mutate(drtc_status = case_when(
+        drtc_present & drtc_n_patients == clone_obs          ~ "DRTC only",
+        drtc_present & drtc_n_patients <  clone_obs          ~ "Mixed",
+        TRUE                                                 ~ "Never DRTC"))
 
+
+repertoire_collapsed[repertoire_collapsed == ""] <- NA
 ```
 
 # Examining the Diversity in Repertoires
 
 Here we are using Hill numbers:
 
--   Observed Richness (hill_q(0))
+-   **Observed Richness (hill_q(0))**: Counts every category equally—rare and common clones contribute the same weight.
 
--   Effective Shannon (hill_q(1))
+    -   *High*: many distinct clones/residues are present (rich repertoire).
 
--   Inverse Simpson (hill_q(2))
+    -   *Low*: repertoire is sparsely populated with unique categories.
+
+-   **Effective Shannon (hill_q(1))** : Weights clones in proportion to their frequency. Rare sequences still matter
+
+    -   *High:* sequences are both numerous and fairly even
+
+    -   *Low*: Either few distinct sequences *or* strong dominance by a small subset
+
+-   **Inverse Simpson (hill_q(2))**: Down-weights rare clones; dominated by the most abundant ones.
+
+    -   *High*: top-abundant clones are not overly dominant
+
+    -   *Low*: repertoire is strongly skewed—just a handful of clones account for most reads/cells.
 
 ```{r}
 # Loading Data ####################################################
@@ -190,111 +213,392 @@ saveRDS(DRTC.hill_long, "output/ProcessedData/DRTC_Diversity.rds")
 
 ## Plotting Diversity Measures
 
-### Peripheral Blood Dynamics
+### Peripheral Blood 
 
 ```{r}
 pbmc.hill_long <- readRDS("output/ProcessedData/PBMC_Diversity.rds")
 pbmc.hill_long <- merge(pbmc.hill_long, meta_df, by = 1)
-
-pbmc.hill_long %>%
-  filter(time_numeric %in% c(0,3,6,12)) %>%
-  filter(!is.na(hla_mismatch)) %>%
-ggplot(aes(x = as.factor(hla_mismatch), y = median)) + 
-  geom_point(aes(color = status)) 
-
-plot_diversity_ribbon(pbmc.hill_long,
-                      hill_order = "q0",
-                      group_var  = "status",
-                      x_var = "time_numeric",
-                      time_keep  = c(0, 3, 6, 12), 
-                      facet_by = "induction")
-
-plot_diversity_ribbon(pbmc.hill_long,
-                      hill_order = "q1",
-                      group_var  = "status",
-                      x_var = "time_numeric",
-                      time_keep  = c(0, 3, 6, 12), 
-                      facet_by = "induction")
-
-plot_diversity_ribbon(pbmc.hill_long,
-                      hill_order = "q0",
-                      group_var  = "status",
-                      x_var = "time_numeric",
-                      time_keep  = c(0, 3, 6, 12), 
-                      facet_by = "induction")
-
-
-plot_diversity_ribbon(pbmc.hill_long,
-                      hill_order = "q0",
-                      group_var  = "induction",
-                      x_var = "time_numeric",
-                      time_keep  = c(0, 3, 6, 12), 
-                      facet_by = "status")
-
-plot_diversity_ribbon(pbmc.hill_long,
-                      hill_order = "q1",
-                      group_var  = "induction",
-                      x_var = "time_numeric",
-                      time_keep  = c(0, 3, 6, 12), 
-                      facet_by = "status")
-
-plot_diversity_ribbon(pbmc.hill_long,
-                      hill_order = "q0",
-                      group_var  = "induction",
-                      x_var = "time_numeric",
-                      time_keep  = c(0, 3, 6, 12), 
-                      facet_by = "status")
 ```
 
-### Kidney Dynamics
+#### Baseline Diversity
+
+```{r}
+# Diversity by Status at T0
+plot_diversity_violin(
+     pbmc.hill_long,
+     hill_order  = "q0",
+     x_var       = "status",
+     levels = c("Stable", "Borderline", "Reject"),
+     filter_var  = "time_numeric",
+     filter_keep = 0,
+     p_method    = "kruskal.test")
+ggsave("output/viz/PBMC_ViolinPlot_q0_byStatus.pdf", height = 3, width = 4)
+
+# Diversity by Status at T0
+plot_diversity_violin(
+     pbmc.hill_long,
+     hill_order  = "q1",
+     x_var       = "status",
+     levels = c("Stable", "Borderline", "Reject"),
+     filter_var  = "time_numeric",
+     filter_keep = 0,
+     p_method    = "kruskal.test")
+ggsave("output/viz/PBMC_ViolinPlot_q1_byStatus.pdf", height = 3, width = 4)
+
+# Diversity by Status at T0
+plot_diversity_violin(
+     pbmc.hill_long,
+     hill_order  = "q2",
+     x_var       = "status",
+     levels = c("Stable", "Borderline", "Reject"),
+     filter_var  = "time_numeric",
+     filter_keep = 0,
+     p_method    = "kruskal.test")
+ggsave("output/viz/PBMC_ViolinPlot_q2_byStatus.pdf", height = 3, width = 4)
+
+# Diversity by Induction at T0
+plot_diversity_violin(
+     pbmc.hill_long,
+     hill_order  = "q0",
+     x_var       = "induction",
+     levels = c("campath", "simulect", "solumedrol"),
+     filter_var  = "time_numeric",
+     filter_keep = 0,
+     p_method    = "kruskal.test")
+ggsave("output/viz/PBMC_ViolinPlot_q0_byInduction.pdf", height = 3, width = 4)
+
+# Diversity by Induction at T0
+plot_diversity_violin(
+     pbmc.hill_long,
+     hill_order  = "q1",
+     x_var       = "induction",
+     levels = c("campath", "simulect", "solumedrol"),
+     filter_var  = "time_numeric",
+     filter_keep = 0,
+     p_method    = "kruskal.test")
+ggsave("output/viz/PBMC_ViolinPlot_q1_byInduction.pdf", height = 3, width = 4)
+
+# Diversity by Induction at T0
+plot_diversity_violin(
+     pbmc.hill_long,
+     hill_order  = "q2",
+     x_var       = "induction",
+     levels = c("campath", "simulect", "solumedrol"),
+     filter_var  = "time_numeric",
+     filter_keep = 0,
+     p_method    = "kruskal.test")
+ggsave("output/viz/PBMC_ViolinPlot_q2_byInduction.pdf", height = 3, width = 4)
+
+# Diversity by Hla Mismatch at T0
+plot_diversity_violin(
+     pbmc.hill_long,
+     hill_order  = "q0",
+     x_var       = "hla_mismatch",
+     levels = c("3", "4", "5", "6"),
+     filter_var  = "time_numeric",
+     filter_keep = 0,
+     p_method    = "kruskal.test")
+ggsave("output/viz/PBMC_ViolinPlot_q0_byHLAMismatch.pdf", height = 3, width = 4)
+
+# Diversity by Hla Mismatch at T0
+plot_diversity_violin(
+     pbmc.hill_long,
+     hill_order  = "q1",
+     x_var       = "hla_mismatch",
+     levels = c("3", "4", "5", "6"),
+     filter_var  = "time_numeric",
+     filter_keep = 0,
+     p_method    = "kruskal.test")
+ggsave("output/viz/PBMC_ViolinPlot_q1_byHLAMismatch.pdf", height = 3, width = 4)
+
+# Diversity by Hla Mismatch at T0
+plot_diversity_violin(
+     pbmc.hill_long,
+     hill_order  = "q2",
+     x_var       = "hla_mismatch",
+     levels = c("3", "4", "5", "6"),
+     filter_var  = "time_numeric",
+     filter_keep = 0,
+     p_method    = "kruskal.test")
+ggsave("output/viz/PBMC_ViolinPlot_q2_byHLAMismatch.pdf", height = 3, width = 4)
+```
+
+#### Diversity Dynamics
+
+```{r}
+plot_diversity_ribbon(pbmc.hill_long,
+                      hill_order = "q0",
+                      group_var  = "status",
+                      x_var = "time_numeric",
+                      time_keep  = c(0, 3, 6, 12), 
+                      facet_by = "induction")
+ggsave("output/viz/PBMC_q0_byStatus_facetInduction.pdf", height = 4, width = 6)
+
+plot_diversity_ribbon(pbmc.hill_long,
+                      hill_order = "q1",
+                      group_var  = "status",
+                      x_var = "time_numeric",
+                      time_keep  = c(0, 3, 6, 12), 
+                      facet_by = "induction")
+ggsave("output/viz/PBMC_q1_byStatus_facetInduction.pdf", height = 4, width = 6)
+
+plot_diversity_ribbon(pbmc.hill_long,
+                      hill_order = "q2",
+                      group_var  = "status",
+                      x_var = "time_numeric",
+                      time_keep  = c(0, 3, 6, 12), 
+                      facet_by = "induction")
+ggsave("output/viz/PBMC_q2_byStatus_facetInduction.pdf", height = 4, width = 6)
+
+
+plot_diversity_ribbon(pbmc.hill_long,
+                      hill_order = "q0",
+                      group_var  = "induction",
+                      x_var = "time_numeric",
+                      time_keep  = c(0, 3, 6, 12), 
+                      facet_by = "status", 
+                      levels = c("Stable", "Borderline", "Reject"))
+ggsave("output/viz/PBMC_q0_byInduction_facetStatus.pdf", height = 4, width = 6)
+
+plot_diversity_ribbon(pbmc.hill_long,
+                      hill_order = "q1",
+                      group_var  = "induction",
+                      x_var = "time_numeric",
+                      time_keep  = c(0, 3, 6, 12), 
+                      facet_by = "status", 
+                      levels = c("Stable", "Borderline", "Reject"))
+ggsave("output/viz/PBMC_q1_byInduction_facetStatus.pdf", height = 4, width = 6)
+
+plot_diversity_ribbon(pbmc.hill_long,
+                      hill_order = "q2",
+                      group_var  = "induction",
+                      x_var = "time_numeric",
+                      time_keep  = c(0, 3, 6, 12), 
+                      facet_by = "status", 
+                      levels = c("Stable", "Borderline", "Reject"))
+ggsave("output/viz/PBMC_q2_byInduction_facetStatus.pdf", height = 4, width = 6)
+
+plot_diversity_ribbon(pbmc.hill_long,
+                      hill_order = "q0",
+                      group_var  = "status",
+                      x_var = "time_numeric",
+                      time_keep  = c(0, 3, 6, 12), 
+                      facet_by = "hla_mismatch")
+ggsave("output/viz/PBMC_q0_byStatus_facetHLA.pdf", height = 4, width = 6)
+
+plot_diversity_ribbon(pbmc.hill_long,
+                      hill_order = "q1",
+                      group_var  = "status",
+                      x_var = "time_numeric",
+                      time_keep  = c(0, 3, 6, 12), 
+                      facet_by = "hla_mismatch")
+ggsave("output/viz/PBMC_q1_byStatus_facetHLA.pdf", height = 4, width = 6)
+
+plot_diversity_ribbon(pbmc.hill_long,
+                      hill_order = "q2",
+                      group_var  = "status",
+                      x_var = "time_numeric",
+                      time_keep  = c(0, 3, 6, 12), 
+                      facet_by = "hla_mismatch")
+ggsave("output/viz/PBMC_q2_byStatus_facetHLA.pdf", height = 4, width = 6)
+```
+
+### Kidney 
 
 ```{r}
 kidney.hill_long <- readRDS("output/ProcessedData/KIDNEY_Diversity.rds")
 kidney.hill_long <- merge(kidney.hill_long, meta_df, by = 1)
-
-plot_diversity_ribbon(kidney.hill_long,
-                      hill_order = "q0",
-                      group_var  = "status",
-                      x_var = "time_numeric",
-                      time_keep  = c(0, 3, 6, 12), 
-                      facet_by = "induction")
-
-plot_diversity_ribbon(kidney.hill_long,
-                      hill_order = "q1",
-                      group_var  = "status",
-                      x_var = "time_numeric",
-                      time_keep  = c(0, 3, 6, 12), 
-                      facet_by = "induction")
-
-plot_diversity_ribbon(kidney.hill_long,
-                      hill_order = "q0",
-                      group_var  = "status",
-                      x_var = "time_numeric",
-                      time_keep  = c(0, 3, 6, 12), 
-                      facet_by = "induction")
-
-
-plot_diversity_ribbon(kidney.hill_long,
-                      hill_order = "q0",
-                      group_var  = "induction",
-                      x_var = "time_numeric",
-                      time_keep  = c(0, 3, 6, 12), 
-                      facet_by = "status")
-
-plot_diversity_ribbon(kidney.hill_long,
-                      hill_order = "q1",
-                      group_var  = "induction",
-                      x_var = "time_numeric",
-                      time_keep  = c(0, 3, 6, 12), 
-                      facet_by = "status")
-
-plot_diversity_ribbon(kidney.hill_long,
-                      hill_order = "q0",
-                      group_var  = "induction",
-                      x_var = "time_numeric",
-                      time_keep  = c(0, 3, 6, 12), 
-                      facet_by = "status")
 ```
+
+#### Baseline Diversity
+
+```{r}
+# Diversity by Status at T0
+plot_diversity_violin(
+     kidney.hill_long,
+     hill_order  = "q0",
+     x_var       = "status",
+     levels = c("Stable", "Borderline", "Reject"),
+     filter_var  = "time_numeric",
+     filter_keep = 0,
+     p_method    = "kruskal.test")
+ggsave("output/viz/kidney_ViolinPlot_q0_byStatus.pdf", height = 3, width = 4)
+
+# Diversity by Status at T0
+plot_diversity_violin(
+     kidney.hill_long,
+     hill_order  = "q1",
+     x_var       = "status",
+     levels = c("Stable", "Borderline", "Reject"),
+     filter_var  = "time_numeric",
+     filter_keep = 0,
+     p_method    = "kruskal.test")
+ggsave("output/viz/kidney_ViolinPlot_q1_byStatus.pdf", height = 3, width = 4)
+
+# Diversity by Status at T0
+plot_diversity_violin(
+     kidney.hill_long,
+     hill_order  = "q2",
+     x_var       = "status",
+     levels = c("Stable", "Borderline", "Reject"),
+     filter_var  = "time_numeric",
+     filter_keep = 0,
+     p_method    = "kruskal.test")
+ggsave("output/viz/kidney_ViolinPlot_q2_byStatus.pdf", height = 3, width = 4)
+
+# Diversity by Induction at T0
+plot_diversity_violin(
+     kidney.hill_long,
+     hill_order  = "q0",
+     x_var       = "induction",
+     levels = c("campath", "simulect", "solumedrol"),
+     filter_var  = "time_numeric",
+     filter_keep = 0,
+     p_method    = "kruskal.test")
+ggsave("output/viz/kidney_ViolinPlot_q0_byInduction.pdf", height = 3, width = 4)
+
+# Diversity by Induction at T0
+plot_diversity_violin(
+     kidney.hill_long,
+     hill_order  = "q1",
+     x_var       = "induction",
+     levels = c("campath", "simulect", "solumedrol"),
+     filter_var  = "time_numeric",
+     filter_keep = 0,
+     p_method    = "kruskal.test")
+ggsave("output/viz/kidney_ViolinPlot_q1_byInduction.pdf", height = 3, width = 4)
+
+# Diversity by Induction at T0
+plot_diversity_violin(
+     kidney.hill_long,
+     hill_order  = "q2",
+     x_var       = "induction",
+     levels = c("campath", "simulect", "solumedrol"),
+     filter_var  = "time_numeric",
+     filter_keep = 0,
+     p_method    = "kruskal.test")
+ggsave("output/viz/kidney_ViolinPlot_q2_byInduction.pdf", height = 3, width = 4)
+
+# Diversity by Hla Mismatch at T0
+plot_diversity_violin(
+     kidney.hill_long,
+     hill_order  = "q0",
+     x_var       = "hla_mismatch",
+     levels = c("3", "4", "5", "6"),
+     filter_var  = "time_numeric",
+     filter_keep = 0,
+     p_method    = "kruskal.test")
+ggsave("output/viz/kidney_ViolinPlot_q0_byHLAMismatch.pdf", height = 3, width = 4)
+
+# Diversity by Hla Mismatch at T0
+plot_diversity_violin(
+     kidney.hill_long,
+     hill_order  = "q1",
+     x_var       = "hla_mismatch",
+     levels = c("3", "4", "5", "6"),
+     filter_var  = "time_numeric",
+     filter_keep = 0,
+     p_method    = "kruskal.test")
+ggsave("output/viz/kidney_ViolinPlot_q1_byHLAMismatch.pdf", height = 3, width = 4)
+
+# Diversity by Hla Mismatch at T0
+plot_diversity_violin(
+     kidney.hill_long,
+     hill_order  = "q2",
+     x_var       = "hla_mismatch",
+     levels = c("3", "4", "5", "6"),
+     filter_var  = "time_numeric",
+     filter_keep = 0,
+     p_method    = "kruskal.test")
+ggsave("output/viz/kidney_ViolinPlot_q2_byHLAMismatch.pdf", height = 3, width = 4)
+```
+
+#### Diversity Dynamics
+
+```{r}
+plot_diversity_ribbon(kidney.hill_long,
+                      hill_order = "q0",
+                      group_var  = "status",
+                      x_var = "time_numeric",
+                      time_keep  = c(0, 3, 6, 12), 
+                      facet_by = "induction")
+ggsave("output/viz/kidney_q0_byStatus_facetInduction.pdf", height = 4, width = 6)
+
+plot_diversity_ribbon(kidney.hill_long,
+                      hill_order = "q1",
+                      group_var  = "status",
+                      x_var = "time_numeric",
+                      time_keep  = c(0, 3, 6, 12), 
+                      facet_by = "induction")
+ggsave("output/viz/kidney_q1_byStatus_facetInduction.pdf", height = 4, width = 6)
+
+plot_diversity_ribbon(kidney.hill_long,
+                      hill_order = "q2",
+                      group_var  = "status",
+                      x_var = "time_numeric",
+                      time_keep  = c(0, 3, 6, 12), 
+                      facet_by = "induction")
+ggsave("output/viz/kidney_q2_byStatus_facetInduction.pdf", height = 4, width = 6)
+
+
+plot_diversity_ribbon(kidney.hill_long,
+                      hill_order = "q0",
+                      group_var  = "induction",
+                      x_var = "time_numeric",
+                      time_keep  = c(0, 3, 6, 12), 
+                      facet_by = "status", 
+                      levels = c("Stable", "Borderline", "Reject"))
+ggsave("output/viz/kidney_q0_byInduction_facetStatus.pdf", height = 4, width = 6)
+
+plot_diversity_ribbon(kidney.hill_long,
+                      hill_order = "q1",
+                      group_var  = "induction",
+                      x_var = "time_numeric",
+                      time_keep  = c(0, 3, 6, 12), 
+                      facet_by = "status", 
+                      levels = c("Stable", "Borderline", "Reject"))
+ggsave("output/viz/kidney_q1_byInduction_facetStatus.pdf", height = 4, width = 6)
+
+plot_diversity_ribbon(kidney.hill_long,
+                      hill_order = "q2",
+                      group_var  = "induction",
+                      x_var = "time_numeric",
+                      time_keep  = c(0, 3, 6, 12), 
+                      facet_by = "status", 
+                      levels = c("Stable", "Borderline", "Reject"))
+ggsave("output/viz/kidney_q2_byInduction_facetStatus.pdf", height = 4, width = 6)
+
+plot_diversity_ribbon(kidney.hill_long,
+                      hill_order = "q0",
+                      group_var  = "status",
+                      x_var = "time_numeric",
+                      time_keep  = c(0, 3, 6, 12), 
+                      facet_by = "hla_mismatch")
+ggsave("output/viz/kidney_q0_byStatus_facetHLA.pdf", height = 4, width = 6)
+
+plot_diversity_ribbon(kidney.hill_long,
+                      hill_order = "q1",
+                      group_var  = "status",
+                      x_var = "time_numeric",
+                      time_keep  = c(0, 3, 6, 12), 
+                      facet_by = "hla_mismatch")
+ggsave("output/viz/kidney_q1_byStatus_facetHLA.pdf", height = 4, width = 6)
+
+plot_diversity_ribbon(kidney.hill_long,
+                      hill_order = "q2",
+                      group_var  = "status",
+                      x_var = "time_numeric",
+                      time_keep  = c(0, 3, 6, 12), 
+                      facet_by = "hla_mismatch", 
+                      levels = c("3","4","5","6"))
+ggsave("output/viz/kidney_q2_byStatus_facetHLA.pdf", height = 4, width = 6)
+```
+
+```{r}
+
+```
+
+# Still Working On
 
 ```{r}
 d0 <- pbmc.hill_long |>
