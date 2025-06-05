@@ -113,7 +113,7 @@ repertoire.df <- bind_rows(repertoire.list, .id = "file")
 colnames(meta_df)[1] <- "file"
 repertoire.df <- repertoire.df %>% left_join(meta_df)
 
-clone_summary <- repertoire.flagged %>% 
+clone_summary <- repertoire.df %>% 
   mutate(is_drtc = assay == "DRTCs") %>%
   group_by(aminoAcid, v, j) %>%                     
   summarise(
