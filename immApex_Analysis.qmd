@@ -30,16 +30,19 @@ library(viridis)
 library(ggpubr)
 library(rstatix)
 library(lme4)
+library(bench)      
 source("./R/utils.R")
 source("./R/bootstrap_diversity.R")
-source("./R/plot_diversity_ribbon.R")
+source("./R/plot_diversity_ribbon.R") 
 source("~/Documents/GitHub/ImmApex/R/Diversity.R")
 source("~/Documents/GitHub/ImmApex/R/utils.R")
+source("~/Documents/GitHub/ImmApex/R/buildNetwork.R")
+Rcpp::sourceCpp("~/Documents/GitHub/ImmApex/src/fastEditEdges.cpp")
 ```
 
 # Data Import & Processing
 
-```{r}
+```{r eval = FALSE}
 # Defining directories and setting up path ########################
 data_dir <- "./data/Sanders_IA_2024/tsvs"
 repertoire.files <- list.files(data_dir) 
@@ -105,7 +108,7 @@ saveRDS(repertoire.list, "output/ProcessedData/Overall_RepertoireList.rds")
 
 ## Making a universal count data frame
 
-```{r}
+```{r eval = FALSE}
 meta_df <- readRDS("output/ProcessedData/Overall_MetaData.rds")
 repertoire.list <- readRDS("output/ProcessedData/Overall_RepertoireList.rds")
 repertoire.df <- bind_rows(repertoire.list, .id = "file")
@@ -164,7 +167,9 @@ Here we are using Hill numbers:
 
     -   *Low*: repertoire is strongly skewed—just a handful of clones account for most reads/cells.
 
-```{r}
+## Calculating Diversity
+
+```{r eval = FALSE}
 # Loading Data ####################################################
 repertoire.list <- readRDS("output/ProcessedData/Overall_RepertoireList.rds")
 pbmc.idx <- grep("PBMC", names(repertoire.list))
@@ -596,13 +601,108 @@ plot_diversity_ribbon(kidney.hill_long,
 ggsave("output/viz/kidney_q2_byStatus_facetHLA.pdf", height = 4, width = 6)
 ```
 
-```{r}
+# Building Networks
 
+| Metric            | What is quantified                                           | How it is calculated                                | How to read a high vs. low value                                                            |
+|---------------|---------------|-----------------|-------------------------|
+| `n_vert`          | Network *size* in terms of unique clonotypes                 | Vertex (node) count                                 | High → rich repertoire; low → many repeated draws or strict filters trimmed rare clonotypes |
+| `n_edge`          | Absolute number of similarity links                          | Edge count                                          | High → many sequences are similar (dense); low → sparse connections                         |
+| `density`         | Proportion of realized edges                                 | `E / choose(V, 2)` for undirected graphs            | 0 = disconnected; 1 = fully connected; increases sharply with small edge additions          |
+| `mean_degree`     | Typical number of neighbours per node                        | Mean of the degree vector                           | High → high local similarity; low → isolated or unique clonotypes                           |
+| `sd_degree`       | Heterogeneity of node connectivity                           | Standard deviation of degree                        | High → hub-like structure; low → uniform connectivity                                       |
+| `mean_btwn`       | Average node importance for shortest paths                   | Mean of betweenness centrality (unnormalized)       | High → frequent bridging clones between regions                                             |
+| `sd_btwn`         | Variation in centrality across nodes                         | SD of betweenness                                   | High → few dominant connectors; low → evenly distributed network flow                       |
+| `mean_clust_coef` | Likelihood of triangle motifs (neighbour-of-neighbour links) | Average local clustering coefficient (NaNs skipped) | High → antigen-driven local clusters; low → chain-like or sparse graph                      |
+| `sd_clust_coef`   | Variation in triangle formation across nodes                 | SD of clustering coefficients                       | High → mixed motif behaviour; low → uniform structural signature                            |
+| `avg_path_len`    | Overall graph navigability                                   | Mean shortest path (only within components)         | Low → small-world structure; high → dispersed graph                                         |
+| `diameter`        | Longest shortest path                                        | Maximum shortest path length in largest component   | High → large spread in sequence space; low → compact cluster                                |
+| `n_comp`          | Number of disconnected subnetworks                           | Count of connected components                       | 1 → unified repertoire; many → fragmented response                                          |
+| `giant_comp_frac` | Proportion of nodes in largest connected component           | Size of largest component ÷ total vertices          | Near 1 → cohesive repertoire; near 0 → scattered or highly diverse                          |
+
+## Bootstrapping Networks
+
+Similar idea to the above boostrapping diversity above, now with network structures
+
+```{r eval = FALSE}
+repertoire.list <- readRDS("output/ProcessedData/Overall_RepertoireList.rds")
+pbmc.idx <- grep("PBMC", names(repertoire.list))
+kidney.idx <- grep("kidney|Kidney", names(repertoire.list))
+DRTC.idx <- grep("DRTC", names(repertoire.list))
+
+# Examining PBMC ##################################################
+pbmc.list <- repertoire.list[pbmc.idx]
+pbmc.list <- pbmc.list[-which(as.numeric(unlist(lapply(pbmc.list, nrow))) < 1000)]
+pbmc.network <- bootstrap_network(pbmc.list,
+                                  n_boot   = 500,
+                                  return_dist = FALSE)
+saveRDS(pbmc.network, "output/ProcessedData/PBMC_Network.rds")
+
+# Examining Kidney ###############################################
+kidney.list <- repertoire.list[kidney.idx]
+kidney.list <- kidney.list[-which(as.numeric(unlist(lapply(kidney.list, nrow))) < 500)]
+kidney.network <- bootstrap_network(kidney.list,
+                                    n_boot   = 500,
+                                    return_dist = FALSE)
+saveRDS(kidney.network, "output/ProcessedData/KIDNEY_Network.rds")
+
+# Examining DRTC ################################################
+DRTC.list <- repertoire.list[DRTC.idx]
+DRTC.list <- DRTC.list[-which(as.numeric(unlist(lapply(DRTC.list, nrow))) < 500)]
+DRTC.network <- bootstrap_network(DRTC.list,
+                                    n_boot   = 500,
+                                    return_dist = FALSE)
+saveRDS(DRTC.network, "output/ProcessedData/DRTC_Network.rds")
 ```
 
-# Still Working On
+## Patient-specific Networks
 
-```{r}
+```{r eval = FALSE}
+meta_df <- readRDS("output/ProcessedData/Overall_MetaData.rds")
+repertoire.list <- readRDS("output/ProcessedData/Overall_RepertoireList.rds")
+
+sample.id <- unique(meta_df$sample_id)
+
+lapply(sample.id, function(x) {
+  
+  subset.samples <- meta_df %>% subset(sample_id %in% x) %>% pull(file_name)
+  subset.list <- repertoire.list[subset.samples]
+  subset.df <- bind_rows(subset.list, .id = "file_name")
+  subset.df <- subset.df %>% left_join(meta_df)
+  
+  
+  clone_summary <- subset.df %>% 
+    mutate(is_drtc = assay == "DRTCs") %>%
+    group_by(aminoAcid, v, j) %>%                     
+    summarise(
+      count          = sum(count,          na.rm = TRUE),
+      copy           = sum(copy,           na.rm = TRUE),
+      copyNormalized = sum(copyNormalized, na.rm = TRUE),
+      across(
+        c(cell_subset, timePoint, tissue),
+        collapse_unique
+      ),
+      drtc_present      = any(is_drtc),                                
+      drtc_sample_ids   = collapse_unique(sample_id[is_drtc]),          
+      drtc_n_patients   = n_distinct(sample_id[is_drtc]),               
+      non_drtc_n_patients = n_distinct(sample_id[!is_drtc]),         
+      clone_obs         = n(),                                         
+      .groups = "drop") %>% 
+   mutate(drtc_status = case_when(
+          drtc_present & drtc_n_patients == clone_obs          ~ "DRTC only",
+          drtc_present & drtc_n_patients <  clone_obs          ~ "Mixed",
+          TRUE                                                 ~ "Never DRTC"))
+  
+  network <- buildNetwork(clone_summary, seq_col = "aminoAcid", v_col = "v", filter.v = TRUE, threshold = 3)
+  list(clones = clone_summary,
+       network = network)
+  }) -> patient.networks
+
+saveRDS(patient.networks, "output/ProcessedData/Patient_Networks.rds")
+```
+
+## Still Working On
+
+```{r eval = FALSE}
 d0 <- pbmc.hill_long |>
   filter(hill_order == "q2") |>            # inverse-Simpson is popular
   select(sample_id, status,                # outcome
