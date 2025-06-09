@@ -24,9 +24,8 @@ calculate_network_metrics <- function(edges,
   if (!is.data.frame(edges)) edges <- as.data.frame(edges)
   if (nrow(edges) == 0L)
     return(list(node_metrics  = tibble(),
-                label_summary = tibble(),
-                graph_summary = tibble(),
-                ego_metrics   = tibble()))
+                graph_summary = tibble()
+    ))
   
   # standardise column names
   names(edges)[1:2] <- c("from", "to")

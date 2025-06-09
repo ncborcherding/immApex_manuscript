@@ -30,7 +30,8 @@ library(viridis)
 library(ggpubr)
 library(rstatix)
 library(lme4)
-library(bench)      
+library(bench)
+library(igraph)
 source("./R/utils.R")
 source("./R/bootstrap_diversity.R")
 source("./R/plot_diversity_ribbon.R") 
@@ -654,13 +655,15 @@ DRTC.network <- bootstrap_network(DRTC.list,
 saveRDS(DRTC.network, "output/ProcessedData/DRTC_Network.rds")
 ```
 
-## Patient-specific Networks
+##  Patient-specific Networks
 
 ```{r eval = FALSE}
 meta_df <- readRDS("output/ProcessedData/Overall_MetaData.rds")
 repertoire.list <- readRDS("output/ProcessedData/Overall_RepertoireList.rds")
 
-process_and_save_network <- function(sample_id, meta_data, repertoire_data) {
+process_and_save_network <- function(sample_id, 
+                                     meta_data, 
+                                     repertoire_data) {
 
   # 1. Subset Data for the current sample
   subset_samples <- meta_data %>%
@@ -672,7 +675,8 @@ process_and_save_network <- function(sample_id, meta_data, repertoire_data) {
     return(NULL)
   }
 
-  subset_df <- bind_rows(repertoire_data[subset_samples], .id = "file_name") %>%
+  subset_df <- bind_rows(repertoire_data[subset_samples], 
+                         .id = "file_name") %>%
     left_join(meta_data, by = "file_name")
 
   # 2. Summarise Clones
@@ -716,7 +720,7 @@ process_and_save_network <- function(sample_id, meta_data, repertoire_data) {
                           threshold = 3)
 
   # 4. Create Label Vectors 
-  label_vectors <- lst(
+  label_vectors <- list(
       Expanded = which(clone_summary$expanded),
       DRTC = which(clone_summary$drtc_present),
       PBMC = which(clone_summary$tissue_summary == "PBMC"),
@@ -741,9 +745,9 @@ process_and_save_network <- function(sample_id, meta_data, repertoire_data) {
   # Remove any categories that have zero members
   label_vectors <- keep(label_vectors, ~ length(.x) > 0)
 
-
   # 5. Summarize Network
-  network_summary <- calculate_network_metrics(network)
+  network_summary <- calculate_network_metrics(network, 
+                                               label_vectors = label_vectors)
   network_summary[[2]]$n_clones <- nrow(clone_summary)
   network_summary[[2]]$n_runs <- length(subset_samples)
 
