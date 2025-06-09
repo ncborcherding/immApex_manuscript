@@ -93,3 +93,26 @@ collapse_unique <- function(x) {
   args <- args1[names(args1) %in% formalArgs(theme)]
   do.call(what = theme, args = args)
 }
+
+collapse_one <- function(x) paste(sort(unique(x)), collapse = ", ")
+
+summarise_cell_subset <- function(levels) {
+  if      (setequal(levels, "All"))                               "ALL"
+  else if (setequal(levels, c("All", "CD4")))                     "CD4"
+  else if (setequal(levels, c("All", "CD8")))                     "CD8"
+  else if (setequal(levels, "CD4"))                               "CD4"
+  else if (setequal(levels, "CD8"))                               "CD8"
+  else if (setequal(levels, c("CD4", "CD8")))                     "Mixed"
+  else if (setequal(levels, c("All", "CD4", "CD8")))              "Mixed"
+  else                                                            NA_character_
+}
+
+summarise_tissue <- function(levels) {
+  if      (setequal(levels, "DRTC"))                              "PBMC"
+  else if (setequal(levels, c("DRTC", "PBMC")))                   "PBMC"
+  else if (setequal(levels, "Kidney"))                            "Kidney"
+  else if (setequal(levels, "PBMC"))                              "PBMC"
+  else                                                            "Mixed"
+}
+
+safe_ratio <- function(num, den_plus1) num / den_plus1     

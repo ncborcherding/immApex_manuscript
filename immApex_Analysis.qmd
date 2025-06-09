@@ -664,35 +664,52 @@ sample.id <- unique(meta_df$sample_id)
 
 lapply(sample.id, function(x) {
   
-  subset.samples <- meta_df %>% subset(sample_id %in% x) %>% pull(file_name)
+  # Subset only 0,3,6,12 + DRTC assays for 1 patient
+  subset.samples <- meta_df %>% subset(sample_id %in% x & time_numeric %in% c(0,3,6,12)) %>% pull(file_name)
   subset.list <- repertoire.list[subset.samples]
   subset.df <- bind_rows(subset.list, .id = "file_name")
   subset.df <- subset.df %>% left_join(meta_df)
   
   
   clone_summary <- subset.df %>% 
-    mutate(is_drtc = assay == "DRTCs") %>%
-    group_by(aminoAcid, v, j) %>%                     
+    mutate(is_drtc = assay == "DRTCs") %>% 
+    group_by(aminoAcid, v, j) %>% 
     summarise(
       count          = sum(count,          na.rm = TRUE),
       copy           = sum(copy,           na.rm = TRUE),
       copyNormalized = sum(copyNormalized, na.rm = TRUE),
-      across(
-        c(cell_subset, timePoint, tissue),
-        collapse_unique
-      ),
-      drtc_present      = any(is_drtc),                                
-      drtc_sample_ids   = collapse_unique(sample_id[is_drtc]),          
-      drtc_n_patients   = n_distinct(sample_id[is_drtc]),               
-      non_drtc_n_patients = n_distinct(sample_id[!is_drtc]),         
-      clone_obs         = n(),                                         
-      .groups = "drop") %>% 
-   mutate(drtc_status = case_when(
-          drtc_present & drtc_n_patients == clone_obs          ~ "DRTC only",
-          drtc_present & drtc_n_patients <  clone_obs          ~ "Mixed",
-          TRUE                                                 ~ "Never DRTC"))
+      subset_set     = list(sort(unique(cell_subset))),
+      tissue_set     = list(sort(unique(tissue))),
+      cell_subset    = collapse_one(cell_subset),
+      timePoint      = collapse_one(timePoint),
+      tissue         = collapse_one(tissue),
+      cnt_t0 = sum(count[time_numeric == 0], na.rm = TRUE),
+      cnt_t6 = sum(count[time_numeric == 6], na.rm = TRUE),
+      drtc_present = any(is_drtc),
+      all_drtc     = all(is_drtc),
+      .groups = "drop"
+    ) %>% 
+    rowwise() %>%                               
+    mutate(
+      cell_subset_summary = summarise_cell_subset(subset_set),
+      tissue_summary      = summarise_tissue(tissue_set),
+      expansion_ratio     = cnt_t6 / (cnt_t0 + 1),
+      expanded            = expansion_ratio > 1.5,
+      drtc_status         = case_when(
+        drtc_present & all_drtc ~ "DRTC only",
+        drtc_present            ~ "Mixed",
+        TRUE                    ~ "Never DRTC")
+    ) %>% 
+    ungroup() %>% 
+    ## clean-up
+    select(-subset_set, -tissue_set, -cnt_t0, -cnt_t6) %>% 
+    relocate(tissue_summary, cell_subset_summary, .after = tissue)
   
-  network <- buildNetwork(clone_summary, seq_col = "aminoAcid", v_col = "v", filter.v = TRUE, threshold = 3)
+  network <- buildNetwork(clone_summary, 
+                          seq_col = "aminoAcid", 
+                          v_col = "v", 
+                          filter.v = TRUE, 
+                          threshold = 3)
   list(clones = clone_summary,
        network = network)
   }) -> patient.networks
@@ -700,7 +717,7 @@ lapply(sample.id, function(x) {
 saveRDS(patient.networks, "output/ProcessedData/Patient_Networks.rds")
 ```
 
-## Still Working On
+# Still Working On
 
 ```{r eval = FALSE}
 d0 <- pbmc.hill_long |>
