@@ -221,7 +221,7 @@ saveRDS(DRTC.hill_long, "output/ProcessedData/DRTC_Diversity.rds")
 
 ## Plotting Diversity Measures
 
-### Peripheral Blood 
+### Peripheral Blood
 
 ```{r}
 pbmc.hill_long <- readRDS("output/ProcessedData/PBMC_Diversity.rds")
@@ -411,7 +411,7 @@ plot_diversity_ribbon(pbmc.hill_long,
 ggsave("output/viz/PBMC_q2_byStatus_facetHLA.pdf", height = 4, width = 6)
 ```
 
-### Kidney 
+### Kidney
 
 ```{r}
 kidney.hill_long <- readRDS("output/ProcessedData/KIDNEY_Diversity.rds")
@@ -605,7 +605,7 @@ ggsave("output/viz/kidney_q2_byStatus_facetHLA.pdf", height = 4, width = 6)
 # Building Networks
 
 | Metric            | What is quantified                                           | How it is calculated                                | How to read a high vs. low value                                                            |
-|---------------|---------------|-----------------|-------------------------|
+|-----------------|-----------------|-----------------|-----------------------|
 | `n_vert`          | Network *size* in terms of unique clonotypes                 | Vertex (node) count                                 | High → rich repertoire; low → many repeated draws or strict filters trimmed rare clonotypes |
 | `n_edge`          | Absolute number of similarity links                          | Edge count                                          | High → many sequences are similar (dense); low → sparse connections                         |
 | `density`         | Proportion of realized edges                                 | `E / choose(V, 2)` for undirected graphs            | 0 = disconnected; 1 = fully connected; increases sharply with small edge additions          |
@@ -655,7 +655,7 @@ DRTC.network <- bootstrap_network(DRTC.list,
 saveRDS(DRTC.network, "output/ProcessedData/DRTC_Network.rds")
 ```
 
-##  Patient-specific Networks
+## Patient-specific Networks
 
 ```{r eval = FALSE}
 meta_df <- readRDS("output/ProcessedData/Overall_MetaData.rds")
@@ -763,6 +763,8 @@ process_and_save_network <- function(sample_id,
 
 
 all_sample_ids <- unique(meta_df$sample_id)
+already_done <- stringr::str_remove(list.files("output/ProcessedData/individualNetworks/"), ".rds")
+all_sample_ids <- setdiff(all_sample_ids, already_done)
 processed_files <- map(all_sample_ids, ~ process_and_save_network(
                        sample_id = .x,
                        meta_data = meta_df,
