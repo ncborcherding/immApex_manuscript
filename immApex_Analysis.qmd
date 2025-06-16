@@ -34,10 +34,12 @@ library(bench)
 library(igraph)
 source("./R/utils.R")
 source("./R/bootstrap_diversity.R")
-source("./R/plot_diversity_ribbon.R") 
+source("./R/plot_diversity_ribbon.R") source("./R/calculate_network_metrics.R")
+
 source("~/Documents/GitHub/ImmApex/R/Diversity.R")
 source("~/Documents/GitHub/ImmApex/R/utils.R")
 source("~/Documents/GitHub/ImmApex/R/buildNetwork.R")
+
 Rcpp::sourceCpp("~/Documents/GitHub/ImmApex/src/fastEditEdges.cpp")
 ```
 
@@ -605,7 +607,7 @@ ggsave("output/viz/kidney_q2_byStatus_facetHLA.pdf", height = 4, width = 6)
 # Building Networks
 
 | Metric            | What is quantified                                           | How it is calculated                                | How to read a high vs. low value                                                            |
-|-----------------|-----------------|-----------------|-----------------------|
+|---------------|-----------------|---------------|--------------------------|
 | `n_vert`          | Network *size* in terms of unique clonotypes                 | Vertex (node) count                                 | High → rich repertoire; low → many repeated draws or strict filters trimmed rare clonotypes |
 | `n_edge`          | Absolute number of similarity links                          | Edge count                                          | High → many sequences are similar (dense); low → sparse connections                         |
 | `density`         | Proportion of realized edges                                 | `E / choose(V, 2)` for undirected graphs            | 0 = disconnected; 1 = fully connected; increases sharply with small edge additions          |
@@ -712,6 +714,9 @@ process_and_save_network <- function(sample_id,
     select(-subset_set, -tissue_set, -cnt_t0, -cnt_t6) %>%
     relocate(tissue_summary, cell_subset_summary, .after = tissue)
 
+  # Remove subset_df as it's no longer needed
+  rm(subset_df)
+
   # 3. Build Network
   network <- buildNetwork(clone_summary,
                           seq_col = "aminoAcid",
@@ -757,6 +762,12 @@ process_and_save_network <- function(sample_id,
               network_summary = network_summary) # Named the list element for clarity
 
   saveRDS(out, paste0("output/ProcessedData/individualNetworks/", sample_id, ".rds"))
+  
+  # 7. Clean up large intermediate objects before exiting the function
+  rm(clone_summary, network, label_vectors, network_summary, out)
+  
+  # Explicitly call garbage collector to free up memory
+  gc()
 
   return(paste0(sample_id, ".rds"))
 }
