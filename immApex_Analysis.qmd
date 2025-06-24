@@ -186,37 +186,35 @@ hill_funs <- set_names(map(qs, hill_q), paste0("q", qs))
 # Examining PBMC ##################################################
 pbmc.list <- repertoire.list[pbmc.idx]
 pbmc.list <- pbmc.list[-which(as.numeric(unlist(lapply(pbmc.list, nrow))) < 1000)]
-pbmc.hill_long <- imap_dfr(
-  hill_funs,
-  ~ bootstrap_diversity(pbmc.list,
-                        metric  = .x,          
-                        n_boot  = 500) |>
-      mutate(hill_order = .y)                  
-)
+pbmc.hill_long <- bootstrap_diversity(
+  rep_list = pbmc.list,
+  seq_col = "cdr3_sequence",
+  count_col = "count",
+  qs = c(0, 1, 2),
+  n_boot = 1000)                  
+
 saveRDS(pbmc.hill_long, "output/ProcessedData/PBMC_Diversity.rds")
 
 # Examining Kidney ###############################################
 kidney.list <- repertoire.list[kidney.idx]
 kidney.list <- kidney.list[-which(as.numeric(unlist(lapply(kidney.list, nrow))) < 500)]
-kidney.hill_long <- imap_dfr(
-  hill_funs,
-  ~ bootstrap_diversity(kidney.list,
-                        metric  = .x,          
-                        n_boot  = 500) |>
-      mutate(hill_order = .y)                  
-)
+kidney.hill_long <- bootstrap_diversity(
+  rep_list = kidney.list,
+  seq_col = "cdr3_sequence",
+  count_col = "count",
+  qs = c(0, 1, 2),
+  n_boot = 1000)  
 saveRDS(kidney.hill_long, "output/ProcessedData/KIDNEY_Diversity.rds")
 
 # Examining DRTC ################################################
 DRTC.list <- repertoire.list[DRTC.idx]
 DRTC.list <- DRTC.list[-which(as.numeric(unlist(lapply(DRTC.list, nrow))) < 500)]
-DRTC.hill_long <- imap_dfr(
-  hill_funs,
-  ~ bootstrap_diversity(DRTC.list,
-                        metric  = .x,          
-                        n_boot  = 500) |>
-      mutate(hill_order = .y)                  
-)
+DRTC.hill_long <- bootstrap_diversity(
+  rep_list = DRTC.list,
+  seq_col = "cdr3_sequence",
+  count_col = "count",
+  qs = c(0, 1, 2),
+  n_boot = 1000)  
 saveRDS(DRTC.hill_long, "output/ProcessedData/DRTC_Diversity.rds")
 
 ```
@@ -606,21 +604,21 @@ ggsave("output/viz/kidney_q2_byStatus_facetHLA.pdf", height = 4, width = 6)
 
 # Building Networks
 
-| Metric            | What is quantified                                           | How it is calculated                                | How to read a high vs. low value                                                            |
-|---------------|-----------------|---------------|--------------------------|
-| `n_vert`          | Network *size* in terms of unique clonotypes                 | Vertex (node) count                                 | High → rich repertoire; low → many repeated draws or strict filters trimmed rare clonotypes |
-| `n_edge`          | Absolute number of similarity links                          | Edge count                                          | High → many sequences are similar (dense); low → sparse connections                         |
-| `density`         | Proportion of realized edges                                 | `E / choose(V, 2)` for undirected graphs            | 0 = disconnected; 1 = fully connected; increases sharply with small edge additions          |
-| `mean_degree`     | Typical number of neighbours per node                        | Mean of the degree vector                           | High → high local similarity; low → isolated or unique clonotypes                           |
-| `sd_degree`       | Heterogeneity of node connectivity                           | Standard deviation of degree                        | High → hub-like structure; low → uniform connectivity                                       |
-| `mean_btwn`       | Average node importance for shortest paths                   | Mean of betweenness centrality (unnormalized)       | High → frequent bridging clones between regions                                             |
-| `sd_btwn`         | Variation in centrality across nodes                         | SD of betweenness                                   | High → few dominant connectors; low → evenly distributed network flow                       |
-| `mean_clust_coef` | Likelihood of triangle motifs (neighbour-of-neighbour links) | Average local clustering coefficient (NaNs skipped) | High → antigen-driven local clusters; low → chain-like or sparse graph                      |
-| `sd_clust_coef`   | Variation in triangle formation across nodes                 | SD of clustering coefficients                       | High → mixed motif behaviour; low → uniform structural signature                            |
-| `avg_path_len`    | Overall graph navigability                                   | Mean shortest path (only within components)         | Low → small-world structure; high → dispersed graph                                         |
-| `diameter`        | Longest shortest path                                        | Maximum shortest path length in largest component   | High → large spread in sequence space; low → compact cluster                                |
-| `n_comp`          | Number of disconnected subnetworks                           | Count of connected components                       | 1 → unified repertoire; many → fragmented response                                          |
-| `giant_comp_frac` | Proportion of nodes in largest connected component           | Size of largest component ÷ total vertices          | Near 1 → cohesive repertoire; near 0 → scattered or highly diverse                          |
+| Metric | What is quantified | How it is calculated | How to read a high vs. low value |
+|----------------|----------------|----------------|------------------------|
+| `n_vert` | Network *size* in terms of unique clonotypes | Vertex (node) count | High → rich repertoire; low → many repeated draws or strict filters trimmed rare clonotypes |
+| `n_edge` | Absolute number of similarity links | Edge count | High → many sequences are similar (dense); low → sparse connections |
+| `density` | Proportion of realized edges | `E / choose(V, 2)` for undirected graphs | 0 = disconnected; 1 = fully connected; increases sharply with small edge additions |
+| `mean_degree` | Typical number of neighbours per node | Mean of the degree vector | High → high local similarity; low → isolated or unique clonotypes |
+| `sd_degree` | Heterogeneity of node connectivity | Standard deviation of degree | High → hub-like structure; low → uniform connectivity |
+| `mean_btwn` | Average node importance for shortest paths | Mean of betweenness centrality (unnormalized) | High → frequent bridging clones between regions |
+| `sd_btwn` | Variation in centrality across nodes | SD of betweenness | High → few dominant connectors; low → evenly distributed network flow |
+| `mean_clust_coef` | Likelihood of triangle motifs (neighbour-of-neighbour links) | Average local clustering coefficient (NaNs skipped) | High → antigen-driven local clusters; low → chain-like or sparse graph |
+| `sd_clust_coef` | Variation in triangle formation across nodes | SD of clustering coefficients | High → mixed motif behaviour; low → uniform structural signature |
+| `avg_path_len` | Overall graph navigability | Mean shortest path (only within components) | Low → small-world structure; high → dispersed graph |
+| `diameter` | Longest shortest path | Maximum shortest path length in largest component | High → large spread in sequence space; low → compact cluster |
+| `n_comp` | Number of disconnected subnetworks | Count of connected components | 1 → unified repertoire; many → fragmented response |
+| `giant_comp_frac` | Proportion of nodes in largest connected component | Size of largest component ÷ total vertices | Near 1 → cohesive repertoire; near 0 → scattered or highly diverse |
 
 ## Bootstrapping Networks
 
