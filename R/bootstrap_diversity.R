@@ -1,3 +1,68 @@
+# -----------------------------------------------------------------------------
+# C++ Source Code for On-the-Fly Zp Vector Calculation
+# -----------------------------------------------------------------------------
+# This C++ code calculates the (Zp) vector directly without creating the
+# full similarity matrix. 
+
+cpp_code_zp <- '
+#include <Rcpp.h>
+#include <string>
+#include <vector>
+#include <cmath> // For std::pow
+
+// Basic Levenshtein distance function. For this to be truly fast on huge
+// datasets, this part could also be optimized, but it is a robust start.
+static inline int levenshtein_dist(const std::string &s1, const std::string &s2) {
+    const std::size_t len1 = s1.size(), len2 = s2.size();
+    std::vector<int> col(len2 + 1), prevCol(len2 + 1);
+
+    for (std::size_t i = 0; i < prevCol.size(); i++) {
+        prevCol[i] = i;
+    }
+
+    for (std::size_t i = 0; i < len1; i++) {
+        col[0] = i + 1;
+        for (std::size_t j = 0; j < len2; j++) {
+            col[j + 1] = std::min({ prevCol[j + 1] + 1, col[j] + 1, prevCol[j] + (s1[i] == s2[j] ? 0 : 1) });
+        }
+        prevCol = col;
+    }
+    return prevCol[len2];
+}
+
+// [[Rcpp::export]]
+Rcpp::NumericVector calculate_zp_cpp(Rcpp::CharacterVector unique_seqs,
+                                     Rcpp::NumericVector p_vector,
+                                     double s_param) {
+    int n = unique_seqs.size();
+    std::vector<std::string> seqs(n);
+    for(int i = 0; i < n; ++i) {
+        seqs[i] = Rcpp::as<std::string>(unique_seqs[i]);
+    }
+
+    Rcpp::NumericVector zp_vector(n);
+
+    // This can be parallelized with OpenMP for an even greater speed boost
+    // by adding #include <omp.h> and #pragma omp parallel for
+    for (int i = 0; i < n; ++i) {
+        double zp_i = 0.0;
+        for (int j = 0; j < n; ++j) {
+            int dist = levenshtein_dist(seqs[i], seqs[j]);
+            double similarity = std::pow(s_param, dist);
+            zp_i += similarity * p_vector[j];
+        }
+        zp_vector[i] = zp_i;
+    }
+
+    return zp_vector;
+}
+'
+
+# Compile the C++ code on the fly. 
+sourceCpp(code = cpp_code_zp)
+
+
+
 bootstrap_diversity <- function(rep_list,
                                 seq_col,
                                 count_col = "count",
@@ -7,51 +72,24 @@ bootstrap_diversity <- function(rep_list,
                                 s_param = 0.30,
                                 return_dist = FALSE) {
   
-  # ---------------------------------------------------------------------------
-  # 1. Input Validation and Checks
-  # ---------------------------------------------------------------------------
+  # --- Input Validation and Setup ---
   stopifnot(is.list(rep_list), length(rep_list) > 0)
-  stopifnot(is.character(seq_col), length(seq_col) == 1)
-  stopifnot(is.character(count_col), length(count_col) == 1)
-  
-  # Check that required columns exist in all repertoires
-  for (rep_name in names(rep_list)) {
-    if (!seq_col %in% names(rep_list[[rep_name]])) {
-      stop("Sequence column '", seq_col, "' missing in repertoire: ", rep_name)
-    }
-    if (!count_col %in% names(rep_list[[rep_name]])) {
-      stop("Count column '", count_col, "' missing in repertoire: ", rep_name)
-    }
-  }
-  
-  # Determine rarefaction depth if not specified
   if (is.null(rarefy_to)) {
     total_counts <- sapply(rep_list, function(df) sum(df[[count_col]]))
     rarefy_to <- min(total_counts)
     message("`rarefy_to` not set. Using smallest repertoire size: ", rarefy_to)
   }
   
-  # ---------------------------------------------------------------------------
-  # 2. Internal Helper Functions
-  # ---------------------------------------------------------------------------
-  
-  # Calculates the full similarity matrix (Z) for a set of sequences.
-  .calculate_similarity_matrix <- function(sequences) {
-    Z_matrix <- outer(
-      sequences,
-      sequences,
-      FUN = Vectorize(function(s1, s2) {
-        s_param^adist(s1, s2)
-      })
-    )
-    return(Z_matrix)
+  .calculate_traditional_diversity_q <- function(p, q) {
+    if (q == 1) {
+      p_nonzero <- p[p > 0]
+      return(exp(-sum(p_nonzero * log(p_nonzero))))
+    } else {
+      return(sum(p^q)^(1 / (1 - q)))
+    }
   }
   
-  # Calculates diversity for a given frequency vector 'p', matrix 'Z', and order 'q'.
-  .calculate_diversity_q <- function(p, Z, q) {
-    if (is.null(dim(p))) p <- matrix(p, ncol = 1)
-    Zp <- Z %*% p
-    
+  .calculate_class_diversity_q <- function(p, Zp, q) {
     if (q == 1) {
       Zp[Zp == 0] <- .Machine$double.eps
       return(as.numeric(exp(-sum(p * log(Zp)))))
@@ -61,47 +99,36 @@ bootstrap_diversity <- function(rep_list,
     }
   }
   
-  # ---------------------------------------------------------------------------
-  # 3. Main Bootstrap Loop
-  # ---------------------------------------------------------------------------
-  
-  # Use lapply to iterate over each repertoire in the input list.
+  # --- Main Loop Over Repertoires ---
   all_results <- lapply(names(rep_list), function(rep_name) {
     
-    message("Processing: ", rep_name)
+    message("--- Processing repertoire: ", rep_name, " ---")
     rep_df <- rep_list[[rep_name]]
-    
-    # Expand the repertoire into a vector of individual sequences for efficient sampling.
-    # This is done only once per repertoire.
     expanded_seqs <- rep(rep_df[[seq_col]], times = rep_df[[count_col]])
     
-    # Use replicate() to perform the n_boot iterations for this repertoire.
+    message("Running ", n_boot, " bootstrap replicates...")
     boot_replicates <- replicate(n_boot, {
       
-      # a. Create a bootstrap sample by rarefying.
+      # i. Create a bootstrap sample and get unique sequences/frequencies.
       boot_sample_seqs <- sample(expanded_seqs, size = rarefy_to, replace = TRUE)
-      
-      # b. Get unique sequences and frequencies (p vector) from the sample.
       sample_counts <- as.data.frame(table(boot_sample_seqs), stringsAsFactors = FALSE)
       colnames(sample_counts) <- c("seq", "count")
       
-      p_vector <- sample_counts$count / sum(sample_counts$count)
-      unique_seqs <- sample_counts$seq
+      p_vector <- sample_counts$count / rarefy_to
+      unique_seqs_in_sample <- sample_counts$seq
       
-      # c. Calculate similarity matrices.
-      Z_identity <- diag(length(unique_seqs))
-      Z_class <- .calculate_similarity_matrix(unique_seqs)
+      # ii. Calculate Traditional Diversity 
+      trad_divs <- sapply(qs, function(q) .calculate_traditional_diversity_q(p_vector, q))
       
-      # d. Calculate diversity for all q values for both types.
-      sapply(qs, function(q) {
-        c(
-          Traditional = .calculate_diversity_q(p_vector, Z_identity, q),
-          Class = .calculate_diversity_q(p_vector, Z_class, q)
-        )
-      })
+      # iii. Calculate Class Diversity 
+      Zp_vector <- calculate_zp_cpp(unique_seqs_in_sample, p_vector, s_param)
+      class_divs <- sapply(qs, function(q) .calculate_class_diversity_q(p_vector, Zp_vector, q))
+      
+      # iv. Combine results for this replicate.
+      rbind(Traditional = trad_divs, Class = class_divs)
     }, simplify = "array") # Produces a [diversity_type, q, replicate] array
     
-    # e. Tidy the results for this repertoire into a long-format data frame.
+    # Tidy results...
     results_df <- as.data.frame.table(boot_replicates, responseName = "diversity")
     colnames(results_df)[1:3] <- c("diversity_type", "q_value", "replicate")
     results_df$repertoire <- rep_name
@@ -110,19 +137,13 @@ bootstrap_diversity <- function(rep_list,
     return(results_df)
   })
   
-  # ---------------------------------------------------------------------------
-  # 4. Final Output Formatting
-  # ---------------------------------------------------------------------------
-  
-  # Combine results from all repertoires into one data frame.
+  # --- Final Output Formatting ---
   final_results_long <- do.call(rbind, all_results)
+  message("\n--- Bootstrap analysis complete ---")
   
   if (return_dist) {
-    # Return the full distribution if requested.
     return(tibble::as_tibble(final_results_long))
-    
   } else {
-    # Otherwise, calculate and return summary statistics.
     summary_stats <- final_results_long %>%
       group_by(repertoire, diversity_type, q_value) %>%
       summarize(
