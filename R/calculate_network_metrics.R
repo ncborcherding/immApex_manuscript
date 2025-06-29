@@ -37,12 +37,10 @@ calculate_network_metrics <- function(edges,
   
   ## ── Node-level metrics ─────────────────────────────────────────────────
   deg     <- igraph::degree(g, mode = "all")
-  indeg   <- igraph::degree(g, mode = "in")
-  outdeg  <- igraph::degree(g, mode = "out")
-  btwn    <- igraph::betweenness(g, directed = directed)
+  btwn    <- igraph::betweenness(g, directed = directed, cutoff = 4)
   pr      <- igraph::page_rank(g)$vector
   eig     <- igraph::eigen_centrality(g, directed = directed)$vector
-  clos    <- igraph::closeness(g, mode = "all", normalized = TRUE)
+  clos    <- igraph::closeness(g, mode = "all", normalized = TRUE, cutoff = 4)
   clcoef  <- igraph::transitivity(g, type = "local")
   
   # community detection (works for weighted graphs too)
@@ -52,8 +50,6 @@ calculate_network_metrics <- function(edges,
   node_tbl <- tibble::tibble(
     node_id          = names(deg),
     degree           = deg,
-    indegree         = indeg,
-    outdegree        = outdeg,
     betweenness      = btwn,
     closeness        = clos,
     pagerank         = pr,
@@ -145,8 +141,8 @@ calculate_network_metrics <- function(edges,
     sd_degree           = stats::sd(deg),
     global_clust_coef   = igraph::transitivity(g, type = "global"),
     mean_local_clust    = mean(clcoef, na.rm = TRUE),
-    avg_path_len        = igraph::mean_distance(g, directed = directed),
-    diameter            = igraph::diameter(g, directed = directed),
+    #avg_path_len        = igraph::mean_distance(g, directed = directed),
+    #diameter            = igraph::diameter(g, directed = directed),
     n_components        = comp$no,
     giant_comp_fraction = max(comp$csize) / igraph::vcount(g),
     modularity_louvain  = igraph::modularity(comm),
