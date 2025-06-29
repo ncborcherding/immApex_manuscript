@@ -782,7 +782,7 @@ ggsave("output/viz/kidney_q2_byStatus_facetHLA_Class.pdf", height = 4, width = 6
 # Building Networks
 
 | Metric            | What is quantified                                           | How it is calculated                                | How to read a high vs. low value                                                            |
-|-----------------|-----------------|-----------------|---------------------|
+|-------------------|--------------------------------------------------------------|-----------------------------------------------------|---------------------------------------------------------------------------------------------|
 | `n_vert`          | Network *size* in terms of unique clonotypes                 | Vertex (node) count                                 | High → rich repertoire; low → many repeated draws or strict filters trimmed rare clonotypes |
 | `n_edge`          | Absolute number of similarity links                          | Edge count                                          | High → many sequences are similar (dense); low → sparse connections                         |
 | `density`         | Proportion of realized edges                                 | `E / choose(V, 2)` for undirected graphs            | 0 = disconnected; 1 = fully connected; increases sharply with small edge additions          |
