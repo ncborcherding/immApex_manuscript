@@ -11,7 +11,7 @@ plot_diversity_violin <- function(data,
   ## 1 ─ filter to chosen Hill order -----------------------------------------
   d <- data %>%
     # Filter for the specified Hill order
-    filter(hill_order == {{ hill_order }})
+    filter(q_value == hill_order)
   
   
   ## 2 ─ optional sub-setting on another variable (time, etc.) ---------------

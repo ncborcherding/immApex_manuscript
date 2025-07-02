@@ -11,7 +11,7 @@ plot_diversity_ribbon <- function(data,
   # --- 2. Build the data processing pipeline ---
   d_prep <- data %>%
     # Filter for the specified Hill order
-    filter(hill_order == {{ hill_order }})
+    filter(q_value == hill_order )
   
   # --- 3. Apply optional time filter correctly ---
   if (!is.null(time_keep)) {

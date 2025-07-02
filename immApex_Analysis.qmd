@@ -630,7 +630,7 @@ plot_diversity_ribbon(kidney.hill_long[kidney.hill_long$diversity_type == "Tradi
                       x_var = "time_numeric",
                       time_keep  = c(0, 3, 6, 12), 
                       facet_by = "induction")
-ggsave("output/viz/kidney_q0_byStatus_facetInduction_Traditional.pdf", height = 4, width = 6)
+ggsave("output/viz/kidney_q0_byStatus_facetInduction_Traditional.pdf", height = 4, width = 8)
 
 plot_diversity_ribbon(kidney.hill_long[kidney.hill_long$diversity_type == "Traditional",],
                       hill_order = "q1",
@@ -638,7 +638,7 @@ plot_diversity_ribbon(kidney.hill_long[kidney.hill_long$diversity_type == "Tradi
                       x_var = "time_numeric",
                       time_keep  = c(0, 3, 6, 12), 
                       facet_by = "induction")
-ggsave("output/viz/kidney_q1_byStatus_facetInduction_Traditional.pdf", height = 4, width = 6)
+ggsave("output/viz/kidney_q1_byStatus_facetInduction_Traditional.pdf", height = 4, width = 8)
 
 plot_diversity_ribbon(kidney.hill_long[kidney.hill_long$diversity_type == "Traditional",],
                       hill_order = "q2",
@@ -646,7 +646,7 @@ plot_diversity_ribbon(kidney.hill_long[kidney.hill_long$diversity_type == "Tradi
                       x_var = "time_numeric",
                       time_keep  = c(0, 3, 6, 12), 
                       facet_by = "induction")
-ggsave("output/viz/kidney_q2_byStatus_facetInduction_Traditional.pdf", height = 4, width = 6)
+ggsave("output/viz/kidney_q2_byStatus_facetInduction_Traditional.pdf", height = 4, width = 8)
 
 
 plot_diversity_ribbon(kidney.hill_long[kidney.hill_long$diversity_type == "Traditional",],
@@ -656,7 +656,7 @@ plot_diversity_ribbon(kidney.hill_long[kidney.hill_long$diversity_type == "Tradi
                       time_keep  = c(0, 3, 6, 12), 
                       facet_by = "status", 
                       levels = c("Stable", "Borderline", "Reject"))
-ggsave("output/viz/kidney_q0_byInduction_facetStatus_Traditional.pdf", height = 4, width = 6)
+ggsave("output/viz/kidney_q0_byInduction_facetStatus_Traditional.pdf", height = 4, width = 8)
 
 plot_diversity_ribbon(kidney.hill_long[kidney.hill_long$diversity_type == "Traditional",],
                       hill_order = "q1",
@@ -665,7 +665,7 @@ plot_diversity_ribbon(kidney.hill_long[kidney.hill_long$diversity_type == "Tradi
                       time_keep  = c(0, 3, 6, 12), 
                       facet_by = "status", 
                       levels = c("Stable", "Borderline", "Reject"))
-ggsave("output/viz/kidney_q1_byInduction_facetStatus_Traditional.pdf", height = 4, width = 6)
+ggsave("output/viz/kidney_q1_byInduction_facetStatus_Traditional.pdf", height = 4, width = 8)
 
 plot_diversity_ribbon(kidney.hill_long[kidney.hill_long$diversity_type == "Traditional",],
                       hill_order = "q2",
@@ -674,7 +674,7 @@ plot_diversity_ribbon(kidney.hill_long[kidney.hill_long$diversity_type == "Tradi
                       time_keep  = c(0, 3, 6, 12), 
                       facet_by = "status", 
                       levels = c("Stable", "Borderline", "Reject"))
-ggsave("output/viz/kidney_q2_byInduction_facetStatus_Traditional.pdf", height = 4, width = 6)
+ggsave("output/viz/kidney_q2_byInduction_facetStatus_Traditional.pdf", height = 4, width = 8)
 
 plot_diversity_ribbon(kidney.hill_long[kidney.hill_long$diversity_type == "Traditional",],
                       hill_order = "q0",
@@ -682,7 +682,7 @@ plot_diversity_ribbon(kidney.hill_long[kidney.hill_long$diversity_type == "Tradi
                       x_var = "time_numeric",
                       time_keep  = c(0, 3, 6, 12), 
                       facet_by = "hla_mismatch")
-ggsave("output/viz/kidney_q0_byStatus_facetHLA_Traditional.pdf", height = 4, width = 6)
+ggsave("output/viz/kidney_q0_byStatus_facetHLA_Traditional.pdf", height = 4, width = 8)
 
 plot_diversity_ribbon(kidney.hill_long[kidney.hill_long$diversity_type == "Traditional",],
                       hill_order = "q1",
@@ -690,7 +690,7 @@ plot_diversity_ribbon(kidney.hill_long[kidney.hill_long$diversity_type == "Tradi
                       x_var = "time_numeric",
                       time_keep  = c(0, 3, 6, 12), 
                       facet_by = "hla_mismatch")
-ggsave("output/viz/kidney_q1_byStatus_facetHLA_Traditional.pdf", height = 4, width = 6)
+ggsave("output/viz/kidney_q1_byStatus_facetHLA_Traditional.pdf", height = 4, width = 8)
 
 plot_diversity_ribbon(kidney.hill_long[kidney.hill_long$diversity_type == "Traditional",],
                       hill_order = "q2",
@@ -699,7 +699,7 @@ plot_diversity_ribbon(kidney.hill_long[kidney.hill_long$diversity_type == "Tradi
                       time_keep  = c(0, 3, 6, 12), 
                       facet_by = "hla_mismatch", 
                       levels = c("3","4","5","6"))
-ggsave("output/viz/kidney_q2_byStatus_facetHLA_Traditional.pdf", height = 4, width = 6)
+ggsave("output/viz/kidney_q2_byStatus_facetHLA_Traditional.pdf", height = 4, width = 8)
 
 # Plotting Class Diversity
 
@@ -709,7 +709,7 @@ plot_diversity_ribbon(kidney.hill_long[kidney.hill_long$diversity_type == "Class
                       x_var = "time_numeric",
                       time_keep  = c(0, 3, 6, 12), 
                       facet_by = "induction")
-ggsave("output/viz/kidney_q0_byStatus_facetInduction_Class.pdf", height = 4, width = 6)
+ggsave("output/viz/kidney_q0_byStatus_facetInduction_Class.pdf", height = 4, width = 8)
 
 plot_diversity_ribbon(kidney.hill_long[kidney.hill_long$diversity_type == "Class",],
                       hill_order = "q1",
@@ -717,7 +717,7 @@ plot_diversity_ribbon(kidney.hill_long[kidney.hill_long$diversity_type == "Class
                       x_var = "time_numeric",
                       time_keep  = c(0, 3, 6, 12), 
                       facet_by = "induction")
-ggsave("output/viz/kidney_q1_byStatus_facetInduction_Class.pdf", height = 4, width = 6)
+ggsave("output/viz/kidney_q1_byStatus_facetInduction_Class.pdf", height = 4, width = 8)
 
 plot_diversity_ribbon(kidney.hill_long[kidney.hill_long$diversity_type == "Class",],
                       hill_order = "q2",
@@ -725,7 +725,7 @@ plot_diversity_ribbon(kidney.hill_long[kidney.hill_long$diversity_type == "Class
                       x_var = "time_numeric",
                       time_keep  = c(0, 3, 6, 12), 
                       facet_by = "induction")
-ggsave("output/viz/kidney_q2_byStatus_facetInduction_Class.pdf", height = 4, width = 6)
+ggsave("output/viz/kidney_q2_byStatus_facetInduction_Class.pdf", height = 4, width = 8)
 
 
 plot_diversity_ribbon(kidney.hill_long[kidney.hill_long$diversity_type == "Class",],
@@ -735,7 +735,7 @@ plot_diversity_ribbon(kidney.hill_long[kidney.hill_long$diversity_type == "Class
                       time_keep  = c(0, 3, 6, 12), 
                       facet_by = "status", 
                       levels = c("Stable", "Borderline", "Reject"))
-ggsave("output/viz/kidney_q0_byInduction_facetStatus_Class.pdf", height = 4, width = 6)
+ggsave("output/viz/kidney_q0_byInduction_facetStatus_Class.pdf", height = 4, width = 8)
 
 plot_diversity_ribbon(kidney.hill_long[kidney.hill_long$diversity_type == "Class",],
                       hill_order = "q1",
@@ -744,7 +744,7 @@ plot_diversity_ribbon(kidney.hill_long[kidney.hill_long$diversity_type == "Class
                       time_keep  = c(0, 3, 6, 12), 
                       facet_by = "status", 
                       levels = c("Stable", "Borderline", "Reject"))
-ggsave("output/viz/kidney_q1_byInduction_facetStatus_Class.pdf", height = 4, width = 6)
+ggsave("output/viz/kidney_q1_byInduction_facetStatus_Class.pdf", height = 4, width = 8)
 
 plot_diversity_ribbon(kidney.hill_long[kidney.hill_long$diversity_type == "Class",],
                       hill_order = "q2",
@@ -753,7 +753,7 @@ plot_diversity_ribbon(kidney.hill_long[kidney.hill_long$diversity_type == "Class
                       time_keep  = c(0, 3, 6, 12), 
                       facet_by = "status", 
                       levels = c("Stable", "Borderline", "Reject"))
-ggsave("output/viz/kidney_q2_byInduction_facetStatus_Class.pdf", height = 4, width = 6)
+ggsave("output/viz/kidney_q2_byInduction_facetStatus_Class.pdf", height = 4, width = 8)
 
 plot_diversity_ribbon(kidney.hill_long[kidney.hill_long$diversity_type == "Class",],
                       hill_order = "q0",
@@ -761,7 +761,7 @@ plot_diversity_ribbon(kidney.hill_long[kidney.hill_long$diversity_type == "Class
                       x_var = "time_numeric",
                       time_keep  = c(0, 3, 6, 12), 
                       facet_by = "hla_mismatch")
-ggsave("output/viz/kidney_q0_byStatus_facetHLA_Class.pdf", height = 4, width = 6)
+ggsave("output/viz/kidney_q0_byStatus_facetHLA_Class.pdf", height = 4, width = 8)
 
 plot_diversity_ribbon(kidney.hill_long[kidney.hill_long$diversity_type == "Class",],
                       hill_order = "q1",
@@ -769,7 +769,7 @@ plot_diversity_ribbon(kidney.hill_long[kidney.hill_long$diversity_type == "Class
                       x_var = "time_numeric",
                       time_keep  = c(0, 3, 6, 12), 
                       facet_by = "hla_mismatch")
-ggsave("output/viz/kidney_q1_byStatus_facetHLA_Class.pdf", height = 4, width = 6)
+ggsave("output/viz/kidney_q1_byStatus_facetHLA_Class.pdf", height = 4, width = 8)
 
 plot_diversity_ribbon(kidney.hill_long[kidney.hill_long$diversity_type == "Class",],
                       hill_order = "q2",
@@ -778,13 +778,13 @@ plot_diversity_ribbon(kidney.hill_long[kidney.hill_long$diversity_type == "Class
                       time_keep  = c(0, 3, 6, 12), 
                       facet_by = "hla_mismatch", 
                       levels = c("3","4","5","6"))
-ggsave("output/viz/kidney_q2_byStatus_facetHLA_Class.pdf", height = 4, width = 6)
+ggsave("output/viz/kidney_q2_byStatus_facetHLA_Class.pdf", height = 4, width = 8)
 ```
 
 # Building Networks
 
 | Metric            | What is quantified                                           | How it is calculated                                | How to read a high vs. low value                                                            |
-|-------------------|--------------------------------------------------------------|-----------------------------------------------------|---------------------------------------------------------------------------------------------|
+|------------------|------------------|------------------|-------------------|
 | `n_vert`          | Network *size* in terms of unique clonotypes                 | Vertex (node) count                                 | High → rich repertoire; low → many repeated draws or strict filters trimmed rare clonotypes |
 | `n_edge`          | Absolute number of similarity links                          | Edge count                                          | High → many sequences are similar (dense); low → sparse connections                         |
 | `density`         | Proportion of realized edges                                 | `E / choose(V, 2)` for undirected graphs            | 0 = disconnected; 1 = fully connected; increases sharply with small edge additions          |
