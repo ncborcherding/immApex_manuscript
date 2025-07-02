@@ -104,35 +104,48 @@ bootstrap_diversity <- function(rep_list,
     
     message("--- Processing repertoire: ", rep_name, " ---")
     rep_df <- rep_list[[rep_name]]
-    expanded_seqs <- rep(rep_df[[seq_col]], times = rep_df[[count_col]])
+    
+    # Efficiently get probabilities for sampling unique sequences
+    orig_probs <- rep_df[[count_col]] / sum(rep_df[[count_col]])
+    unique_seqs_orig <- rep_df[[seq_col]]
     
     message("Running ", n_boot, " bootstrap replicates...")
     boot_replicates <- replicate(n_boot, {
       
-      # i. Create a bootstrap sample and get unique sequences/frequencies.
-      boot_sample_seqs <- sample(expanded_seqs, size = rarefy_to, replace = TRUE)
-      sample_counts <- as.data.frame(table(boot_sample_seqs), stringsAsFactors = FALSE)
-      colnames(sample_counts) <- c("seq", "count")
+      # i. EFFICIENT bootstrap sampling using probabilities
+      boot_indices <- sample.int(n = length(unique_seqs_orig),
+                                 size = rarefy_to,
+                                 replace = TRUE,
+                                 prob = orig_probs)
       
-      p_vector <- sample_counts$count / rarefy_to
-      unique_seqs_in_sample <- sample_counts$seq
+      # Get counts and sequences for the bootstrap sample
+      boot_counts_table <- table(boot_indices)
       
-      # ii. Calculate Traditional Diversity 
-      trad_divs <- sapply(qs, function(q) .calculate_traditional_diversity_q(p_vector, q))
+      # Match sampled indices back to original sequences
+      sampled_indices <- as.numeric(names(boot_counts_table))
+      unique_seqs_in_sample <- unique_seqs_orig[sampled_indices]
+      sample_counts <- as.numeric(boot_counts_table)
       
-      # iii. Calculate Class Diversity 
+      # ii. Calculate proportion vector
+      p_vector <- sample_counts / rarefy_to
+      
+      # iii. Calculate Traditional Diversity 
+      trad_divs <- vapply(qs, function(q) .calculate_traditional_diversity_q(p_vector, q), numeric(1))
+      
+      # iv. Calculate Class Diversity 
       Zp_vector <- calculate_zp_cpp(unique_seqs_in_sample, p_vector, s_param)
-      class_divs <- sapply(qs, function(q) .calculate_class_diversity_q(p_vector, Zp_vector, q))
+      class_divs <- vapply(qs, function(q) .calculate_class_diversity_q(p_vector, Zp_vector, q), numeric(1))
       
-      # iv. Combine results for this replicate.
+      # v. Combine results for this replicate.
       rbind(Traditional = trad_divs, Class = class_divs)
-    }, simplify = "array") # Produces a [diversity_type, q, replicate] array
+    }, simplify = "array")
     
     # Tidy results...
     results_df <- as.data.frame.table(boot_replicates, responseName = "diversity")
-    colnames(results_df)[1:3] <- c("diversity_type", "q_value", "replicate")
+    colnames(results_df)[1:3] <- c("diversity_type", "q_idx", "replicate")
     results_df$repertoire <- rep_name
-    results_df$q_value <- paste0("q", qs)[as.numeric(results_df$q_value)]
+    results_df$q_value <- paste0("q", qs[as.numeric(results_df$q_idx)])
+    results_df$q_idx <- NULL
     
     return(results_df)
   })
@@ -144,9 +157,13 @@ bootstrap_diversity <- function(rep_list,
   if (return_dist) {
     return(tibble::as_tibble(final_results_long))
   } else {
+    # Ensure dplyr is loaded
+    if (!requireNamespace("dplyr", quietly = TRUE)) {
+      stop("Package 'dplyr' needed for summarization. Please install it.")
+    }
     summary_stats <- final_results_long %>%
-      group_by(repertoire, diversity_type, q_value) %>%
-      summarize(
+      dplyr::group_by(repertoire, diversity_type, q_value) %>%
+      dplyr::summarize(
         mean = mean(diversity),
         median = median(diversity),
         sd = sd(diversity),
