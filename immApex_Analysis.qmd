@@ -35,6 +35,7 @@ library(igraph)
 library(tidyr)
 library(Rcpp)
 library(glue)
+library(immApex)
 source("./R/utils.R")
 source("./R/bootstrap_diversity.R")
 source("./R/plot_diversity_ribbon.R") 
@@ -959,6 +960,12 @@ processed_files <- map(all_sample_ids, ~ process_and_save_network(
                        repertoire_data = repertoire.list))
 
 
+```
+
+# Gene Usage Quantification
+
+```{r}
+x <- immApex::calculateGeneUsage(repertoire.list[[1]], c("v","j"),   summary = "proportion")
 ```
 
 # Still Working On
