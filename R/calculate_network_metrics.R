@@ -80,47 +80,38 @@ calculate_network_metrics <- function(edges,
   unique.labels <- unique(unlist(label_vectors))
   if (length(unique.labels) > 0) {
     # Get the actual vertex objects/IDs for the nodes of interest
-    nodes_of_interest_vids <- V(g)[name %in% unique.labels]
+    nodes_of_interest_names <- names(V(g)[name %in% unique.labels])
     
-    ego_graphs <- igraph::make_ego_graph(g, 
-                                         order = 1,
-                                         nodes = nodes_of_interest_vids)
-    
-    # Ensure the names of the ego_graphs list are the receptor IDs
-    names(ego_graphs) <- names(nodes_of_interest_vids)
-    
-    # Calculate summary stats for each ego network
-    ego_summary <- purrr::map2_dfr(
-      .x = ego_graphs,
-      .y = names(ego_graphs),
-      .f = ~{
-        # Get the neighbors (alters) of the current ego
-        alters <- neighbors(g, .y)
-        alters_names <- names(alters)
-        
-        # Calculate homophily
-        interesting_alters_count <- sum(alters_names %in% unique.labels)
-        total_alters_count <- length(alters_names)
-        
-        # Avoid division by zero if a node has no neighbors
-        homophily_ratio <- if (total_alters_count > 0) {
-          interesting_alters_count / total_alters_count
-        } else {
-          NA_real_
-        }
-        
-        # Build the summary tibble
-        tibble::tibble(
-          node_id           = .y,
-          ego_size          = igraph::vcount(.x), # ego + alters
-          ego_edges         = igraph::ecount(.x),
-          ego_density       = igraph::edge_density(.x, loops = FALSE),
-          constraint        = node_constraints[.y],
-          homophily_ratio   = homophily_ratio,
-          ties_among_alters = igraph::ecount(.x) - (igraph::vcount(.x) - 1)
-        )
+    # Iterate through the node names, not a list of graphs
+    ego_summary <- purrr::map_dfr(nodes_of_interest_names, ~{
+      # .x is now the node name (e.g., "receptor123")
+      
+      # Create the ego graph for THIS node only
+      ego_graph_single <- igraph::make_ego_graph(g, order = 1, nodes = .x)[[1]]
+      
+      alters <- neighbors(g, .x)
+      alters_names <- names(alters)
+      
+      interesting_alters_count <- sum(alters_names %in% unique.labels)
+      total_alters_count <- length(alters_names)
+      
+      homophily_ratio <- if (total_alters_count > 0) {
+        interesting_alters_count / total_alters_count
+      } else {
+        NA_real_
       }
-    )
+      
+      # Build the summary tibble for this single node
+      tibble::tibble(
+        node_id           = .x,
+        ego_size          = igraph::vcount(ego_graph_single),
+        ego_edges         = igraph::ecount(ego_graph_single),
+        ego_density       = igraph::edge_density(ego_graph_single, loops = FALSE),
+        constraint        = node_constraints[.x],
+        homophily_ratio   = homophily_ratio,
+        ties_among_alters = igraph::ecount(ego_graph_single) - (igraph::vcount(ego_graph_single) - 1)
+      )
+    })
   }
 
   node_tbl <- left_join(node_tbl, ego_summary)
