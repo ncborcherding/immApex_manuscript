@@ -180,6 +180,9 @@ groups_by_v <- clone_summary %>%
   group_by(v) %>%
   group_split()
 
+# Removing V list elements with < 150 unique CDR3 sequences
+groups_by_v <- Filter(function(x) is.data.frame(x) && nrow(x) >= 150, groups_by_v)
+
 list_of_edge_lists <- parallel::mclapply(groups_by_v, function(group_df) {
   if (nrow(group_df) < 2) {
     return(NULL)
