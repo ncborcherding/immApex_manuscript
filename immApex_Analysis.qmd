@@ -115,7 +115,7 @@ names(repertoire.list) <- repertoire.files
 saveRDS(repertoire.list, "output/ProcessedData/Overall_RepertoireList.rds")
 ```
 
-## Making a universal count data frame
+## Making a Universal count data frame
 
 ```{r eval = FALSE}
 meta_df <- readRDS("output/ProcessedData/Overall_MetaData.rds")
@@ -196,6 +196,10 @@ list_of_edge_lists <- parallel::mclapply(groups_by_v, function(group_df) {
     threshold  = 0.8
   )
 })
+
+overall_edgelist <- do.call(rbind, list_of_edge_lists)
+
+saveRDS(overall_edgelist, "output/ProcessedData/Network_Summary.rds")
 ```
 
 # Examining the Diversity in Repertoires
