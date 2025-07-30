@@ -1,5 +1,5 @@
 ---
-title: "Pooled Negative Sample Validation"
+title: "Exploring Transplant Repertoires"
 author: "Nick Borcherding"
 date: "`r format(Sys.Date(), '%B %d, %Y')`"
 format:
@@ -14,6 +14,8 @@ format:
     fontsize: 11pt
 editor: visual
 ---
+
+# Loading Libraries and Functions
 
 ```{r include=FALSE}
 knitr::opts_chunk$set(echo = TRUE, 
@@ -890,7 +892,18 @@ process_and_save_network <- function(sample_id,
   subset_df <- bind_rows(repertoire_data[subset_samples], 
                          .id = "file_name") %>%
     left_join(meta_data, by = "file_name")
+  
 
+  subset_df <- subset_df[subset_df$v != "NA",]
+  subset_df <- subset_df[subset_df$j != "NA",]
+  subset_df$prior_transplant[subset_df$prior_transplant == "NO"] <- "No"
+  subset_df$v <- sub(",.*", "", subset_df$v)
+
+  low.v <- names(which(table(subset_df$v) <= 50))
+  if(length(low.v) > 0) {
+    subset_df <- subset_df[!subset_df$v %in% low.v,]
+  }
+  
   # 2. Summarise Clones
   clone_summary <- subset_df %>%
     mutate(is_drtc = (assay == "DRTCs")) %>%
@@ -984,8 +997,8 @@ process_and_save_network <- function(sample_id,
 
 
 all_sample_ids <- unique(meta_df$sample_id)
-already_done <- stringr::str_remove(list.files("output/ProcessedData/individualNetworks/"), ".rds")
-all_sample_ids <- setdiff(all_sample_ids, already_done)
+#already_done <- stringr::str_remove(list.files("output/ProcessedData/individualNetworks/"), ".rds")
+#all_sample_ids <- setdiff(all_sample_ids, already_done)
 processed_files <- map(all_sample_ids, ~ process_and_save_network(
                        sample_id = .x,
                        meta_data = meta_df,
@@ -1061,7 +1074,7 @@ ggplot(coef_df, aes(x = term, y = exp(estimate))) +
 ```
 
 | Metric            | What is quantified                                           | How it is calculated                                | How to read a high vs. low value                                                            |
-|----------------|----------------|----------------|------------------------|
+|-----------------|-----------------|-----------------|----------------------|
 | `n_vert`          | Network *size* in terms of unique clonotypes                 | Vertex (node) count                                 | High → rich repertoire; low → many repeated draws or strict filters trimmed rare clonotypes |
 | `n_edge`          | Absolute number of similarity links                          | Edge count                                          | High → many sequences are similar (dense); low → sparse connections                         |
 | `density`         | Proportion of realized edges                                 | `E / choose(V, 2)` for undirected graphs            | 0 = disconnected; 1 = fully connected; increases sharply with small edge additions          |

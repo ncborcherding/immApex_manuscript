@@ -37,10 +37,10 @@ calculate_network_metrics <- function(edges,
   
   ## ── Node-level metrics ─────────────────────────────────────────────────
   deg     <- igraph::degree(g, mode = "all")
-  btwn    <- igraph::betweenness(g, directed = directed, cutoff = 4)
+  #btwn    <- igraph::betweenness(g, directed = directed, cutoff = 4)
   pr      <- igraph::page_rank(g)$vector
   eig     <- igraph::eigen_centrality(g, directed = directed)$vector
-  clos    <- igraph::closeness(g, mode = "all", normalized = TRUE, cutoff = 4)
+  #clos    <- igraph::closeness(g, mode = "all", normalized = TRUE, cutoff = 4)
   clcoef  <- igraph::transitivity(g, type = "local")
   
   # community detection (works for weighted graphs too)
@@ -50,8 +50,8 @@ calculate_network_metrics <- function(edges,
   node_tbl <- tibble::tibble(
     node_id          = names(deg),
     degree           = deg,
-    betweenness      = btwn,
-    closeness        = clos,
+    #betweenness      = btwn,
+    #closeness        = clos,
     pagerank         = pr,
     eigen_centrality = eig,
     clust_coef       = ifelse(is.nan(clcoef), NA, clcoef),
