@@ -997,8 +997,8 @@ process_and_save_network <- function(sample_id,
 
 
 all_sample_ids <- unique(meta_df$sample_id)
-#already_done <- stringr::str_remove(list.files("output/ProcessedData/individualNetworks/"), ".rds")
-#all_sample_ids <- setdiff(all_sample_ids, already_done)
+already_done <- stringr::str_remove(list.files("output/ProcessedData/individualNetworks/"), ".rds")
+all_sample_ids <- setdiff(all_sample_ids, already_done)
 processed_files <- map(all_sample_ids, ~ process_and_save_network(
                        sample_id = .x,
                        meta_data = meta_df,
