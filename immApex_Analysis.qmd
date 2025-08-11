@@ -43,6 +43,7 @@ source("./R/bootstrap_diversity.R")
 source("./R/plot_diversity_ribbon.R") 
 source("./R/plot_diversity_violin.R")
 source("./R/calculate_network_metrics.R")
+source("./R/plot_network_metrics.R")
 
 source("~/Documents/GitHub/ImmApex/R/Diversity.R")
 source("~/Documents/GitHub/ImmApex/R/utils.R")
@@ -832,6 +833,136 @@ plot_diversity_ribbon(kidney.hill_long[kidney.hill_long$diversity_type == "Class
 ggsave("output/viz/kidney_q2_byStatus_facetHLA_Class.pdf", height = 4, width = 8)
 ```
 
+# Visualizing Network Metrics
+
+## Patient-Specific Network Metrics
+
+Here we will visualize the graph-level metrics for each patient's network.
+
+```{r}
+# Load patient-specific network data
+network_files <- list.files("output/ProcessedData/individualNetworks/", pattern = "\\.rds$", full.names = TRUE)
+
+patient_network_metrics <- purrr::map_dfr(network_files, ~{
+  data <- readRDS(.x)
+  # Extract sample_id from filename
+  sample_id <- stringr::str_remove(basename(.x), "\\.rds$")
+  # Return the graph_summary tibble with sample_id
+  if (!is.null(data$network_summary$graph_summary)) {
+    data$network_summary$graph_summary %>%
+      dplyr::mutate(sample_id = sample_id)
+  }
+})
+
+# Merge with metadata
+meta_df <- readRDS("output/ProcessedData/Overall_MetaData.rds")
+patient_network_metrics <- dplyr::left_join(patient_network_metrics, meta_df, by = "sample_id")
+
+# Get a list of metrics to plot
+metrics_to_plot <- c("density", "n_edge", "giant_comp_fraction", "modularity_louvain", "mean_degree")
+```
+
+### By Status (at baseline)
+
+```{r}
+for (metric in metrics_to_plot) {
+  p <- plot_network_violin(
+    data = patient_network_metrics,
+    metric_col = metric,
+    x_var = "status",
+    levels = c("Stable", "Borderline", "Reject"),
+    filter_var = "time_numeric",
+    filter_keep = 0
+  )
+  print(p)
+  ggsave(paste0("output/viz/PatientNetwork_", metric, "_byStatus.pdf"), plot = p, height = 4, width = 6)
+}
+```
+
+### By Induction (at baseline)
+
+```{r}
+for (metric in metrics_to_plot) {
+  p <- plot_network_violin(
+    data = patient_network_metrics,
+    metric_col = metric,
+    x_var = "induction",
+    levels = c("campath", "simulect", "solumedrol"),
+    filter_var = "time_numeric",
+    filter_keep = 0
+  )
+  print(p)
+  ggsave(paste0("output/viz/PatientNetwork_", metric, "_byInduction.pdf"), plot = p, height = 4, width = 6)
+}
+```
+
+### By HLA Mismatch (at baseline)
+
+```{r}
+patient_network_metrics$hla_mismatch <- as.character(patient_network_metrics$hla_mismatch)
+for (metric in metrics_to_plot) {
+  p <- plot_network_violin(
+    data = patient_network_metrics,
+    metric_col = metric,
+    x_var = "hla_mismatch",
+    filter_var = "time_numeric",
+    filter_keep = 0
+  )
+  print(p)
+  ggsave(paste0("output/viz/PatientNetwork_", metric, "_byHLAMismatch.pdf"), plot = p, height = 4, width = 6)
+}
+```
+
+## Bootstrap Network Metrics
+
+Here we visualize the distribution of network metrics from bootstrapping.
+
+### PBMC
+
+```{r}
+# We need to re-load the repertoire list and metadata if not already in the environment
+repertoire.list <- readRDS("output/ProcessedData/Overall_RepertoireList.rds")
+meta_df <- readRDS("output/ProcessedData/Overall_MetaData.rds")
+
+pbmc.idx <- grep("PBMC", names(repertoire.list))
+pbmc.list <- repertoire.list[pbmc.idx]
+pbmc.list <- pbmc.list[-which(as.numeric(unlist(lapply(pbmc.list, nrow))) < 1000)]
+
+# Plot bootstrap metrics for PBMC by status at baseline
+p_pbmc <- plot_bootstrap_metrics_violin(
+  rep_list = pbmc.list,
+  meta_df = meta_df,
+  x_var = "status",
+  levels = c("Stable", "Borderline", "Reject"),
+  filter_var = "time_numeric",
+  filter_keep = 0,
+  n_boot = 100 # Using a smaller n_boot for speed in this example
+)
+print(p_pbmc)
+ggsave("output/viz/Bootstrap_PBMC_Metrics_byStatus.pdf", plot = p_pbmc, height = 8, width = 12)
+```
+
+### Kidney
+
+```{r}
+kidney.idx <- grep("kidney|Kidney", names(repertoire.list))
+kidney.list <- repertoire.list[kidney.idx]
+kidney.list <- kidney.list[-which(as.numeric(unlist(lapply(kidney.list, nrow))) < 500)]
+
+# Plot bootstrap metrics for Kidney by status at baseline
+p_kidney <- plot_bootstrap_metrics_violin(
+  rep_list = kidney.list,
+  meta_df = meta_df,
+  x_var = "status",
+  levels = c("Stable", "Borderline", "Reject"),
+  filter_var = "time_numeric",
+  filter_keep = 0,
+  n_boot = 100 # Using a smaller n_boot for speed
+)
+print(p_kidney)
+ggsave("output/viz/Bootstrap_Kidney_Metrics_byStatus.pdf", plot = p_kidney, height = 8, width = 12)
+```
+
 # Building Networks
 
 | Metric            | What is quantified                                           | How it is calculated                                | How to read a high vs. low value                                                            |
@@ -887,7 +1018,7 @@ saveRDS(DRTC.network, "output/ProcessedData/DRTC_Network.rds")
 
 ## Patient-specific Networks
 
-```{r eval = FALSE}
+```{r eval = !dir.exists("output/ProcessedData/individualNetworks") || length(list.files("output/ProcessedData/individualNetworks/")) == 0}
 meta_df <- readRDS("output/ProcessedData/Overall_MetaData.rds")
 repertoire.list <- readRDS("output/ProcessedData/Overall_RepertoireList.rds")
 
