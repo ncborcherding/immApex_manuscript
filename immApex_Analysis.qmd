@@ -44,6 +44,7 @@ source("./R/bootstrap_network.R")
 source("./R/plot_diversity_ribbon.R") 
 source("./R/plot_diversity_violin.R")
 source("./R/calculate_network_metrics.R")
+source("./R/tune_clustering.R")
 
 source("~/Documents/GitHub/ImmApex/R/Diversity.R")
 source("~/Documents/GitHub/ImmApex/R/utils.R")
@@ -203,6 +204,66 @@ list_of_edge_lists <- parallel::mclapply(groups_by_v, function(group_df) {
 overall_edgelist <- do.call(rbind, list_of_edge_lists)
 
 saveRDS(overall_edgelist, "output/ProcessedData/Network_Summary.rds")
+```
+
+# Universal Network Analysis
+
+In this section, we analyze the structure of the entire, universal network. We first use a bootstrapping approach to find the optimal resolution for Louvain clustering, then apply this parameter to the full network to identify communities and calculate a comprehensive set of metrics.
+
+## Tuning Cluster Resolution
+
+Because the universal network is massive, we tune the `resolution` parameter on a 10% sample of the network to find the setting that maximizes modularity. This gives us a data-driven optimal parameter without the computational expense of running the analysis on the full network multiple times.
+
+```{r}
+# Load the full edgelist if not already in memory
+if (!exists("overall_edgelist")) {
+  overall_edgelist <- readRDS("output/ProcessedData/Network_Summary.rds")
+}
+
+# Create the full graph object
+g_universal <- igraph::graph_from_data_frame(overall_edgelist, directed = FALSE)
+
+# Define the range of resolution parameters to test
+resolution_range <- seq(0.2, 2.0, by = 0.2)
+
+# Run the tuning function
+# Note: n_boots can be increased for more robust results on a real run.
+tuning_results <- tune_cluster_resolution(
+  g = g_universal,
+  resolutions = resolution_range,
+  sample_frac = 0.1,
+  n_boots = 5
+)
+
+# Print the tuning results
+print(tuning_results)
+
+# Select the best resolution
+best_resolution <- tuning_results$resolution[which.max(tuning_results$mean_modularity)]
+cat(paste("\nBest resolution found:", best_resolution, "\n"))
+```
+
+## Calculating Final Network Metrics
+
+Now, we apply the optimal resolution to the entire universal network to get the final cluster assignments and a full suite of network metrics, including node-level, graph-level, and cluster-level summaries.
+
+```{r}
+# Calculate metrics on the full universal network using the best resolution
+universal_network_analysis <- calculate_network_metrics(
+  edges = overall_edgelist,
+  resolution = best_resolution
+)
+
+# Save the complete analysis results
+saveRDS(
+  universal_network_analysis,
+  "output/ProcessedData/Universal_Network_Analysis.rds"
+)
+
+# The results are a list containing three data frames:
+# 1. universal_network_analysis$node_metrics
+# 2. universal_network_analysis$graph_summary
+# 3. universal_network_analysis$cluster_summary (newly added)
 ```
 
 # Examining the Diversity in Repertoires
