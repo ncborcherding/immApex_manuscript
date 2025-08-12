@@ -18,7 +18,8 @@
 calculate_network_metrics <- function(edges,
                                       directed      = FALSE,
                                       label_vectors = NULL,
-                                      ego           = FALSE) {
+                                      ego           = FALSE,
+                                      resolution    = 1) {
   
   ## ── Input hygiene ──────────────────────────────────────────────────────
   if (!is.data.frame(edges)) edges <- as.data.frame(edges)
@@ -44,7 +45,7 @@ calculate_network_metrics <- function(edges,
   clcoef  <- igraph::transitivity(g, type = "local")
   
   # community detection (works for weighted graphs too)
-  comm    <- igraph::cluster_louvain(igraph::as_undirected(g))
+  comm    <- igraph::cluster_louvain(igraph::as_undirected(g), resolution = resolution)
   comm_id <- igraph::membership(comm)
   
   node_tbl <- tibble::tibble(
@@ -116,6 +117,24 @@ calculate_network_metrics <- function(edges,
 
   node_tbl <- left_join(node_tbl, ego_summary)
   
+  # Cluster-level metrics
+  cluster_summary <- tibble::tibble(
+    community_id = igraph::sizes(comm) %>% names() %>% as.numeric(),
+    n_nodes = igraph::sizes(comm) %>% as.integer()
+  ) %>%
+    dplyr::mutate(
+      metrics = purrr::map(community_id, function(id) {
+        cluster_nodes <- which(igraph::membership(comm) == id)
+        subgraph <- igraph::induced_subgraph(g, cluster_nodes)
+
+        tibble::tibble(
+          n_edges = igraph::ecount(subgraph),
+          density = igraph::edge_density(subgraph, loops = FALSE)
+        )
+      })
+    ) %>%
+    tidyr::unnest(metrics)
+
   # Graph-level metrics 
   comp      <- igraph::components(g)
   assortlab <- if (!is.null(label_vectors) && length(label_vectors) == 1L) {
@@ -143,6 +162,7 @@ calculate_network_metrics <- function(edges,
   # Return
   list(
     node_metrics  = node_tbl,
-    graph_summary = graph_tbl
+    graph_summary = graph_tbl,
+    cluster_summary = cluster_summary
   )
 }
