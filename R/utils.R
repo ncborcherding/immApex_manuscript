@@ -1,3 +1,64 @@
+suppressPackageStartupMessages({
+  library(dplyr)
+  library(stringr)
+  library(purrr)
+  library(readr)
+  library(data.table) # fast I/O
+  library(rlang)
+  library(tidyr)
+  library(glue)
+  library(igraph)
+  library(viridis)
+  library(ggplot2)
+  library(immApex)
+})
+
+
+# ---- Logging ---------------------------------------------------------------
+log_message <- function(...) {
+  msg <- paste0("[", format(Sys.time(), "%Y-%m-%d %H:%M:%S"), "] ", paste0(..., collapse = ""))
+  message(msg)
+}
+
+
+# ---- Robust, fast TSV(.gz) reader ----------------------------------------
+read_repertoire_tsv <- function(path) {
+  # fread handles gz automatically; returns data.table
+  dt <- data.table::fread(path, sep = "\t", showProgress = FALSE)
+  as_tibble(dt)
+}
+
+
+# ---- Small helpers used throughout ---------------------------------------
+collapse_unique <- function(x) {
+  x <- unique(na.omit(x)); if (length(x) == 0) return(NA_character_)
+  paste(x, collapse = "; ")
+}
+
+
+collapse_one <- function(x) {
+  ux <- unique(na.omit(x))
+  if (length(ux) == 0) return(NA_character_)
+  if (length(ux) == 1) return(ux)
+  paste0(ux[1], ";+") # mark ambiguity succinctly
+}
+
+
+summarise_cell_subset <- function(x) {
+  u <- sort(unique(na.omit(unlist(x))))
+  if (!length(u)) return(NA_character_)
+  if (length(u) == 1) return(u)
+  "Mixed"
+}
+
+
+summarise_tissue <- function(x) {
+  u <- sort(unique(na.omit(unlist(x))))
+  if (!length(u)) return(NA_character_)
+  if (length(u) == 1) return(u)
+  "Mixed"
+}
+
 # convert the raw time-point label to months (numeric)
 to_months <- function(tp) {
   case_when(
@@ -116,3 +177,6 @@ summarise_tissue <- function(levels) {
 }
 
 safe_ratio <- function(num, den_plus1) num / den_plus1     
+
+# Optional GC wrapper for large objects
+rm_gc <- function(...) { rm(..., envir = parent.frame()); invisible(gc()) }
