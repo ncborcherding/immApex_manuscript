@@ -4,6 +4,8 @@ suppressPackageStartupMessages({
   library(glue)
 })
 
+setwd("~/Documents/GitHub/immApex_manuscript")
+
 
 here <- function(...) normalizePath(file.path(...), mustWork = FALSE)
 
@@ -21,34 +23,17 @@ main <- function(cfg_path = here("config", "config.yml")) {
   source(here("R", "utils.R"))
   source(here("R", "01_import.R"))
   source(here("R", "02_process.R"))
-  source(here("R", "03_diversity.R"))
-  source(here("R", "04_network_build.R"))
-  source(here("R", "05_network_metrics.R"))
-  source(here("R", "06_bootstrap.R"))
+  source(here("R", "03_build_network.R"))
   
   
   log_message("1) Importing metadata + repertoires …")
   out1 <- step01_import(cfg)
   
-  
   log_message("2) Processing & clone summary …")
   out2 <- step02_process(cfg, out1)
   
-  
-  log_message("3) Diversity (PBMC/Kidney/DRTC) …")
-  step03_diversity(cfg, out1)
-  
-  
-  log_message("4) Global network (by V gene) …")
-  step04_network_build(cfg)
-  
-  
-  log_message("5) Patient-specific networks + metrics …")
-  step05_network_metrics(cfg, out1)
-  
-  
-  log_message("6) Bootstrap diversity & networks …")
-  step06_bootstrap(cfg, out1)
+  log_message("3) Patient-specific networks + metrics …")
+  step03_build_network(cfg, out1)
   
   
   log_message("✔ Pipeline complete.")

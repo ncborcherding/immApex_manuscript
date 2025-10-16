@@ -3,9 +3,10 @@
 paths:
   data_dir: "data/Sanders_IA_2024/tsvs"
   sample_overview: "data/Sanders_IA_2024/Sanders_IA_2024_sample_overview.tsv"
-  supplemental_xlsx: "data/Sanders_IA_2024/SupplementalTable2.xlsx"
-  processed_dir: "output/ProcessedData"
-  viz_dir: "output/viz"
+  supplemental_xlsx: "data/Sanders_IA_2024/HLA_TCR_Meta.xlsx"
+  processed_dir: "output/Objects"
+  viz_dir: "output/Visuals"
+  summary_dir: "output/Summaries"
 
 filters:
   exclude_patterns: ["Urine"] # file name substrings to drop
@@ -16,8 +17,7 @@ filters:
   min_v_per_sample: 50
 
 network:
-  similarity_threshold: 0.8 # for amino-acid similarity (immApex::buildNetwork)
-  threshold_patient_network: 3 # patient-specific network (stricter)
+  similarity_threshold: 0.7 
 
 bootstrap:
   n_boot_diversity: 1000
