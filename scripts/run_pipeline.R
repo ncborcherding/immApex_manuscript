@@ -24,16 +24,20 @@ main <- function(cfg_path = here("config", "config.yml")) {
   source(here("R", "01_import.R"))
   source(here("R", "02_process.R"))
   source(here("R", "03_build_network.R"))
+  source(here("R", "04_quantify_networks"))
   
   
-  log_message("1) Importing metadata + repertoires …")
+  log_message("1) Importing metadata + repertoires...")
   out1 <- step01_import(cfg)
   
-  log_message("2) Processing & clone summary …")
+  log_message("2) Processing & clone summary...")
   out2 <- step02_process(cfg, out1)
   
-  log_message("3) Patient-specific networks + metrics …")
+  log_message("3) Patient-specific networks...")
   step03_build_network(cfg, out1)
+  
+  log_message("4) Quantifying metrics across networks...")
+  step04_quantify_networks(cfg)
   
   
   log_message("✔ Pipeline complete.")
