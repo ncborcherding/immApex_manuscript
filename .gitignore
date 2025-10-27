@@ -4,3 +4,7 @@ output/ProcessedData/Overall_MetaData.rds
 output/ProcessedData/Overall_RepertoireList.rds
 *.rds
 *.rds
+output/Objects/integrated_metadata.csv
+data/Sanders_IA_2024/HLA_TCR_Meta.xlsx
+output/Objects/Overall_MetaData.csv
+output/Summaries/QC/samples_below_threshold.csv
