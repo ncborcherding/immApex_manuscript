@@ -1,47 +1,23 @@
-#!/usr/bin/env Rscript
-suppressPackageStartupMessages({
-  library(yaml)
-  library(glue)
-})
-
+# 1. Source all scripts
 setwd("~/Documents/GitHub/immApex_manuscript")
 
+source("R/00_preprocessing.R")
+source("R/01_optimized_pipeline.R")
+source("R/02_hla_specific_analysis.R")
+source("R/03_master_execution.R")
 
-here <- function(...) normalizePath(file.path(...), mustWork = FALSE)
+cfg <- yaml::read_yaml("config/config.yml")
 
+# 2. Run complete analysis
+results <- run_complete_analysis("config.yml")
 
-main <- function(cfg_path = here("config", "config.yml")) {
-  cfg <- yaml::read_yaml(cfg_path)
-  
-  
-  dir.create(cfg$paths$processed_dir, showWarnings = FALSE, recursive = TRUE)
-  dir.create(file.path(cfg$paths$processed_dir, "individualNetworks"),
-             showWarnings = FALSE, recursive = TRUE)
-  dir.create(cfg$paths$viz_dir, showWarnings = FALSE, recursive = TRUE)
-  
-  
-  source(here("R", "utils.R"))
-  source(here("R", "01_import.R"))
-  source(here("R", "02_process.R"))
-  source(here("R", "03_build_network.R"))
-  source(here("R", "04_quantify_networks"))
-  
-  
-  log_message("1) Importing metadata + repertoires...")
-  out1 <- step01_import(cfg)
-  
-  log_message("2) Processing & clone summary...")
-  out2 <- step02_process(cfg, out1)
-  
-  log_message("3) Patient-specific networks...")
-  step03_build_network(cfg, out1)
-  
-  log_message("4) Quantifying metrics across networks...")
-  step04_quantify_networks(cfg)
-  
-  
-  log_message("✔ Pipeline complete.")
-}
+# Or run specific steps:
+results <- run_complete_analysis(
+  "config.yml",
+  steps_to_run = c("import", "networks", "quantify", "statistics")
+)
 
-
-if (identical(environment(), globalenv())) main(commandArgs(trailingOnly = TRUE)[1])
+results <- run_complete_analysis(
+  "config.yml",
+  steps_to_run = c("import")
+)
