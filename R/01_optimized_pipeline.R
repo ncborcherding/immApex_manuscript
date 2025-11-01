@@ -14,7 +14,92 @@ suppressPackageStartupMessages({
   library(randomForest)
   library(ggplot2)
   library(patchwork)
+  library(ggalluvial)
+  library(ggeffects)
 })
+
+safe_density <- function(g) if (igraph::vcount(g) > 1) igraph::edge_density(g) else 0
+
+giant_component_fraction <- function(g) {
+  if (igraph::vcount(g) == 0) return(0)
+  comp <- igraph::components(g)
+  max(comp$csize) / igraph::vcount(g)
+}
+
+compute_assortativity <- function(g, v_flag_named) {
+  # v_flag_named: logical named by V(g)$name
+  igraph::V(g)$is_drtc <- v_flag_named[match(igraph::V(g)$name, names(v_flag_named))]
+  igraph::V(g)$is_drtc[is.na(igraph::V(g)$is_drtc)] <- FALSE
+  if (igraph::ecount(g) == 0) return(NA_real_)
+  igraph::assortativity_nominal(g, as.integer(igraph::V(g)$is_drtc), directed = FALSE)
+}
+
+mixing_matrix_df <- function(g, groups_named) {
+  igraph::V(g)$grp <- groups_named[match(igraph::V(g)$name, names(groups_named))]
+  igraph::V(g)$grp[is.na(igraph::V(g)$grp)] <- "Other"
+  M <- igraph::mixing_matrix(g, types = as.factor(igraph::V(g)$grp),
+                             directed = FALSE, normalized = TRUE)
+  as.data.frame(as.table(M)) |>
+    dplyr::rename(from = Var1, to = Var2, frac = Freq)
+}
+
+bootstrap_graph_metrics <- function(g, B = 200, seed = 1) {
+  set.seed(seed)
+  if (igraph::vcount(g) == 0) return(tibble::tibble(metric = character(), mean = numeric(), lwr = numeric(), upr = numeric()))
+  vnames <- igraph::V(g)$name
+  Tm <- replicate(B, {
+    keep <- unique(sample(vnames, length(vnames), replace = TRUE))
+    gs <- igraph::induced_subgraph(g, vids = keep)
+    c(
+      density          = safe_density(gs),
+      mean_degree      = if (igraph::vcount(gs) > 0) mean(igraph::degree(gs)) else 0,
+      global_clust     = if (igraph::vcount(gs) > 2) igraph::transitivity(gs, type="global") else 0,
+      giant_comp_frac  = giant_component_fraction(gs),
+      n_components     = igraph::components(gs)$no
+    )
+  })
+  df <- tibble::as_tibble(t(Tm))
+  dplyr::summarise_all(df, ~stats::quantile(., probs = c(0.5, 0.025, 0.975), na.rm = TRUE)) |>
+    tidyr::pivot_longer(dplyr::everything(), names_to = c("metric",".stat"), names_sep = "_") |>
+    tidyr::pivot_wider(names_from = ".stat", values_from = value) |>
+    dplyr::rename(mean = `50%`, lwr = `2.5%`, upr = `97.5%`)
+}
+
+threshold_sensitivity <- function(edgelist, weight_col = "weight", thresholds = 0:3) {
+  purrr::map_dfr(thresholds, function(th) {
+    e2 <- edgelist
+    if (weight_col %in% names(edgelist)) e2 <- dplyr::filter(edgelist, .data[[weight_col]] <= th)
+    g  <- igraph::graph_from_data_frame(e2, directed = FALSE)
+    tibble::tibble(
+      threshold = th,
+      n_nodes = igraph::vcount(g),
+      n_edges = igraph::ecount(g),
+      giant_comp_frac = giant_component_fraction(g),
+      density = safe_density(g)
+    )
+  })
+}
+
+# Consistent color mapping for outcomes
+.outcome_cols <- c("Stable" = "#FDE725", "Borderline" = "#21908C", "Reject" = "#440154")
+
+# Helper: try to save a plot with safe defaults
+.save_plot <- function(path, p, width = 10, height = 6) {
+  dir.create(dirname(path), recursive = TRUE, showWarnings = FALSE)
+  ggsave(path, p, width = width, height = height, limitsize = FALSE)
+}
+
+# Helper: check columns
+.has_cols <- function(df, cols) all(cols %in% colnames(df))
+
+# Helper: partial effect plot from a fitted model (ggeffects)
+.plot_partial_effect <- function(model, var, title_txt) {
+  eff <- ggeffects::ggpredict(model, terms = paste0(var, " [all]"))
+  ggplot(eff, aes(x = x, y = predicted, ymin = conf.low, ymax = conf.high)) +
+    geom_ribbon(alpha = 0.2) + geom_line() +
+    labs(title = title_txt, x = var, y = "Predicted value") +
+    theme_bw(base_size = 11)
+}
 
 extract_p_values <- function(test_list, comparison_name) {
   
@@ -33,19 +118,11 @@ extract_p_values <- function(test_list, comparison_name) {
   all_pvals <- map_dfr(names(test_list), function(feat) {
     
     test <- test_list[[feat]]
-    
-    # Skip if test is NULL (failed to run)
     if(is.null(test)) {
       return(NULL)
     }
-    
-    # Initialize result
     result <- NULL
-    
-    # --- STRUCTURE 1: Simple ANOVA table ---
-    # Used by: outcome, tissue, drtc comparisons
     if("anova" %in% names(test)) {
-      
       tryCatch({
         anova_df <- as.data.frame(test$anova)
         
@@ -62,15 +139,9 @@ extract_p_values <- function(test_list, comparison_name) {
                         feat, comparison_name, e$message))
       })
     }
-    
-    # --- STRUCTURE 2: Temporal comparison (linear + nonlinear) ---
-    # Used by: temporal comparisons
     else if("linear_time" %in% names(test)) {
-      
       tryCatch({
-        # Extract from linear model
         linear_anova <- as.data.frame(test$linear_time$anova)
-        
         if(nrow(linear_anova) > 0 && "Pr(>F)" %in% colnames(linear_anova)) {
           linear_result <- tibble(
             comparison = comparison_name,
@@ -82,11 +153,8 @@ extract_p_values <- function(test_list, comparison_name) {
           
           result <- linear_result
         }
-        
-        # Also extract from nonlinear model if present
         if("nonlinear_time" %in% names(test)) {
           nonlinear_anova <- as.data.frame(test$nonlinear_time$anova)
-          
           if(nrow(nonlinear_anova) > 0 && "Pr(>F)" %in% colnames(nonlinear_anova)) {
             nonlinear_result <- tibble(
               comparison = comparison_name,
@@ -95,8 +163,6 @@ extract_p_values <- function(test_list, comparison_name) {
               p_value = nonlinear_anova$`Pr(>F)`,
               model_type = "nonlinear"
             )
-            
-            # Combine both models
             if(!is.null(result)) {
               result <- bind_rows(result, nonlinear_result)
             } else {
@@ -109,16 +175,10 @@ extract_p_values <- function(test_list, comparison_name) {
                         feat, e$message))
       })
     }
-    
-    # --- STRUCTURE 3: HLA comparison (categorical + continuous) ---
-    # Used by: HLA comparisons
     else if("categorical" %in% names(test) || "continuous" %in% names(test)) {
-      
       tryCatch({
-        # Extract from continuous model (preferred)
         if("continuous" %in% names(test)) {
           cont_anova <- as.data.frame(test$continuous$anova)
-          
           if(nrow(cont_anova) > 0 && "Pr(>F)" %in% colnames(cont_anova)) {
             continuous_result <- tibble(
               comparison = comparison_name,
@@ -127,15 +187,11 @@ extract_p_values <- function(test_list, comparison_name) {
               p_value = cont_anova$`Pr(>F)`,
               model_type = "continuous"
             )
-            
             result <- continuous_result
           }
         }
-        
-        # Also extract from categorical model
         if("categorical" %in% names(test)) {
           cat_anova <- as.data.frame(test$categorical$anova)
-          
           if(nrow(cat_anova) > 0 && "Pr(>F)" %in% colnames(cat_anova)) {
             categorical_result <- tibble(
               comparison = comparison_name,
@@ -144,8 +200,6 @@ extract_p_values <- function(test_list, comparison_name) {
               p_value = cat_anova$`Pr(>F)`,
               model_type = "categorical"
             )
-            
-            # Combine both models
             if(!is.null(result)) {
               result <- bind_rows(result, categorical_result)
             } else {
@@ -161,8 +215,6 @@ extract_p_values <- function(test_list, comparison_name) {
     
     return(result)
   })
-  
-  # Return combined results
   if(nrow(all_pvals) > 0) {
     return(all_pvals)
   } else {
@@ -288,25 +340,30 @@ step02_build_stratified_networks <- function(cfg, metadata_obj, repertoire_list)
             threshold = cfg$network$similarity_threshold
           )
           
+          # Attach node metadata (v for each amino_acid) for downstream matching
+          node_meta <- combined_rep %>% 
+            dplyr::distinct(amino_acid, v)
+          
           # Annotate with DRTC status
-          if(patient %in% names(drtc_clones)) {
+          if (patient %in% names(drtc_clones)) {
             drtc_labels <- list()
-            
-            if("CD8_DRTC" %in% names(drtc_clones[[patient]])) {
+            if ("CD8_DRTC" %in% names(drtc_clones[[patient]])) {
               drtc_labels$CD8_DRTC <- drtc_clones[[patient]]$CD8_DRTC
             }
-            if("CD4_DRTC" %in% names(drtc_clones[[patient]])) {
+            if ("CD4_DRTC" %in% names(drtc_clones[[patient]])) {
               drtc_labels$CD4_DRTC <- drtc_clones[[patient]]$CD4_DRTC
             }
             
             network <- list(
               edges = network,
+              node_meta = node_meta, 
               drtc_labels = drtc_labels,
               metadata = subset_meta
             )
           } else {
             network <- list(
               edges = network,
+              node_meta = node_meta, 
               drtc_labels = NULL,
               metadata = subset_meta
             )
@@ -347,6 +404,18 @@ step02_build_stratified_networks <- function(cfg, metadata_obj, repertoire_list)
     # Build igraph object
     g <- graph_from_data_frame(edges, directed = FALSE)
     
+    # Attach vertex metadata for V gene
+    if (!is.null(network_obj$node_meta)) {
+      nm <- network_obj$node_meta
+      nm <- nm %>% dplyr::rename(id = amino_acid) %>% dplyr::distinct(id, v)
+      # ensure 1:1 mapping by id; if multiple V per AA slipped in, keep first
+      nm <- nm %>% dplyr::group_by(id) %>% dplyr::slice(1) %>% dplyr::ungroup()
+      igraph::V(g)$id <- igraph::V(g)$name
+      # fill vertex attribute 'v' by id
+      Vv <- nm$v[match(igraph::V(g)$id, nm$id)]
+      igraph::V(g)$v <- Vv
+    }
+    
     # --- Basic Network Metrics ---
     deg <- degree(g)
     pr <- page_rank(g)$vector
@@ -357,123 +426,130 @@ step02_build_stratified_networks <- function(cfg, metadata_obj, repertoire_list)
     # Community detection
     comm <- cluster_louvain(g, resolution = 1.0)
     
+    community_churn <- tibble::tibble()
+    if (!is.null(previous_network)) {
+      prev_g <- igraph::graph_from_data_frame(previous_network$edges, directed = FALSE)
+      prev_comm <- igraph::cluster_louvain(prev_g) # use same algorithm
+      prev_map <- igraph::membership(prev_comm)
+      curr_map <- igraph::membership(comm)
+      common <- intersect(names(prev_map), names(curr_map))
+      if (length(common)) {
+        community_churn <- tibble::tibble(
+          node_id  = common,
+          prev_comm = as.integer(prev_map[common]),
+          curr_comm = as.integer(curr_map[common])
+        )
+      }
+    }
+    
+    
     # Node-level metrics
-    node_metrics <- tibble(
+    node_metrics <- tibble::tibble(
       node_id = names(deg),
       degree = deg,
       pagerank = pr,
       eigen_centrality = eig,
       clust_coef = clcoef,
-      community_id = membership(comm)
+      community_id = igraph::membership(comm),
+      v = igraph::V(g)$v %||% NA_character_
     )
+    
     
     # --- DRTC Integration ---
     if(!is.null(drtc_labels) && length(drtc_labels) > 0) {
-      
-      # Mark DRTC nodes (matching by both V gene and amino acid)
-      for(drtc_type in names(drtc_labels)) {
-        drtc_df <- drtc_labels[[drtc_type]]
-        
-        # Create identifier combining V gene and amino acid
-        if(is.data.frame(drtc_df) && all(c("v", "amino_acid") %in% colnames(drtc_df))) {
-          drtc_ids <- paste(drtc_df$v, drtc_df$amino_acid, sep = ":")
-          node_ids <- paste(
-            str_extract(node_metrics$node_id, "TRBV[0-9\\-]+"), 
-            node_metrics$node_id, 
-            sep = ":"
-          )
-          node_metrics[[drtc_type]] <- node_ids %in% drtc_ids
-        } else {
-          # Fallback for old format (just amino acid)
-          node_metrics[[drtc_type]] <- node_metrics$node_id %in% drtc_df
-        }
-      }
-      
-      # Calculate DRTC enrichment in communities
-      comm_drtc_enrichment <- map_dfr(unique(node_metrics$community_id), function(cid) {
-        comm_nodes <- node_metrics %>% filter(community_id == cid)
-        
-        enrichment <- tibble(community_id = cid)
-        
-        for(drtc_type in names(drtc_labels)) {
-          if(drtc_type %in% colnames(comm_nodes)) {
-            n_drtc <- sum(comm_nodes[[drtc_type]])
-            total_drtc <- sum(node_metrics[[drtc_type]])
-            n_comm <- nrow(comm_nodes)
-            total_nodes <- nrow(node_metrics)
-            
-            # Hypergeometric test for enrichment
-            p_val <- phyper(
-              q = n_drtc - 1,
-              m = total_drtc,
-              n = total_nodes - total_drtc,
-              k = n_comm,
-              lower.tail = FALSE
-            )
-            
-            enrichment[[paste0(drtc_type, "_count")]] <- n_drtc
-            enrichment[[paste0(drtc_type, "_enrichment_p")]] <- p_val
-          }
-        }
-        enrichment
-      })
-      
-      # DRTC network position metrics
-      # Get all DRTC sequences (handling both dataframe and vector formats)
+      # union of DRTC amino_acid sequences
       drtc_all_nodes <- unique(unlist(lapply(drtc_labels, function(x) {
-        if(is.data.frame(x) && "amino_acid" %in% colnames(x)) {
-          x$amino_acid
-        } else {
-          x
-        }
+        if (is.data.frame(x) && "amino_acid" %in% colnames(x)) x$amino_acid else x
       })))
       
-      drtc_in_network <- intersect(drtc_all_nodes, V(g)$name)
+      # mark nodes that are DRTC by (amino_acid) first
+      drtc_by_aa <- setNames(igraph::V(g)$name %in% drtc_all_nodes, igraph::V(g)$name)
       
-      if(length(drtc_in_network) > 0) {
-        drtc_constraints <- constraint(g, nodes = drtc_in_network)
+      # optionally refine to (v, aa) if both are present in labels & vertex attribute
+      for (drtc_type in names(drtc_labels)) {
+        lbl <- drtc_labels[[drtc_type]]
+        if (is.data.frame(lbl) && all(c("v","amino_acid") %in% names(lbl)) && !all(is.na(igraph::V(g)$v))) {
+          key_lbl <- paste(lbl$v, lbl$amino_acid, sep = ":")
+          key_vtx <- paste(igraph::V(g)$v, igraph::V(g)$name, sep = ":")
+          hit <- key_vtx %in% key_lbl
+          # store a logical column per type in the node table later
+          assign(paste0("flag_", drtc_type), setNames(hit, igraph::V(g)$name))
+        } else {
+          assign(paste0("flag_", drtc_type), drtc_by_aa)
+        }
+      }
+      
+      # Attach DRTC flags (if defined above)
+      if (exists("flag_CD8_DRTC", inherits = FALSE)) {
+        node_metrics$CD8_DRTC <- flag_CD8_DRTC[node_metrics$node_id]
+      } else {
+        node_metrics$CD8_DRTC <- FALSE
+      }
+      if (exists("flag_CD4_DRTC", inherits = FALSE)) {
+        node_metrics$CD4_DRTC <- flag_CD4_DRTC[node_metrics$node_id]
+      } else {
+        node_metrics$CD4_DRTC <- FALSE
+      }
+      
+      # Node-level metrics of homophily & constraint for union of DRTC nodes
+      drtc_in_network <- names(drtc_by_aa)[drtc_by_aa]
+      if (length(drtc_in_network) > 0) {
+        drtc_constraints <- igraph::constraint(g, nodes = drtc_in_network)
         
-        # Homophily: fraction of neighbors that are also DRTC
-        drtc_homophily <- map_dfr(drtc_in_network, function(node) {
-          neighbors_list <- neighbors(g, node)
-          n_neighbors <- length(neighbors_list)
-          
-          if(n_neighbors > 0) {
-            n_drtc_neighbors <- sum(neighbors_list$name %in% drtc_all_nodes)
-            homophily <- n_drtc_neighbors / n_neighbors
-          } else {
-            homophily <- NA_real_
-          }
-          
-          tibble(node_id = node, drtc_homophily = homophily)
+        # homophily (neighbors also DRTC)
+        drtc_homophily <- purrr::map_dfr(drtc_in_network, function(n) {
+          nbr_ids <- igraph::as_ids(igraph::neighbors(g, n))
+          n_neighbors <- length(nbr_ids)
+          hom <- if (n_neighbors > 0) mean(nbr_ids %in% drtc_in_network) else NA_real_
+          tibble::tibble(node_id = n, drtc_homophily = hom)
         })
         
-        drtc_node_metrics <- tibble(
+        drtc_node_metrics <- tibble::tibble(
           node_id = names(drtc_constraints),
           drtc_constraint = drtc_constraints
-        ) %>%
-          left_join(drtc_homophily, by = "node_id")
-        
-        node_metrics <- node_metrics %>%
-          left_join(drtc_node_metrics, by = "node_id")
+        ) |>
+          dplyr::left_join(drtc_homophily, by = "node_id")
+      } else {
+        drtc_node_metrics <- tibble::tibble(node_id = character(), drtc_constraint = numeric(), drtc_homophily = numeric())
       }
+    }
+    
+    # Community-level DRTC enrichment (hypergeometric) per community
+    comm_drtc_enrichment <- tibble::tibble()
+    if (any(node_metrics$CD8_DRTC | node_metrics$CD4_DRTC)) {
+      node_metrics$DRTC_any <- node_metrics$CD8_DRTC | node_metrics$CD4_DRTC
+      comm_drtc_enrichment <- purrr::map_dfr(unique(node_metrics$community_id), function(cid) {
+        cm <- dplyr::filter(node_metrics, community_id == cid)
+        n_comm   <- nrow(cm)
+        total_n  <- nrow(node_metrics)
+        drtc_tot <- sum(node_metrics$DRTC_any)
+        drtc_in  <- sum(cm$DRTC_any)
+        p_val <- phyper(q = drtc_in - 1, m = drtc_tot, n = total_n - drtc_tot, k = n_comm, lower.tail = FALSE)
+        tibble::tibble(
+          community_id = cid,
+          DRTC_count = drtc_in,
+          DRTC_enrichment_p = p_val,
+          CD8_DRTC_count = sum(cm$CD8_DRTC),
+          CD4_DRTC_count = sum(cm$CD4_DRTC)
+        )
+      })
     }
     
     # --- Graph-level metrics ---
     comp <- components(g)
     
     graph_metrics <- tibble(
-      n_nodes = vcount(g),
-      n_edges = ecount(g),
-      density = edge_density(g),
+      n_nodes = igraph::vcount(g),
+      n_edges = igraph::ecount(g),
+      density = safe_density(g),
       mean_degree = mean(deg),
-      sd_degree = sd(deg),
-      global_clust_coef = transitivity(g, type = "global"),
+      sd_degree = stats::sd(deg),
+      global_clust_coef = if (igraph::vcount(g) > 2) igraph::transitivity(g, type = "global") else NA_real_,
       mean_local_clust = mean(clcoef, na.rm = TRUE),
       n_components = comp$no,
-      giant_comp_frac = max(comp$csize) / vcount(g),
-      modularity = modularity(comm),
-      n_communities = length(unique(membership(comm)))
+      giant_comp_frac = giant_component_fraction(g),
+      modularity = igraph::modularity(comm),
+      n_communities = length(unique(igraph::membership(comm)))
     )
     
     # DRTC graph-level metrics
@@ -500,6 +576,16 @@ step02_build_stratified_networks <- function(cfg, metadata_obj, repertoire_list)
         }
       }
     }
+    
+    if (all(c("CD8_DRTC","CD4_DRTC") %in% names(node_metrics))) {
+      drtc_union_flag <- setNames(node_metrics$CD8_DRTC | node_metrics$CD4_DRTC, node_metrics$node_id)
+      graph_metrics$assortativity_drtc <- compute_assortativity(g, drtc_union_flag)
+      mix <- mixing_matrix_df(g, ifelse(drtc_union_flag, "DRTC", "Non-DRTC"))
+      graph_metrics$mix_drtc_drtc <- mix %>% dplyr::filter(from=="DRTC", to=="DRTC") %>% dplyr::pull(frac) %>% dplyr::first()
+      graph_metrics$mix_drtc_nond <- mix %>% dplyr::filter(from=="DRTC", to=="Non-DRTC") %>% dplyr::pull(frac) %>% dplyr::first()
+      graph_metrics$mix_nond_nond <- mix %>% dplyr::filter(from=="Non-DRTC", to=="Non-DRTC") %>% dplyr::pull(frac) %>% dplyr::first()
+    }
+    
     
     # --- Temporal metrics (if previous network provided) ---
     if(!is.null(previous_network)) {
@@ -549,7 +635,7 @@ step02_build_stratified_networks <- function(cfg, metadata_obj, repertoire_list)
           subgraph <- induced_subgraph(g, cluster_nodes)
           tibble(
             n_edges = ecount(subgraph),
-            density = edge_density(subgraph)
+            density = safe_density(subgraph)
           )
         })
       ) %>%
@@ -563,7 +649,8 @@ step02_build_stratified_networks <- function(cfg, metadata_obj, repertoire_list)
     list(
       node_metrics = node_metrics,
       graph_metrics = graph_metrics,
-      cluster_metrics = cluster_metrics
+      cluster_metrics = cluster_metrics,
+      community_churn = community_churn
     )
   }
   
@@ -599,8 +686,10 @@ step02_build_stratified_networks <- function(cfg, metadata_obj, repertoire_list)
       network_obj <- readRDS(net_file)
       
       # Try to load previous timepoint for temporal comparison
-      times <- sort(unique(cfg$filters$time_keep))
-      prev_tp <- if (any(times < timepoint)) max(times[times < timepoint]) else NA_integer_
+      pattern <- paste0("^", patient, "_tp\\d+_", tissue, "_Network\\.rds$")
+      patient_tissue_files <- list.files(network_dir, pattern = pattern, full.names = TRUE)
+      available_tps <- stringr::str_match(basename(patient_tissue_files), "_tp(\\d+)_")[,2] |> as.integer()
+      prev_tp <- if (any(available_tps < timepoint)) max(available_tps[available_tps < timepoint]) else NA_integer_
       previous_network <- NULL
       
       if (is.finite(prev_tp)) {
@@ -719,11 +808,10 @@ step02_build_stratified_networks <- function(cfg, metadata_obj, repertoire_list)
     
     for(feature in network_features) {
       if(feature %in% colnames(analysis_df)) {
-        # FIXED: Now uses mixed model to account for repeated measures
         formula_str <- paste(feature, "~ status_3mo + timepoint + tissue + log_n_nodes_c + (1|sample_id)")
         
         tryCatch({
-          model <- lmer(as.formula(formula_str), data = analysis_df)
+          model <- lmer(as.formula(formula_str), data = analysis_df, REML = FALSE)
           
           outcome_tests[[feature]] <- list(
             feature = feature,
@@ -754,7 +842,7 @@ step02_build_stratified_networks <- function(cfg, metadata_obj, repertoire_list)
         formula_str <- paste(feature, "~ tissue * status_3mo + timepoint + log_n_nodes_c + (1|sample_id)")
         
         tryCatch({
-          model <- lmer(as.formula(formula_str), data = analysis_df)
+          model <- lmer(as.formula(formula_str), data = analysis_df, REML = FALSE)
           tissue_tests[[feature]] <- list(
             feature = feature,
             model_summary = summary(model),
@@ -788,8 +876,8 @@ step02_build_stratified_networks <- function(cfg, metadata_obj, repertoire_list)
         formula_factor <- paste(feature, "~ factor(timepoint) * status_3mo + tissue + log_n_nodes_c + (1|sample_id)")
         
         tryCatch({
-          model_linear <- lmer(as.formula(formula_linear), data = analysis_df)
-          model_factor <- lmer(as.formula(formula_factor), data = analysis_df)
+          model_linear <- lmer(as.formula(formula_linear), data = analysis_df, REML = FALSE)
+          model_factor <- lmer(as.formula(formula_factor), data = analysis_df, REML = FALSE)
           
           # Compare models with likelihood ratio test
           model_comparison <- anova(model_linear, model_factor)
@@ -797,11 +885,13 @@ step02_build_stratified_networks <- function(cfg, metadata_obj, repertoire_list)
           temporal_tests[[feature]] <- list(
             feature = feature,
             linear_time = list(
+              model = model_linear,
               model_summary = summary(model_linear),
               anova = anova(model_linear),
               fixed_effects = fixef(model_linear)
             ),
             nonlinear_time = list(
+              model = model_factor,
               model_summary = summary(model_factor),
               anova = anova(model_factor),
               fixed_effects = fixef(model_factor)
@@ -835,8 +925,8 @@ step02_build_stratified_networks <- function(cfg, metadata_obj, repertoire_list)
         formula_num <- paste(feature, "~ hla_mismatch_num * status_3mo + timepoint + tissue + log_n_nodes_c + (1|sample_id)")
         
         tryCatch({
-          model_cat <- lmer(as.formula(formula_cat), data = analysis_df)
-          model_num <- lmer(as.formula(formula_num), data = analysis_df)
+          model_cat <- lmer(as.formula(formula_cat), data = analysis_df, REML = FALSE)
+          model_num <- lmer(as.formula(formula_num), data = analysis_df, REML = FALSE)
           
           # Compare models
           model_comparison <- anova(model_cat, model_num)
@@ -844,11 +934,13 @@ step02_build_stratified_networks <- function(cfg, metadata_obj, repertoire_list)
           hla_tests[[feature]] <- list(
             feature = feature,
             categorical = list(
+              model = model_cat,
               model_summary = summary(model_cat),
               anova = anova(model_cat),
               fixed_effects = fixef(model_cat)
             ),
             continuous = list(
+              model = model_num,
               model_summary = summary(model_num),
               anova = anova(model_num),
               fixed_effects = fixef(model_num)
@@ -904,12 +996,16 @@ step02_build_stratified_networks <- function(cfg, metadata_obj, repertoire_list)
       #extract_p_values(drtc_tests, "drtc")
     ) %>%
       filter(!is.na(p_value)) %>%
-      mutate(
-        p_bonferroni = p.adjust(p_value, method = "bonferroni"),
-        p_fdr = p.adjust(p_value, method = "BH"),
-        sig_raw = p_value < 0.05,
-        sig_bonferroni = p_bonferroni < 0.05,
-        sig_fdr = p_fdr < 0.05
+      dplyr::group_by(comparison, feature) %>%
+      dplyr::mutate(
+        p_bonferroni_within = p.adjust(p_value, method = "bonferroni"),
+        p_fdr_within        = p.adjust(p_value, method = "BH")
+      ) %>%
+      dplyr::ungroup() %>%
+      dplyr::mutate(
+        sig_raw  = p_value < 0.05,
+        sig_fdr  = p_fdr_within < 0.05,
+        sig_bonf = p_bonferroni_within < 0.05
       )
     
     write_csv(all_p_values, file.path(results_dir, "all_p_values_corrected.csv"))
@@ -1081,139 +1177,275 @@ step06_predictive_modeling <- function(cfg, unified_df) {
 ################################################################################
 
 step07_create_visualizations <- function(cfg, unified_df, stat_results, pred_results) {
-  log_message("=== Creating visualizations ===")
-  
+  message("Creating visualizations…")
   viz_dir <- cfg$paths$viz_dir
   dir.create(viz_dir, recursive = TRUE, showWarnings = FALSE)
   
+  # ---------------------------------------------------------------------------
   # Prepare data
+  # ---------------------------------------------------------------------------
   plot_df <- unified_df %>%
     filter(!is.na(status_3mo)) %>%
     mutate(
       timepoint_fac = factor(timepoint, levels = cfg$filters$time_keep),
-      status_3mo = factor(status_3mo, levels = c("Stable", "Borderline", "Reject"))
+      status_3mo    = factor(status_3mo, levels = c("Stable", "Borderline", "Reject"))
     )
   
-  # ----- Plot 1: Temporal trajectories by outcome -----
-  p1 <- ggplot(plot_df, aes(x = timepoint_fac, y = modularity, 
-                            color = status_3mo, group = sample_id)) +
-    geom_line(alpha = 0.3) +
-    geom_smooth(aes(group = status_3mo), method = "loess", se = TRUE, size = 1) +
-    facet_wrap(~tissue) +
-    scale_color_manual(values = c("Stable" = "#FDE725", 
-                                  "Borderline" = "#21908C", 
-                                  "Reject" = "#440154")) +
-    labs(title = "Network Modularity Over Time by Outcome",
-         x = "Months Post-Transplant", y = "Modularity",
-         color = "3-Month Status") +
-    theme_bw(base_size = 12) +
-    theme(legend.position = "bottom")
+  # ---------------------------------------------------------------------------
+  # Plot 1: Temporal trajectories (Modularity) by outcome (existing, tightened)
+  # ---------------------------------------------------------------------------
+  if (.has_cols(plot_df, c("modularity", "status_3mo", "timepoint_fac", "sample_id", "tissue"))) {
+    p1 <- ggplot(plot_df, aes(x = timepoint_fac, y = modularity,
+                              color = status_3mo, group = sample_id)) +
+      geom_line(alpha = 0.3) +
+      geom_smooth(aes(group = status_3mo), method = "loess", se = TRUE, linewidth = 1) +
+      facet_wrap(~ tissue) +
+      scale_color_manual(values = .outcome_cols) +
+      labs(title = "Network Modularity Over Time by Outcome",
+           x = "Months Post-Transplant", y = "Modularity", color = "3-Month Status") +
+      theme_bw(base_size = 12) + theme(legend.position = "bottom")
+    .save_plot(file.path(viz_dir, "temporal_modularity_by_outcome.pdf"), p1, width = 10, height = 6)
+  }
   
-  ggsave(file.path(viz_dir, "temporal_modularity_by_outcome.pdf"), 
-         p1, width = 10, height = 6)
+  # ---------------------------------------------------------------------------
+  # Plot 2: Tissue comparison — density vs outcome across time (existing)
+  # ---------------------------------------------------------------------------
+  if (.has_cols(plot_df, c("density", "status_3mo", "timepoint_fac", "tissue"))) {
+    p2 <- ggplot(plot_df, aes(x = tissue, y = density, fill = status_3mo)) +
+      geom_boxplot(outlier.shape = NA) +
+      geom_jitter(width = 0.2, alpha = 0.3) +
+      facet_wrap(~ timepoint_fac, nrow = 1) +
+      scale_fill_manual(values = .outcome_cols) +
+      labs(title = "Network Density: PBMC vs Kidney by Outcome",
+           x = "Tissue", y = "Network Density", fill = "3-Month Status") +
+      theme_bw(base_size = 12) + theme(legend.position = "bottom")
+    .save_plot(file.path(viz_dir, "tissue_density_comparison.pdf"), p2, width = 12, height = 5)
+  }
   
-  # ----- Plot 2: Tissue comparison -----
-  p2 <- ggplot(plot_df, aes(x = tissue, y = density, fill = status_3mo)) +
-    geom_boxplot(outlier.shape = NA) +
-    geom_jitter(width = 0.2, alpha = 0.3) +
-    facet_wrap(~timepoint_fac, nrow = 1) +
-    scale_fill_manual(values = c("Stable" = "#FDE725", 
-                                 "Borderline" = "#21908C", 
-                                 "Reject" = "#440154")) +
-    labs(title = "Network Density: PBMC vs Kidney by Outcome",
-         x = "Tissue", y = "Network Density", fill = "3-Month Status") +
-    theme_bw(base_size = 12) +
-    theme(legend.position = "bottom")
-  
-  ggsave(file.path(viz_dir, "tissue_density_comparison.pdf"), 
-         p2, width = 12, height = 5)
-  
-  # ----- Plot 3: HLA mismatch effects -----
-  if("hla_mismatch_cat" %in% colnames(plot_df)) {
-    p3 <- ggplot(plot_df %>% filter(!is.na(hla_mismatch_cat)), 
+  # ---------------------------------------------------------------------------
+  # Plot 3: HLA mismatch vs modularity (existing)
+  # ---------------------------------------------------------------------------
+  if (.has_cols(plot_df, c("hla_mismatch_cat", "modularity", "status_3mo", "tissue", "timepoint"))) {
+    p3 <- ggplot(plot_df %>% filter(!is.na(hla_mismatch_cat)),
                  aes(x = hla_mismatch_cat, y = modularity, color = status_3mo)) +
       geom_boxplot(outlier.shape = NA) +
       geom_jitter(width = 0.2, alpha = 0.5) +
       facet_grid(tissue ~ timepoint) +
-      scale_color_manual(values = c("Stable" = "#FDE725", 
-                                    "Borderline" = "#21908C", 
-                                    "Reject" = "#440154")) +
+      scale_color_manual(values = .outcome_cols) +
       labs(title = "Network Modularity by HLA Mismatch",
-           x = "HLA Mismatches", y = "Modularity",
-           color = "3-Month Status") +
-      theme_bw(base_size = 11) +
-      theme(legend.position = "bottom")
-    
-    ggsave(file.path(viz_dir, "hla_mismatch_modularity.pdf"), 
-           p3, width = 12, height = 8)
+           x = "HLA Mismatches", y = "Modularity", color = "3-Month Status") +
+      theme_bw(base_size = 11) + theme(legend.position = "bottom")
+    .save_plot(file.path(viz_dir, "hla_mismatch_modularity.pdf"), p3, width = 12, height = 8)
   }
   
-  # ----- Plot 4: DRTC fraction by outcome -----
-  if("CD8_DRTC_fraction" %in% colnames(plot_df)) {
+  # ---------------------------------------------------------------------------
+  # Plot 4: DRTC fraction by outcome (existing)
+  # ---------------------------------------------------------------------------
+  drtc_frac_cols <- intersect(colnames(plot_df), c("CD8_DRTC_fraction", "CD4_DRTC_fraction"))
+  if (length(drtc_frac_cols) > 0 && .has_cols(plot_df, c("status_3mo","tissue","timepoint"))) {
     drtc_plot_df <- plot_df %>%
-      select(sample_id, timepoint, tissue, status_3mo, 
-             CD8_DRTC_fraction, CD4_DRTC_fraction) %>%
+      select(sample_id, timepoint, tissue, status_3mo, all_of(drtc_frac_cols)) %>%
       pivot_longer(cols = contains("DRTC_fraction"),
                    names_to = "DRTC_type", values_to = "fraction") %>%
       filter(!is.na(fraction))
-    
-    p4 <- ggplot(drtc_plot_df, aes(x = status_3mo, y = fraction, fill = DRTC_type)) +
-      geom_boxplot(outlier.shape = NA) +
-      geom_jitter(width = 0.2, alpha = 0.3, size = 1) +
-      facet_grid(tissue ~ timepoint, scales = "free_y") +
-      scale_fill_brewer(palette = "Set2") +
-      labs(title = "Donor-Reactive T Cell Fraction by Outcome",
-           x = "3-Month Status", y = "DRTC Fraction",
-           fill = "DRTC Type") +
-      theme_bw(base_size = 11) +
-      theme(legend.position = "bottom",
-            axis.text.x = element_text(angle = 45, hjust = 1))
-    
-    ggsave(file.path(viz_dir, "drtc_fraction_by_outcome.pdf"), 
-           p4, width = 10, height = 8)
+    if (nrow(drtc_plot_df)) {
+      p4 <- ggplot(drtc_plot_df, aes(x = status_3mo, y = fraction, fill = DRTC_type)) +
+        geom_boxplot(outlier.shape = NA) +
+        geom_jitter(width = 0.2, alpha = 0.3, size = 1) +
+        facet_grid(tissue ~ timepoint, scales = "free_y") +
+        scale_fill_brewer(palette = "Set2") +
+        labs(title = "Donor-Reactive T Cell Fraction by Outcome",
+             x = "3-Month Status", y = "DRTC Fraction", fill = "DRTC Type") +
+        theme_bw(base_size = 11) +
+        theme(legend.position = "bottom", axis.text.x = element_text(angle = 45, hjust = 1))
+      .save_plot(file.path(viz_dir, "drtc_fraction_by_outcome.pdf"), p4, width = 10, height = 8)
+    }
   }
   
-  # ----- Plot 5: Feature importance from predictive model -----
-  if(!is.null(pred_results) && "rf_importance" %in% names(pred_results)) {
-    p5 <- ggplot(pred_results$rf_importance %>% slice(1:15),
-                 aes(x = reorder(feature, MeanDecreaseGini), 
-                     y = MeanDecreaseGini)) +
-      geom_col(fill = "steelblue") +
-      coord_flip() +
-      labs(title = "Top 15 Features for Outcome Prediction",
-           x = "Feature", y = "Mean Decrease in Gini") +
-      theme_bw(base_size = 12)
-    
-    ggsave(file.path(viz_dir, "feature_importance.pdf"), 
-           p5, width = 8, height = 6)
+  # ---------------------------------------------------------------------------
+  # Plot 5: Feature importance from predictive model 
+  # ---------------------------------------------------------------------------
+  if (!is.null(pred_results) && "rf_importance" %in% names(pred_results)) {
+    top_imp <- pred_results$rf_importance %>% dplyr::slice(1:min(15, n()))
+    if (.has_cols(top_imp, c("feature","MeanDecreaseGini"))) {
+      p5 <- ggplot(top_imp, aes(x = reorder(feature, MeanDecreaseGini), y = MeanDecreaseGini)) +
+        geom_col() + coord_flip() +
+        labs(title = "Top 15 Features for Outcome Prediction", x = "Feature", y = "Mean Decrease in Gini") +
+        theme_bw(base_size = 12)
+      .save_plot(file.path(viz_dir, "feature_importance.pdf"), p5, width = 8, height = 6)
+    }
   }
   
-  # ----- Plot 6: Baseline vs Change metrics -----
-  change_df <- plot_df %>%
-    filter(timepoint %in% c(0, 3)) %>%
-    group_by(sample_id, tissue, status_3mo) %>%
-    summarise(
-      modularity_baseline = first(modularity),
-      modularity_change = last(modularity) - first(modularity),
-      .groups = "drop"
-    ) %>%
-    filter(!is.na(modularity_baseline), !is.na(modularity_change))
+  # ---------------------------------------------------------------------------
+  # Plot 6: Baseline vs Change in modularity 
+  # ---------------------------------------------------------------------------
+  if (.has_cols(plot_df, c("modularity","timepoint","sample_id","tissue","status_3mo"))) {
+    change_df <- plot_df %>%
+      filter(timepoint %in% c(0, 3)) %>%
+      group_by(sample_id, tissue, status_3mo) %>%
+      summarize(
+        modularity_baseline = first(modularity),
+        modularity_change   = last(modularity) - first(modularity),
+        .groups = "drop"
+      ) %>%
+      filter(!is.na(modularity_baseline), !is.na(modularity_change))
+    if (nrow(change_df)) {
+      p6 <- ggplot(change_df, aes(x = modularity_baseline, y = modularity_change,
+                                  color = status_3mo, shape = tissue)) +
+        geom_point(size = 3, alpha = 0.7) +
+        geom_hline(yintercept = 0, linetype = "dashed") +
+        scale_color_manual(values = .outcome_cols) +
+        labs(title = "Baseline Modularity vs. Early Change (0 → 3 months)",
+             x = "Baseline Modularity", y = "Δ Modularity (3m - 0m)",
+             color = "3-Month Status", shape = "Tissue") +
+        theme_bw(base_size = 12) + theme(legend.position = "right")
+      .save_plot(file.path(viz_dir, "baseline_vs_change.pdf"), p6, width = 10, height = 6)
+    }
+  }
   
-  p6 <- ggplot(change_df, aes(x = modularity_baseline, y = modularity_change,
-                              color = status_3mo, shape = tissue)) +
-    geom_point(size = 3, alpha = 0.7) +
-    geom_hline(yintercept = 0, linetype = "dashed") +
-    scale_color_manual(values = c("Stable" = "#FDE725", 
-                                  "Borderline" = "#21908C", 
-                                  "Reject" = "#440154")) +
-    labs(title = "Baseline Modularity vs. Early Change (0-3 months)",
-         x = "Baseline Modularity", y = "Change in Modularity",
-         color = "3-Month Status", shape = "Tissue") +
-    theme_bw(base_size = 12) +
-    theme(legend.position = "right")
+  # ---------------------------------------------------------------------------
+  # Multi-metric panels over time 
+  # ---------------------------------------------------------------------------
+  metrics_to_plot <- intersect(
+    c("modularity","density","mean_degree","global_clust_coef","giant_comp_frac","n_communities"),
+    colnames(plot_df)
+  )
+  if (length(metrics_to_plot)) {
+    long_metrics <- plot_df %>%
+      select(sample_id, tissue, timepoint, status_3mo, all_of(metrics_to_plot)) %>%
+      pivot_longer(cols = all_of(metrics_to_plot), names_to = "metric", values_to = "value")
+    pA <- ggplot(long_metrics, aes(x = factor(timepoint), y = value,
+                                   group = sample_id, color = status_3mo)) +
+      geom_line(alpha = 0.25) +
+      geom_smooth(aes(group = status_3mo), method = "loess", se = TRUE, linewidth = 0.8) +
+      facet_grid(metric ~ tissue, scales = "free_y") +
+      scale_color_manual(values = .outcome_cols) +
+      labs(title = "Network metrics over time by outcome", x = "Months", y = NULL, color = "3-Month Status") +
+      theme_bw(base_size = 11) + theme(legend.position = "bottom")
+    .save_plot(file.path(viz_dir, "metrics_over_time_panel.pdf"), pA, width = 12, height = 10)
+  }
   
-  ggsave(file.path(viz_dir, "baseline_vs_change.pdf"), 
-         p6, width = 10, height = 6)
+  # ---------------------------------------------------------------------------
+  # Turnover metrics (node_turnover, node_retention, edge_jaccard) over time
+  # ---------------------------------------------------------------------------
+  turnover_cols <- intersect(c("node_turnover","node_retention","edge_jaccard"), colnames(plot_df))
+  if (length(turnover_cols) && .has_cols(plot_df, c("sample_id","tissue","timepoint","status_3mo"))) {
+    turn_df <- plot_df %>%
+      select(sample_id, tissue, timepoint, status_3mo, all_of(turnover_cols)) %>%
+      pivot_longer(cols = all_of(turnover_cols), names_to = "metric", values_to = "value") %>%
+      distinct()
+    if (nrow(turn_df)) {
+      pC <- ggplot(turn_df, aes(x = factor(timepoint), y = value,
+                                color = status_3mo, group = sample_id)) +
+        geom_line(alpha = 0.3) + geom_point(alpha = 0.6) +
+        facet_grid(metric ~ tissue, scales = "free_y") +
+        scale_color_manual(values = .outcome_cols) +
+        labs(title = "Network turnover metrics over time",
+             x = "Months", y = NULL, color = "3-Month Status") +
+        theme_bw(base_size = 11) + theme(legend.position = "bottom")
+      .save_plot(file.path(viz_dir, "turnover_metrics.pdf"), pC, width = 12, height = 9)
+    }
+  }
   
-  log_message("Visualizations complete")
+  # ---------------------------------------------------------------------------
+  # Community churn alluvial 
+  # ---------------------------------------------------------------------------
+  metrics_dir <- file.path(cfg$paths$processed_dir, "Metrics", "Stratified")
+  churn_files <- list.files(metrics_dir, pattern = "_Metrics\\.rds$", full.names = TRUE)
+  if (length(churn_files)) {
+    churn_df <- purrr::map_dfr(churn_files, function(f){
+       m <- readRDS(f)
+      if (!is.null(m$community_churn) && nrow(m$community_churn)) {
+        gm <- m$graph_metrics %>% slice(1) %>% select(sample_id, tissue, timepoint)
+        m$community_churn %>% bind_cols(gm)
+      } else tibble()
+    })
+    if (nrow(churn_df) && .has_cols(churn_df, c("prev_comm","curr_comm"))) {
+      pB <- ggplot(churn_df, aes(axis1 = prev_comm, axis2 = curr_comm)) +
+        ggalluvial::geom_alluvium(aes(fill = tissue), alpha = 0.6) +
+        ggalluvial::geom_stratum(width = 0.15) +
+        ggalluvial::geom_text(stat = "stratum", aes(label = after_stat(stratum)), size = 3) +
+        facet_wrap(~ paste(sample_id, "tp", timepoint)) +
+        labs(title = "Community assignment transitions (prev → current)", x = NULL, y = "Node count") +
+        theme_bw(base_size = 10) + theme(legend.position = "bottom")
+      .save_plot(file.path(viz_dir, "community_churn_alluvial.pdf"), pB, width = 12, height = 8)
+    }
+  }
+
+  
+  # ---------------------------------------------------------------------------
+  # DRTC enrichment volcano-like dot plot (−log10 p) per community
+  # ---------------------------------------------------------------------------
+  {
+    metrics_dir <- file.path(cfg$paths$processed_dir, "Metrics", "Stratified")
+    cm_files <- list.files(metrics_dir, pattern = "_Metrics\\.rds$", full.names = TRUE)
+    if (length(cm_files)) {
+      volc_df <- purrr::map_dfr(cm_files, function(f){
+        m <- readRDS(f)
+        if (!is.null(m$cluster_metrics) && nrow(m$cluster_metrics)) {
+          gm <- m$graph_metrics %>% slice(1) %>% select(sample_id, tissue, timepoint, status_3mo)
+          pcols <- grep("_DRTC_enrichment_p$", names(m$cluster_metrics), value = TRUE)
+          if (length(pcols)) {
+            m$cluster_metrics %>%
+              select(community_id, all_of(pcols)) %>%
+              pivot_longer(cols = all_of(pcols), names_to = "drtc_type", values_to = "p") %>%
+              mutate(logp = -log10(p + 1e-12)) %>%
+              bind_cols(gm)
+          } else tibble()
+        } else tibble()
+      })
+      if (nrow(volc_df)) {
+        pD <- ggplot(volc_df, aes(x = community_id, y = logp, color = tissue)) +
+          geom_point(alpha = 0.7) +
+          facet_grid(drtc_type ~ status_3mo, scales = "free_y") +
+          labs(title = "Community-level DRTC enrichment (−log10 p)", x = "Community", y = "−log10 p") +
+          theme_bw(base_size = 10) + theme(legend.position = "bottom")
+        .save_plot(file.path(viz_dir, "drtc_enrichment_volcano.pdf"), pD, width = 12, height = 8)
+      }
+    }
+  }
+  
+  # ---------------------------------------------------------------------------
+  # Correlation heatmap among graph metrics (Spearman)
+  # ---------------------------------------------------------------------------
+  corr_candidates <- intersect(c("modularity","density","mean_degree","global_clust_coef",
+                                 "giant_comp_frac","n_communities"), colnames(unified_df))
+  if (length(corr_candidates) >= 3) {
+    wide <- unified_df %>% select(all_of(corr_candidates)) %>% drop_na()
+    if (nrow(wide) > 3) {
+      cmat <- suppressWarnings(cor(wide, method = "spearman"))
+      dfc <- as.data.frame(as.table(cmat))
+      names(dfc) <- c("Var1","Var2","rho")
+      pF <- ggplot(dfc, aes(Var1, Var2, fill = rho)) +
+        geom_tile() +
+        geom_text(aes(label = sprintf("%.2f", rho)), size = 3) +
+        scale_fill_distiller(type = "div", direction = 1) +
+        coord_equal() +
+        labs(title = "Spearman correlations among network metrics", x = NULL, y = NULL, fill = "ρ") +
+        theme_bw(base_size = 11) +
+        theme(axis.text.x = element_text(angle = 45, hjust = 1))
+      .save_plot(file.path(viz_dir, "metric_correlation_heatmap.pdf"), pF, width = 7, height = 6)
+    }
+  }
+  
+  # ---------------------------------------------------------------------------
+  # Partial effects for HLA mismatch on a chosen feature (e.g., modularity)
+  # ---------------------------------------------------------------------------
+  if (!is.null(stat_results) && !is.null(stat_results$hla)) {
+    # Try common feature names; adjust as needed
+    feature_try <- intersect(c("modularity","density","mean_degree","global_clust_coef"), names(stat_results$hla))
+    for (feat in feature_try) {
+      hla_obj <- stat_results$hla[[feat]]
+      if (is.list(hla_obj) && !is.null(hla_obj$continuous) && !is.null(hla_obj$continuous$model)) {
+        pE <- .plot_partial_effect(hla_obj$continuous$model,
+                                   var = "hla_mismatch_num",
+                                   title_txt = paste("HLA mismatch effect on", feat))
+        if (!is.null(pE)) {
+          .save_plot(file.path(viz_dir, paste0("partial_hla_", feat, ".pdf")), pE, width = 6, height = 4)
+        }
+      }
+    }
+  }
+  
+  message("Visualizations complete.")
 }
