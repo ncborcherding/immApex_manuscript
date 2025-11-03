@@ -26,21 +26,77 @@ giant_component_fraction <- function(g) {
   max(comp$csize) / igraph::vcount(g)
 }
 
-compute_assortativity <- function(g, v_flag_named) {
-  # v_flag_named: logical named by V(g)$name
-  igraph::V(g)$is_drtc <- v_flag_named[match(igraph::V(g)$name, names(v_flag_named))]
-  igraph::V(g)$is_drtc[is.na(igraph::V(g)$is_drtc)] <- FALSE
-  if (igraph::ecount(g) == 0) return(NA_real_)
-  igraph::assortativity_nominal(g, as.integer(igraph::V(g)$is_drtc), directed = FALSE)
+#' Compute assortativity for binary node attribute
+compute_assortativity <- function(g, node_flag) {
+  if(vcount(g) == 0 || is.null(node_flag) || length(node_flag) == 0) {
+    return(NA_real_)
+  }
+  
+  vertex_names <- V(g)$name
+  if(!is.null(names(node_flag))) {
+    node_types <- node_flag[vertex_names]
+  } else if(length(node_flag) == vcount(g)) {
+    node_types <- node_flag
+  } else {
+    return(NA_real_)
+  }
+  
+  # Convert to integer (0 and 1) - igraph requires non-negative integers
+  node_types_int <- as.integer(node_types)
+  node_types_int[is.na(node_types_int)] <- 0L
+  
+  if(all(node_types_int == 0) || all(node_types_int == 1)) {
+    return(NA_real_)
+  }
+  
+  tryCatch({
+    assortativity_nominal(g, types = node_types_int, directed = FALSE)
+  }, error = function(e) NA_real_)
 }
 
-mixing_matrix_df <- function(g, groups_named) {
-  igraph::V(g)$grp <- groups_named[match(igraph::V(g)$name, names(groups_named))]
-  igraph::V(g)$grp[is.na(igraph::V(g)$grp)] <- "Other"
-  M <- igraph::mixing_matrix(g, types = as.factor(igraph::V(g)$grp),
-                             directed = FALSE, normalized = TRUE)
-  as.data.frame(as.table(M)) |>
-    dplyr::rename(from = Var1, to = Var2, frac = Freq)
+#' Create mixing matrix for node types
+mixing_matrix_df <- function(g, node_types) {
+  if(vcount(g) == 0 || ecount(g) == 0) {
+    return(tibble(from = character(), to = character(), 
+                  count = integer(), frac = numeric()))
+  }
+  
+  vertex_names <- V(g)$name
+  if(!is.null(names(node_types))) {
+    types <- node_types[vertex_names]
+  } else if(length(node_types) == vcount(g)) {
+    types <- node_types
+    names(types) <- vertex_names
+  } else {
+    return(tibble(from = character(), to = character(), 
+                  count = integer(), frac = numeric()))
+  }
+  el <- as_edgelist(g, names = TRUE)
+  from_types <- types[el[,1]]
+  to_types <- types[el[,2]]
+  
+  edge_type_pairs <- data.frame(
+    from = pmin(from_types, to_types),
+    to = pmax(from_types, to_types),
+    stringsAsFactors = FALSE
+  )
+  mixing <- edge_type_pairs %>%
+    count(from, to, name = "count") %>%
+    mutate(frac = count / sum(count))
+  
+  all_types <- unique(c(from_types, to_types))
+  all_types <- all_types[!is.na(all_types)]
+  
+  if(length(all_types) > 0) {
+    all_combos <- expand.grid(from = all_types, to = all_types, 
+                              stringsAsFactors = FALSE) %>%
+      filter(from <= to) %>%
+      as_tibble()
+    mixing <- all_combos %>%
+      left_join(mixing, by = c("from", "to")) %>%
+      mutate(count = replace_na(count, 0L), frac = replace_na(frac, 0))
+  }
+  mixing
 }
 
 bootstrap_graph_metrics <- function(g, B = 200, seed = 1) {
@@ -234,8 +290,7 @@ cat(sprintf("[%s] %s\n", Sys.time(), msg))
 }
 
 ################################################################################
-# NOTE: Data import and preprocessing is now handled by step01_unified_import()
-# This pipeline expects preprocessed data to be available
+# NOTE: Data import and preprocessing is handled by step01_unified_import()
 ################################################################################
 
 ################################################################################
@@ -336,6 +391,7 @@ step02_build_stratified_networks <- function(cfg, metadata_obj, repertoire_list)
             seq_col = "amino_acid",
             v_col = "v",
             filter.v = TRUE,
+            normalize = "length",
             ids = combined_rep$amino_acid,
             threshold = cfg$network$similarity_threshold
           )
@@ -347,11 +403,11 @@ step02_build_stratified_networks <- function(cfg, metadata_obj, repertoire_list)
           # Annotate with DRTC status
           if (patient %in% names(drtc_clones)) {
             drtc_labels <- list()
-            if ("CD8_DRTC" %in% names(drtc_clones[[patient]])) {
-              drtc_labels$CD8_DRTC <- drtc_clones[[patient]]$CD8_DRTC
+            if ("CD8" %in% names(drtc_clones[[patient]])) {
+              drtc_labels$CD8_DRTC <- drtc_clones[[patient]]$CD8
             }
-            if ("CD4_DRTC" %in% names(drtc_clones[[patient]])) {
-              drtc_labels$CD4_DRTC <- drtc_clones[[patient]]$CD4_DRTC
+            if ("CD4" %in% names(drtc_clones[[patient]])) {
+              drtc_labels$CD4_DRTC <- drtc_clones[[patient]]$CD4
             }
             
             network <- list(
@@ -451,7 +507,7 @@ step02_build_stratified_networks <- function(cfg, metadata_obj, repertoire_list)
       eigen_centrality = eig,
       clust_coef = clcoef,
       community_id = igraph::membership(comm),
-      v = igraph::V(g)$v %||% NA_character_
+      v = dplyr::coalesce(igraph::V(g)$v, NA_character_)
     )
     
     
@@ -958,35 +1014,64 @@ step02_build_stratified_networks <- function(cfg, metadata_obj, repertoire_list)
     saveRDS(hla_tests, file.path(results_dir, "hla_comparisons.rds"))
     
     # ----- COMPARISON 5: DRTC Enrichment and Outcome -----
-    # log_message("Testing DRTC associations with outcomes...")
+    log_message("Testing DRTC associations with outcomes...")
     
-    #drtc_features <- c("CD8_DRTC_fraction", "CD4_DRTC_fraction", 
-    #                   "CD8_DRTC_connectivity", "CD4_DRTC_connectivity")
+    drtc_features <- c("CD8_DRTC_fraction", "CD4_DRTC_fraction", 
+                       "CD8_DRTC_connectivity", "CD4_DRTC_connectivity")
     
-    #drtc_tests <- list()
+    drtc_tests <- list()
     
-    #for(feature in drtc_features) {
-    #  if(feature %in% colnames(analysis_df)) {
+    for(feature in drtc_features) {
+      if(feature %in% colnames(analysis_df)) {
         
         # Check for zero-inflation
-   #     n_zeros <- sum(analysis_df[[feature]] == 0, na.rm = TRUE)
-   #     pct_zeros <- n_zeros / sum(!is.na(analysis_df[[feature]])) * 100
+        n_zeros <- sum(analysis_df[[feature]] == 0, na.rm = TRUE)
+        pct_zeros <- n_zeros / sum(!is.na(analysis_df[[feature]])) * 100
         
         # Main model: temporal dynamics by outcome
-   #     formula_str <- paste(feature, "~ status_3mo * timepoint + tissue + log_n_nodes_c + (1|sample_id)")
+        formula_str <- paste(feature, "~ status_3mo * timepoint + tissue + log_n_nodes_c + (1|sample_id)")
         
-   #     tryCatch({
-   #       model <- lmer(as.formula(formula_str), data = analysis_df)
-   #       
-   #       Pr(>F)`,
-   #       model_type = "continuous"
-  #      )
-  #      }
-  #    }
-  #  }
-  #})
-#}
+        tryCatch({
+          model <- lmer(as.formula(formula_str), data = analysis_df)
+          
+          drtc_tests[[feature]] <- list(
+            feature = feature,
+            model_summary = summary(model),
+            anova = anova(model),
+            fixed_effects = fixef(model),
+            percent_zeros = pct_zeros
+          )
+          
+          # If high zero-inflation, also test presence/absence
+          if(pct_zeros > 30) {
+            log_message(sprintf("  %s has %.1f%% zeros - testing presence/absence", 
+                                feature, pct_zeros))
+            
+            analysis_df_binary <- analysis_df %>%
+              mutate(has_drtc = .data[[feature]] > 0)
+            
+            formula_binary <- "has_drtc ~ status_3mo * timepoint + tissue + log_n_nodes_c + (1|sample_id)"
+            model_binary <- glmer(as.formula(formula_binary), 
+                                  data = analysis_df_binary,
+                                  family = binomial())
+            
+            drtc_tests[[feature]]$binary_model <- list(
+              model_summary = summary(model_binary),
+              anova = anova(model_binary)
+            )
+          }
+        }, error = function(e) {
+          log_message(sprintf("  Failed to fit model for %s: %s", feature, e$message))
+          drtc_tests[[feature]] <- NULL
+        })
+      }
+    }
+    
+    saveRDS(drtc_tests, file.path(results_dir, "drtc_comparisons.rds"))
 
+    # ----- Multiple Testing Correction -----
+    log_message("Applying multiple testing correction...")
+    
     # Collect all p-values
     all_p_values <- bind_rows(
       extract_p_values(outcome_tests, "outcome"),
@@ -1022,7 +1107,7 @@ step02_build_stratified_networks <- function(cfg, metadata_obj, repertoire_list)
       tissue = tissue_tests,
       temporal = temporal_tests,
       hla = hla_tests,
-     # drtc = drtc_tests,
+      drtc = drtc_tests,
       corrected_p_values = all_p_values
     )
 }
