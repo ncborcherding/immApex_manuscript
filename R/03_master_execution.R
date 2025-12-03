@@ -116,24 +116,25 @@ run_complete_analysis <- function(config_path = "config/config.yml",
   # ========== STEP 5: Statistical Comparisons ==========
   if(steps_to_run == "all" || "statistics" %in% steps_to_run) {
     log_message("\n[STEP 5/8] Running statistical comparisons...")
-    results$statistics <- step05_statistical_comparisons(cfg, results$unified_df)
+    results$statistics <- step05_statistical_analysis(cfg, results$unified_df)
   }
   
-  # ========== STEP 6: Predictive Modeling ==========
-  if(steps_to_run == "all" || "prediction" %in% steps_to_run) {
-    log_message("\n[STEP 6/8] Building predictive models...")
-    results$predictions <- step06_predictive_modeling(cfg, results$unified_df)
-  }
   
-  # ========== STEP 7: Visualizations ==========
+  # ========== STEP 6: Visualizations ==========
   if(steps_to_run == "all" || "visualize" %in% steps_to_run) {
-    log_message("\n[STEP 7/8] Creating visualizations...")
-    step07_create_visualizations(
-      cfg, 
-      results$unified_df, 
-      results$statistics, 
-      results$predictions
+    log_message("\n[STEP 6/8] Creating visualizations...")
+    viz_results <- step06_robust_visualization(
+      cfg,
+      results$unified_df,
+      statistical_results = results$statistics,  # Results from step05_statistical_analysis
+      pred_results = results$predictions
     )
+  }
+  
+  # ========== STEP 7: Predictive Modeling ==========
+  if(steps_to_run == "all" || "predict" %in% steps_to_run) {
+    log_message("\n[STEP 7/8] Running predictive modeling...")
+    results$predictions <- step07_predictive_modeling(cfg, results$unified_df)
   }
   
   # ========== STEP 8: HLA-Specific Analysis ==========
