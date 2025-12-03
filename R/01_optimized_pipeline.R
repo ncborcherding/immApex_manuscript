@@ -3,12 +3,16 @@
 # Focus: Temporal, Tissue, Clinical, and HLA-associated network changes
 # Key addition: Integration of donor-reactive T cells (DRTCs)
 ################################################################################
-  
+
 suppressPackageStartupMessages({
   library(tidyverse)
   library(igraph)
   library(lme4)
+  library(broom)
+  library(lme4)
+  library(broom.mixed)
   library(lmerTest)
+  library(effectsize)
   library(MuMIn)
   library(caret)
   library(randomForest)
@@ -16,7 +20,44 @@ suppressPackageStartupMessages({
   library(patchwork)
   library(ggalluvial)
   library(ggeffects)
+  library(ggpubr)
+  library(ggrepel)
+  library(corrplot)
+  library(viridis)
+  library(scales)
+  library(gridExtra)
+  library(ggridges)
+  library(ggsignif)
+  library(emmeans)
 })
+
+
+# Helper function for Cliff's delta (if effectsize package not available)
+cliff.delta <- function(x, y) {
+  nx <- length(x)
+  ny <- length(y)
+  
+  mat <- outer(x, y, FUN = function(a, b) sign(a - b))
+  delta <- sum(mat) / (nx * ny)
+  
+  return(list(estimate = delta))
+}
+
+# Helper function for correlation test with p-values
+cor.mtest <- function(mat, conf.level = 0.95) {
+  mat <- as.matrix(mat)
+  n <- ncol(mat)
+  p.mat <- matrix(NA, n, n)
+  diag(p.mat) <- 0
+  for(i in 1:(n-1)) {
+    for(j in (i+1):n) {
+      tmp <- cor.test(mat[,i], mat[,j], method = "spearman")
+      p.mat[i,j] <- p.mat[j,i] <- tmp$p.value
+    }
+  }
+  colnames(p.mat) <- rownames(p.mat) <- colnames(mat)
+  return(list(p = p.mat))
+}
 
 safe_density <- function(g) if (igraph::vcount(g) > 1) igraph::edge_density(g) else 0
 
@@ -697,7 +738,7 @@ step02_build_stratified_networks <- function(cfg, metadata_obj, repertoire_list)
       ) %>%
       unnest(metrics)
     
-    if(!is.null(drtc_labels) && length(drtc_labels) > 0) {
+    if(!is.null(drtc_labels) && length(drtc_labels) > 0 && nrow(comm_drtc_enrichment) > 0) {
       cluster_metrics <- cluster_metrics %>%
         left_join(comm_drtc_enrichment, by = "community_id")
     }
@@ -830,707 +871,1193 @@ step02_build_stratified_networks <- function(cfg, metadata_obj, repertoire_list)
   # STEP 5: STATISTICAL COMPARISONS
   ################################################################################
   
-  step05_statistical_comparisons <- function(cfg, unified_df) {
-    log_message("=== Running statistical comparisons ===")
+  step05_statistical_analysis <- function(cfg, unified_df) {
     
-    results_dir <- file.path(cfg$paths$summary_dir, "StatisticalTests")
-    dir.create(results_dir, recursive = TRUE, showWarnings = FALSE)
+
     
-    # Prepare data with network size control
+    message("Starting integrated statistical analysis (Steps 5-6)...")
+    
+    # Initialize results storage
+    results <- list(
+      temporal = list(),
+      tissue = list(),
+      clinical = list(),
+      hla = list(),
+      drtc = list(),
+      summary = list()
+    )
+    
+    # Prepare data
     analysis_df <- unified_df %>%
-      filter(!is.na(status_3mo)) %>%
+      filter(!is.na(sample_id), !is.na(tissue), !is.na(timepoint)) %>%
       mutate(
-        timepoint_fac = factor(timepoint),
-        is_reject = status_3mo == "Reject",
-        # Add log-transformed network size for controlling sequencing depth
-        log_n_nodes = log(n_nodes + 1),  # +1 to avoid log(0)
-        # Center network size for easier interpretation
-        log_n_nodes_c = scale(log_n_nodes, scale = FALSE)[,1]
+        tissue = factor(tissue),
+        status_3mo = factor(status_3mo, levels = c("Stable", "Borderline", "Reject")),
+        timepoint_factor = factor(timepoint)
       )
     
-    # Check if we have enough data
-    if(nrow(analysis_df) < 20) {
-      warning("Insufficient data for statistical modeling (n < 20)")
-      return(NULL)
+    # Define metrics to analyze
+    network_metrics <- c("modularity", "density", "mean_degree", 
+                         "global_clust_coef", "giant_comp_frac", "n_communities")
+    
+    # Check which metrics are actually present
+    available_metrics <- intersect(network_metrics, colnames(analysis_df))
+    
+    # Check for DRTC columns
+    drtc_cols <- grep("DRTC", colnames(analysis_df), value = TRUE)
+    
+    # Check for HLA columns
+    hla_cols <- grep("hla|HLA", colnames(analysis_df), value = TRUE)
+    
+    message(sprintf("Found %d network metrics, %d DRTC columns, %d HLA columns",
+                    length(available_metrics), length(drtc_cols), length(hla_cols)))
+    
+    # ===========================================================================
+    # TEMPORAL ANALYSIS (Mixed Effects Models)
+    # ===========================================================================
+    
+    message("Performing temporal analysis with mixed effects models...")
+    
+    for(metric in available_metrics) {
+      tryCatch({
+        # Full model with interaction
+        formula_full <- as.formula(paste0(
+          metric, " ~ timepoint * status_3mo + tissue + (1|sample_id)"
+        ))
+        
+        model_full <- lmer(formula_full, data = analysis_df, REML = FALSE)
+        
+        # Reduced model without interaction
+        formula_reduced <- as.formula(paste0(
+          metric, " ~ timepoint + status_3mo + tissue + (1|sample_id)"
+        ))
+        
+        model_reduced <- lmer(formula_reduced, data = analysis_df, REML = FALSE)
+        
+        # Likelihood ratio test
+        lrt <- anova(model_reduced, model_full)
+        
+        # Extract fixed effects
+        fixed_effects <- tidy(model_full, effects = "fixed", conf.int = TRUE)
+        
+        # Calculate effect sizes
+        eff_sizes <- tryCatch({
+          standardize_parameters(model_full)
+        }, error = function(e) NULL)
+        
+        # Get marginal means
+        emm <- tryCatch({
+          emmeans(model_full, ~ timepoint * status_3mo)
+        }, error = function(e) NULL)
+        
+        # Store results
+        results$temporal[[metric]] <- list(
+          model = model_full,
+          model_reduced = model_reduced,
+          lrt = lrt,
+          fixed_effects = fixed_effects,
+          effect_sizes = eff_sizes,
+          emmeans = emm,
+          anova = anova(model_full),
+          summary = summary(model_full)
+        )
+        
+        message(sprintf("  - %s: p(interaction) = %.4f", 
+                        metric, lrt$`Pr(>Chisq)`[2]))
+        
+      }, error = function(e) {
+        message(sprintf("  - %s: Model failed - %s", metric, e$message))
+        results$temporal[[metric]] <- list(error = e$message)
+      })
     }
     
-    # ----- COMPARISON 1: Overall Outcome Differences -----
-    log_message("Testing overall outcome differences...")
+    # ===========================================================================
+    # TISSUE COMPARISONS
+    # ===========================================================================
     
-    outcome_tests <- list()
+    message("Performing tissue comparisons...")
     
-    network_features <- c("density", "modularity", "mean_degree", 
-                          "global_clust_coef", "n_communities")
-    
-    for(feature in network_features) {
-      if(feature %in% colnames(analysis_df)) {
-        formula_str <- paste(feature, "~ status_3mo + timepoint + tissue + log_n_nodes_c + (1|sample_id)")
+    for(metric in available_metrics) {
+      tryCatch({
+        blood_vals <- analysis_df %>% 
+          filter(tissue == "PBMC") %>% 
+          pull(!!sym(metric))
         
-        tryCatch({
-          model <- lmer(as.formula(formula_str), data = analysis_df, REML = FALSE)
+        biopsy_vals <- analysis_df %>% 
+          filter(tissue == "Kidney") %>% 
+          pull(!!sym(metric))
+        
+        if(length(blood_vals) > 1 && length(biopsy_vals) > 1) {
+          # Wilcoxon test
+          wilcox_test <- wilcox.test(blood_vals, biopsy_vals)
           
-          outcome_tests[[feature]] <- list(
-            feature = feature,
-            model_summary = summary(model),
-            anova = anova(model),
-            fixed_effects = fixef(model),
-            # Add effect sizes
-            marginal_r2 = MuMIn::r.squaredGLMM(model)[1],  # Fixed effects only
-            conditional_r2 = MuMIn::r.squaredGLMM(model)[2]  # Fixed + Random
+          # T-test for comparison
+          t_test <- t.test(blood_vals, biopsy_vals)
+          
+          # Calculate Cohen's d
+          cohens_d <- (mean(blood_vals, na.rm = TRUE) - mean(biopsy_vals, na.rm = TRUE)) /
+            sqrt((var(blood_vals, na.rm = TRUE) + var(biopsy_vals, na.rm = TRUE)) / 2)
+          
+          # Calculate other effect sizes
+          cliff_delta <- tryCatch({
+            cliff.delta(blood_vals, biopsy_vals)$estimate
+          }, error = function(e) NA)
+          
+          results$tissue[[metric]] <- list(
+            wilcox = wilcox_test,
+            t_test = t_test,
+            cohens_d = cohens_d,
+            cliff_delta = cliff_delta,
+            p.value = wilcox_test$p.value,
+            blood_mean = mean(blood_vals, na.rm = TRUE),
+            blood_sd = sd(blood_vals, na.rm = TRUE),
+            biopsy_mean = mean(biopsy_vals, na.rm = TRUE),
+            biopsy_sd = sd(biopsy_vals, na.rm = TRUE),
+            n_blood = length(blood_vals),
+            n_biopsy = length(biopsy_vals)
           )
-        }, error = function(e) {
-          log_message(sprintf("  Failed to fit model for %s: %s", feature, e$message))
-          outcome_tests[[feature]] <- NULL
-        })
-      }
+          
+          message(sprintf("  - %s: p = %.4f, Cohen's d = %.3f", 
+                          metric, wilcox_test$p.value, cohens_d))
+        }
+      }, error = function(e) {
+        message(sprintf("  - %s: Comparison failed - %s", metric, e$message))
+        results$tissue[[metric]] <- list(error = e$message)
+      })
     }
     
-    saveRDS(outcome_tests, file.path(results_dir, "outcome_comparisons.rds"))
+    # ===========================================================================
+    # CLINICAL OUTCOME ANALYSIS
+    # ===========================================================================
     
-    # ----- COMPARISON 2: Tissue-Specific Differences -----
-    log_message("Testing tissue-specific differences...")
+    message("Performing clinical outcome analysis...")
     
-    tissue_tests <- list()
-    
-    for(feature in network_features) {
-      if(feature %in% colnames(analysis_df)) {
-        # Mixed model with tissue × outcome interaction
-        formula_str <- paste(feature, "~ tissue * status_3mo + timepoint + log_n_nodes_c + (1|sample_id)")
+    for(metric in available_metrics) {
+      tryCatch({
+        # Kruskal-Wallis test across all groups
+        kw_test <- kruskal.test(as.formula(paste(metric, "~ status_3mo")), 
+                                data = analysis_df)
         
-        tryCatch({
-          model <- lmer(as.formula(formula_str), data = analysis_df, REML = FALSE)
-          tissue_tests[[feature]] <- list(
-            feature = feature,
-            model_summary = summary(model),
-            anova = anova(model),
-            fixed_effects = fixef(model),
-            marginal_r2 = MuMIn::r.squaredGLMM(model)[1],
-            conditional_r2 = MuMIn::r.squaredGLMM(model)[2]
+        # ANOVA for parametric comparison
+        aov_test <- aov(as.formula(paste(metric, "~ status_3mo")), 
+                        data = analysis_df)
+        
+        # Pairwise comparisons
+        pairwise_wilcox <- pairwise.wilcox.test(
+          analysis_df[[metric]], 
+          analysis_df$status_3mo,
+          p.adjust.method = "BH"
+        )
+        
+        # Calculate group means and effect sizes
+        group_stats <- analysis_df %>%
+          group_by(status_3mo) %>%
+          summarise(
+            mean = mean(!!sym(metric), na.rm = TRUE),
+            median = median(!!sym(metric), na.rm = TRUE),
+            sd = sd(!!sym(metric), na.rm = TRUE),
+            se = sd / sqrt(n()),
+            n = n(),
+            .groups = "drop"
           )
-        }, error = function(e) {
-          log_message(sprintf("  Failed to fit model for %s: %s", feature, e$message))
-          tissue_tests[[feature]] <- NULL
-        })
-      }
+        
+        # Calculate pairwise Cohen's d
+        pairwise_d <- list()
+        for(i in 1:2) {
+          for(j in (i+1):3) {
+            group1 <- levels(analysis_df$status_3mo)[i]
+            group2 <- levels(analysis_df$status_3mo)[j]
+            
+            vals1 <- analysis_df %>% 
+              filter(status_3mo == group1) %>% 
+              pull(!!sym(metric))
+            vals2 <- analysis_df %>% 
+              filter(status_3mo == group2) %>% 
+              pull(!!sym(metric))
+            
+            if(length(vals1) > 1 && length(vals2) > 1) {
+              d <- (mean(vals1, na.rm = TRUE) - mean(vals2, na.rm = TRUE)) /
+                sqrt((var(vals1, na.rm = TRUE) + var(vals2, na.rm = TRUE)) / 2)
+              
+              pairwise_d[[paste(group1, "vs", group2)]] <- d
+            }
+          }
+        }
+        
+        results$clinical[[metric]] <- list(
+          kruskal_wallis = kw_test,
+          anova = summary(aov_test),
+          pairwise_wilcox = pairwise_wilcox,
+          group_stats = group_stats,
+          pairwise_cohens_d = pairwise_d,
+          p.value = kw_test$p.value
+        )
+        
+        message(sprintf("  - %s: p = %.4f", metric, kw_test$p.value))
+        
+      }, error = function(e) {
+        message(sprintf("  - %s: Analysis failed - %s", metric, e$message))
+        results$clinical[[metric]] <- list(error = e$message)
+      })
     }
     
-    saveRDS(tissue_tests, file.path(results_dir, "tissue_comparisons.rds"))
+    # ===========================================================================
+    # HLA MISMATCH ANALYSIS (if HLA data available)
+    # ===========================================================================
     
-    # ----- COMPARISON 3: Temporal Dynamics -----
-    log_message("Testing temporal changes...")
-    
-    temporal_tests <- list()
-    
-    for(feature in network_features) {
-      if(feature %in% colnames(analysis_df)) {
-        # Test both linear and non-linear time effects
-        
-        # Linear time
-        formula_linear <- paste(feature, "~ timepoint * status_3mo + tissue + log_n_nodes_c + (1|sample_id)")
-        
-        # Non-linear time (timepoint as factor)
-        formula_factor <- paste(feature, "~ factor(timepoint) * status_3mo + tissue + log_n_nodes_c + (1|sample_id)")
-        
+    if("hla_mismatch_num" %in% colnames(analysis_df)) {
+      message("Performing HLA mismatch analysis...")
+      
+      for(metric in available_metrics) {
         tryCatch({
-          model_linear <- lmer(as.formula(formula_linear), data = analysis_df, REML = FALSE)
-          model_factor <- lmer(as.formula(formula_factor), data = analysis_df, REML = FALSE)
+          # Linear model with HLA as continuous
+          lm_continuous <- lm(as.formula(paste(metric, "~ hla_mismatch_num + tissue + status_3mo")), 
+                              data = analysis_df)
           
-          # Compare models with likelihood ratio test
-          model_comparison <- anova(model_linear, model_factor)
+          # Categorical analysis
+          analysis_df$hla_category <- cut(analysis_df$hla_mismatch_num, 
+                                          breaks = c(-Inf, 0, 3, Inf),
+                                          labels = c("None", "Low", "High"))
           
-          temporal_tests[[feature]] <- list(
-            feature = feature,
-            linear_time = list(
-              model = model_linear,
-              model_summary = summary(model_linear),
-              anova = anova(model_linear),
-              fixed_effects = fixef(model_linear)
-            ),
-            nonlinear_time = list(
-              model = model_factor,
-              model_summary = summary(model_factor),
-              anova = anova(model_factor),
-              fixed_effects = fixef(model_factor)
-            ),
-            model_comparison = model_comparison,
-            prefer_nonlinear = model_comparison$AIC[2] < model_comparison$AIC[1]
-          )
-        }, error = function(e) {
-          log_message(sprintf("  Failed to fit model for %s: %s", feature, e$message))
-          temporal_tests[[feature]] <- NULL
-        })
-      }
-    }
-    
-    saveRDS(temporal_tests, file.path(results_dir, "temporal_comparisons.rds"))
-    
-    # ----- COMPARISON 4: HLA Mismatch Effects -----
-    log_message("Testing HLA mismatch associations...")
-    
-    hla_tests <- list()
-    
-    # Test both categorical and continuous HLA
-    for(feature in network_features) {
-      if(feature %in% colnames(analysis_df) && 
-         "hla_mismatch_num" %in% colnames(analysis_df)) {
-        
-        # Categorical HLA
-        formula_cat <- paste(feature, "~ hla_mismatch_cat * status_3mo + timepoint + tissue + log_n_nodes_c + (1|sample_id)")
-        
-        # Continuous HLA (dose-response)
-        formula_num <- paste(feature, "~ hla_mismatch_num * status_3mo + timepoint + tissue + log_n_nodes_c + (1|sample_id)")
-        
-        tryCatch({
-          model_cat <- lmer(as.formula(formula_cat), data = analysis_df, REML = FALSE)
-          model_num <- lmer(as.formula(formula_num), data = analysis_df, REML = FALSE)
+          kw_categorical <- kruskal.test(as.formula(paste(metric, "~ hla_category")), 
+                                         data = analysis_df)
           
-          # Compare models
-          model_comparison <- anova(model_cat, model_num)
+          # Interaction with outcome
+          lm_interaction <- lm(as.formula(paste(metric, "~ hla_mismatch_num * status_3mo + tissue")), 
+                               data = analysis_df)
           
-          hla_tests[[feature]] <- list(
-            feature = feature,
-            categorical = list(
-              model = model_cat,
-              model_summary = summary(model_cat),
-              anova = anova(model_cat),
-              fixed_effects = fixef(model_cat)
-            ),
+          # Correlation analysis
+          cor_test <- cor.test(analysis_df$hla_mismatch_num, 
+                               analysis_df[[metric]], 
+                               method = "spearman")
+          
+          results$hla[[metric]] <- list(
             continuous = list(
-              model = model_num,
-              model_summary = summary(model_num),
-              anova = anova(model_num),
-              fixed_effects = fixef(model_num)
+              model = lm_continuous,
+              summary = summary(lm_continuous),
+              coefficients = tidy(lm_continuous, conf.int = TRUE)
             ),
-            model_comparison = model_comparison,
-            prefer_continuous = model_comparison$AIC[2] < model_comparison$AIC[1]
+            categorical = list(
+              test = kw_categorical,
+              p.value = kw_categorical$p.value
+            ),
+            interaction = list(
+              model = lm_interaction,
+              anova = anova(lm_interaction)
+            ),
+            correlation = cor_test
           )
+          
+          message(sprintf("  - %s: p(HLA effect) = %.4f, rho = %.3f", 
+                          metric, 
+                          summary(lm_continuous)$coefficients["hla_mismatch_num", "Pr(>|t|)"],
+                          cor_test$estimate))
+          
         }, error = function(e) {
-          log_message(sprintf("  Failed to fit HLA model for %s: %s", feature, e$message))
-          hla_tests[[feature]] <- NULL
+          message(sprintf("  - %s: HLA analysis failed - %s", metric, e$message))
+          results$hla[[metric]] <- list(error = e$message)
         })
       }
     }
     
-    saveRDS(hla_tests, file.path(results_dir, "hla_comparisons.rds"))
+    # ===========================================================================
+    # DRTC ANALYSIS (if DRTC data available)
+    # ===========================================================================
     
-    # ----- COMPARISON 5: DRTC Enrichment and Outcome -----
-    log_message("Testing DRTC associations with outcomes...")
-    
-    drtc_features <- c("CD8_DRTC_fraction", "CD4_DRTC_fraction", 
-                       "CD8_DRTC_connectivity", "CD4_DRTC_connectivity")
-    
-    drtc_tests <- list()
-    
-    for(feature in drtc_features) {
-      if(feature %in% colnames(analysis_df)) {
-        
-        # Check for zero-inflation
-        n_zeros <- sum(analysis_df[[feature]] == 0, na.rm = TRUE)
-        pct_zeros <- n_zeros / sum(!is.na(analysis_df[[feature]])) * 100
-        
-        # Main model: temporal dynamics by outcome
-        formula_str <- paste(feature, "~ status_3mo * timepoint + tissue + log_n_nodes_c + (1|sample_id)")
-        
+    if(length(drtc_cols) > 0) {
+      message("Performing DRTC analysis...")
+      
+      # Analyze each DRTC metric
+      for(drtc_col in drtc_cols) {
         tryCatch({
-          model <- lmer(as.formula(formula_str), data = analysis_df)
+          # Check if column has valid data
+          if(sum(!is.na(analysis_df[[drtc_col]])) < 10) {
+            message(sprintf("  - %s: Insufficient data", drtc_col))
+            next
+          }
           
-          drtc_tests[[feature]] <- list(
-            feature = feature,
-            model_summary = summary(model),
-            anova = anova(model),
-            fixed_effects = fixef(model),
-            percent_zeros = pct_zeros
-          )
+          # Association with outcome
+          kw_outcome <- kruskal.test(as.formula(paste(drtc_col, "~ status_3mo")), 
+                                     data = analysis_df)
           
-          # If high zero-inflation, also test presence/absence
-          if(pct_zeros > 30) {
-            log_message(sprintf("  %s has %.1f%% zeros - testing presence/absence", 
-                                feature, pct_zeros))
-            
-            analysis_df_binary <- analysis_df %>%
-              mutate(has_drtc = .data[[feature]] > 0)
-            
-            formula_binary <- "has_drtc ~ status_3mo * timepoint + tissue + log_n_nodes_c + (1|sample_id)"
-            model_binary <- glmer(as.formula(formula_binary), 
-                                  data = analysis_df_binary,
-                                  family = binomial())
-            
-            drtc_tests[[feature]]$binary_model <- list(
-              model_summary = summary(model_binary),
-              anova = anova(model_binary)
+          # Correlation with network metrics
+          correlations <- list()
+          for(metric in available_metrics) {
+            cor_test <- cor.test(analysis_df[[drtc_col]], 
+                                 analysis_df[[metric]], 
+                                 method = "spearman",
+                                 use = "complete.obs")
+            correlations[[metric]] <- list(
+              rho = cor_test$estimate,
+              p.value = cor_test$p.value
             )
           }
+          
+          # Temporal dynamics
+          if(length(unique(analysis_df$timepoint)) > 1) {
+            temporal_model <- tryCatch({
+              lmer(as.formula(paste(drtc_col, "~ timepoint * status_3mo + tissue + (1|sample_id)")), 
+                   data = analysis_df)
+            }, error = function(e) NULL)
+          } else {
+            temporal_model <- NULL
+          }
+          
+          # Group statistics
+          group_stats <- analysis_df %>%
+            group_by(status_3mo) %>%
+            summarise(
+              mean = mean(!!sym(drtc_col), na.rm = TRUE),
+              median = median(!!sym(drtc_col), na.rm = TRUE),
+              sd = sd(!!sym(drtc_col), na.rm = TRUE),
+              n = sum(!is.na(!!sym(drtc_col))),
+              .groups = "drop"
+            )
+          
+          results$drtc[[drtc_col]] <- list(
+            outcome_test = kw_outcome,
+            correlations = correlations,
+            temporal_model = temporal_model,
+            group_stats = group_stats
+          )
+          
+          message(sprintf("  - %s: p(outcome) = %.4f", drtc_col, kw_outcome$p.value))
+          
         }, error = function(e) {
-          log_message(sprintf("  Failed to fit model for %s: %s", feature, e$message))
-          drtc_tests[[feature]] <- NULL
+          message(sprintf("  - %s: Analysis failed - %s", drtc_col, e$message))
+          results$drtc[[drtc_col]] <- list(error = e$message)
         })
       }
     }
     
-    saveRDS(drtc_tests, file.path(results_dir, "drtc_comparisons.rds"))
-
-    # ----- Multiple Testing Correction -----
-    log_message("Applying multiple testing correction...")
+    # ===========================================================================
+    # SUMMARY STATISTICS
+    # ===========================================================================
+    
+    message("Computing summary statistics...")
+    
+    # Overall sample characteristics
+    results$summary$sample_info <- analysis_df %>%
+      group_by(tissue, status_3mo) %>%
+      summarise(
+        n_samples = n_distinct(sample_id),
+        n_observations = n(),
+        timepoints = paste(sort(unique(timepoint)), collapse = ", "),
+        .groups = "drop"
+      )
+    
+    # Metric ranges and distributions
+    results$summary$metric_summary <- analysis_df %>%
+      summarise(across(all_of(available_metrics),
+                       list(
+                         min = ~min(., na.rm = TRUE),
+                         q25 = ~quantile(., 0.25, na.rm = TRUE),
+                         median = ~median(., na.rm = TRUE),
+                         mean = ~mean(., na.rm = TRUE),
+                         q75 = ~quantile(., 0.75, na.rm = TRUE),
+                         max = ~max(., na.rm = TRUE),
+                         sd = ~sd(., na.rm = TRUE),
+                         n_missing = ~sum(is.na(.))
+                       ),
+                       .names = "{.col}_{.fn}"))
+    
+    # P-value summary
+    p_values <- list()
     
     # Collect all p-values
-    all_p_values <- bind_rows(
-      extract_p_values(outcome_tests, "outcome"),
-      extract_p_values(tissue_tests, "tissue"),
-      extract_p_values(temporal_tests, "temporal"),
-      extract_p_values(hla_tests, "hla"),
-      #extract_p_values(drtc_tests, "drtc")
-    ) %>%
-      filter(!is.na(p_value)) %>%
-      dplyr::group_by(comparison, feature) %>%
-      dplyr::mutate(
-        p_bonferroni_within = p.adjust(p_value, method = "bonferroni"),
-        p_fdr_within        = p.adjust(p_value, method = "BH")
-      ) %>%
-      dplyr::ungroup() %>%
-      dplyr::mutate(
-        sig_raw  = p_value < 0.05,
-        sig_fdr  = p_fdr_within < 0.05,
-        sig_bonf = p_bonferroni_within < 0.05
-      )
-    
-    write_csv(all_p_values, file.path(results_dir, "all_p_values_corrected.csv"))
-    
-    log_message(sprintf("  Total tests: %d", nrow(all_p_values)))
-    log_message(sprintf("  Significant (raw p<0.05): %d", sum(all_p_values$sig_raw)))
-    log_message(sprintf("  Significant (FDR<0.05): %d", sum(all_p_values$sig_fdr)))
-    log_message(sprintf("  Significant (Bonferroni<0.05): %d", sum(all_p_values$sig_bonferroni)))
-    
-    log_message("Statistical comparisons complete")
-    
-    list(
-      outcome = outcome_tests,
-      tissue = tissue_tests,
-      temporal = temporal_tests,
-      hla = hla_tests,
-      drtc = drtc_tests,
-      corrected_p_values = all_p_values
-    )
-}
-
-################################################################################
-# STEP 6: PREDICTIVE MODELING
-################################################################################
-
-step06_predictive_modeling <- function(cfg, unified_df) {
-  log_message("=== Building predictive models ===")
-  
-  models_dir <- file.path(cfg$paths$summary_dir, "PredictiveModels")
-  dir.create(models_dir, recursive = TRUE, showWarnings = FALSE)
-  
-  # Prepare modeling data (use baseline + early timepoint)
-  model_data <- unified_df %>%
-    filter(timepoint %in% c(0, 3), !is.na(status_3mo)) %>%
-    group_by(sample_id, tissue) %>%
-    arrange(timepoint) %>%
-    mutate(
-      # Calculate change from baseline
-      across(
-        c(density, modularity, mean_degree, global_clust_coef),
-        list(
-          baseline = ~first(.),
-          change = ~last(.) - first(.)
-        ),
-        .names = "{.col}_{.fn}"
-      )
-    ) %>%
-    filter(timepoint == 3) %>%  # Use month 3 for prediction
-    ungroup() %>%
-    select(-timepoint) %>%
-    mutate(outcome = as.factor(status_3mo))
-  
-  # Feature selection
-  predictor_cols <- c(
-    "density", "modularity", "mean_degree", "global_clust_coef",
-    "n_communities", "giant_comp_frac",
-    "density_baseline", "density_change",
-    "modularity_baseline", "modularity_change",
-    "mean_degree_baseline", "mean_degree_change",
-    "hla_mismatch_num", "tissue"
-  )
-  
-  # Add DRTC features if available
-  drtc_cols <- c("CD8_DRTC_fraction", "CD4_DRTC_fraction")
-  drtc_cols_present <- intersect(drtc_cols, colnames(model_data))
-  predictor_cols <- c(predictor_cols, drtc_cols_present)
-  
-  # Remove any columns not present
-  predictor_cols <- intersect(predictor_cols, colnames(model_data))
-  
-  model_data_clean <- model_data %>%
-    select(all_of(c("outcome", "sample_id", predictor_cols))) %>%
-    drop_na()
-  
-  log_message(sprintf("Modeling data: %d samples, %d features", 
-                      nrow(model_data_clean), length(predictor_cols)))
-  
-  if(nrow(model_data_clean) < 20) {
-    log_message("Insufficient data for modeling (< 20 samples)")
-    return(NULL)
-  }
-  
-  # Train/test split (patient-level)
-  set.seed(42)
-  train_patients <- sample(unique(model_data_clean$sample_id), 
-                           size = floor(0.7 * n_distinct(model_data_clean$sample_id)))
-  
-  train_data <- model_data_clean %>% filter(sample_id %in% train_patients)
-  test_data <- model_data_clean %>% filter(!sample_id %in% train_patients)
-  
-  log_message(sprintf("Train: %d samples | Test: %d samples", 
-                      nrow(train_data), nrow(test_data)))
-  
-  # ----- Model 1: Random Forest -----
-  log_message("Training Random Forest...")
-  
-  rf_formula <- as.formula(paste("outcome ~", paste(predictor_cols, collapse = " + ")))
-  
-  rf_model <- randomForest(
-    rf_formula,
-    data = train_data %>% select(-sample_id),
-    ntree = 500,
-    importance = TRUE,
-    na.action = na.omit
-  )
-  
-  # Test set predictions
-  rf_pred <- predict(rf_model, newdata = test_data)
-  rf_conf_matrix <- confusionMatrix(rf_pred, test_data$outcome)
-  
-  # Feature importance
-  rf_importance <- importance(rf_model) %>%
-    as.data.frame() %>%
-    rownames_to_column("feature") %>%
-    arrange(desc(MeanDecreaseGini))
-  
-  saveRDS(list(
-    model = rf_model,
-    confusion_matrix = rf_conf_matrix,
-    importance = rf_importance,
-    train_patients = train_patients
-  ), file.path(models_dir, "random_forest_model.rds"))
-  
-  # ----- Model 2: Logistic Regression (Binary: Reject vs. Stable) -----
-  log_message("Training Logistic Regression (Reject vs. Stable)...")
-  
-  binary_data <- model_data_clean %>%
-    filter(outcome %in% c("Reject", "Stable")) %>%
-    mutate(outcome_binary = factor(outcome == "Reject", 
-                                   levels = c(FALSE, TRUE),
-                                   labels = c("Stable", "Reject")))
-  
-  if(nrow(binary_data) >= 20) {
-    train_binary <- binary_data %>% filter(sample_id %in% train_patients)
-    test_binary <- binary_data %>% filter(!sample_id %in% train_patients)
-    
-    glm_formula <- as.formula(paste("outcome_binary ~", 
-                                    paste(predictor_cols, collapse = " + ")))
-    
-    glm_model <- glm(glm_formula, 
-                     data = train_binary %>% select(-sample_id, -outcome),
-                     family = binomial())
-    
-    glm_pred_prob <- predict(glm_model, newdata = test_binary, type = "response")
-    glm_pred <- factor(ifelse(glm_pred_prob > 0.5, "Reject", "Stable"),
-                       levels = c("Stable", "Reject"))
-    
-    glm_conf_matrix <- confusionMatrix(glm_pred, test_binary$outcome_binary)
-    
-    saveRDS(list(
-      model = glm_model,
-      confusion_matrix = glm_conf_matrix,
-      model_summary = summary(glm_model)
-    ), file.path(models_dir, "logistic_regression_model.rds"))
-  }
-  
-  log_message("Predictive modeling complete")
-  
-  list(
-    rf = rf_model,
-    rf_importance = rf_importance,
-    rf_performance = rf_conf_matrix,
-    glm = if(exists("glm_model")) glm_model else NULL
-  )
-}
-
-################################################################################
-# STEP 7: COMPREHENSIVE VISUALIZATIONS
-################################################################################
-
-step07_create_visualizations <- function(cfg, unified_df, stat_results, pred_results) {
-  message("Creating visualizations…")
-  viz_dir <- cfg$paths$viz_dir
-  dir.create(viz_dir, recursive = TRUE, showWarnings = FALSE)
-  
-  # ---------------------------------------------------------------------------
-  # Prepare data
-  # ---------------------------------------------------------------------------
-  plot_df <- unified_df %>%
-    filter(!is.na(status_3mo)) %>%
-    mutate(
-      timepoint_fac = factor(timepoint, levels = cfg$filters$time_keep),
-      status_3mo    = factor(status_3mo, levels = c("Stable", "Borderline", "Reject"))
-    )
-  
-  # ---------------------------------------------------------------------------
-  # Plot 1: Temporal trajectories (Modularity) by outcome (existing, tightened)
-  # ---------------------------------------------------------------------------
-  if (.has_cols(plot_df, c("modularity", "status_3mo", "timepoint_fac", "sample_id", "tissue"))) {
-    p1 <- ggplot(plot_df, aes(x = timepoint_fac, y = modularity,
-                              color = status_3mo, group = sample_id)) +
-      geom_line(alpha = 0.3) +
-      geom_smooth(aes(group = status_3mo), method = "loess", se = TRUE, linewidth = 1) +
-      facet_wrap(~ tissue) +
-      scale_color_manual(values = .outcome_cols) +
-      labs(title = "Network Modularity Over Time by Outcome",
-           x = "Months Post-Transplant", y = "Modularity", color = "3-Month Status") +
-      theme_bw(base_size = 12) + theme(legend.position = "bottom")
-    .save_plot(file.path(viz_dir, "temporal_modularity_by_outcome.pdf"), p1, width = 10, height = 6)
-  }
-  
-  # ---------------------------------------------------------------------------
-  # Plot 2: Tissue comparison — density vs outcome across time (existing)
-  # ---------------------------------------------------------------------------
-  if (.has_cols(plot_df, c("density", "status_3mo", "timepoint_fac", "tissue"))) {
-    p2 <- ggplot(plot_df, aes(x = tissue, y = density, fill = status_3mo)) +
-      geom_boxplot(outlier.shape = NA) +
-      geom_jitter(width = 0.2, alpha = 0.3) +
-      facet_wrap(~ timepoint_fac, nrow = 1) +
-      scale_fill_manual(values = .outcome_cols) +
-      labs(title = "Network Density: PBMC vs Kidney by Outcome",
-           x = "Tissue", y = "Network Density", fill = "3-Month Status") +
-      theme_bw(base_size = 12) + theme(legend.position = "bottom")
-    .save_plot(file.path(viz_dir, "tissue_density_comparison.pdf"), p2, width = 12, height = 5)
-  }
-  
-  # ---------------------------------------------------------------------------
-  # Plot 3: HLA mismatch vs modularity (existing)
-  # ---------------------------------------------------------------------------
-  if (.has_cols(plot_df, c("hla_mismatch_cat", "modularity", "status_3mo", "tissue", "timepoint"))) {
-    p3 <- ggplot(plot_df %>% filter(!is.na(hla_mismatch_cat)),
-                 aes(x = hla_mismatch_cat, y = modularity, color = status_3mo)) +
-      geom_boxplot(outlier.shape = NA) +
-      geom_jitter(width = 0.2, alpha = 0.5) +
-      facet_grid(tissue ~ timepoint) +
-      scale_color_manual(values = .outcome_cols) +
-      labs(title = "Network Modularity by HLA Mismatch",
-           x = "HLA Mismatches", y = "Modularity", color = "3-Month Status") +
-      theme_bw(base_size = 11) + theme(legend.position = "bottom")
-    .save_plot(file.path(viz_dir, "hla_mismatch_modularity.pdf"), p3, width = 12, height = 8)
-  }
-  
-  # ---------------------------------------------------------------------------
-  # Plot 4: DRTC fraction by outcome (existing)
-  # ---------------------------------------------------------------------------
-  drtc_frac_cols <- intersect(colnames(plot_df), c("CD8_DRTC_fraction", "CD4_DRTC_fraction"))
-  if (length(drtc_frac_cols) > 0 && .has_cols(plot_df, c("status_3mo","tissue","timepoint"))) {
-    drtc_plot_df <- plot_df %>%
-      select(sample_id, timepoint, tissue, status_3mo, all_of(drtc_frac_cols)) %>%
-      pivot_longer(cols = contains("DRTC_fraction"),
-                   names_to = "DRTC_type", values_to = "fraction") %>%
-      filter(!is.na(fraction))
-    if (nrow(drtc_plot_df)) {
-      p4 <- ggplot(drtc_plot_df, aes(x = status_3mo, y = fraction, fill = DRTC_type)) +
-        geom_boxplot(outlier.shape = NA) +
-        geom_jitter(width = 0.2, alpha = 0.3, size = 1) +
-        facet_grid(tissue ~ timepoint, scales = "free_y") +
-        scale_fill_brewer(palette = "Set2") +
-        labs(title = "Donor-Reactive T Cell Fraction by Outcome",
-             x = "3-Month Status", y = "DRTC Fraction", fill = "DRTC Type") +
-        theme_bw(base_size = 11) +
-        theme(legend.position = "bottom", axis.text.x = element_text(angle = 45, hjust = 1))
-      .save_plot(file.path(viz_dir, "drtc_fraction_by_outcome.pdf"), p4, width = 10, height = 8)
-    }
-  }
-  
-  # ---------------------------------------------------------------------------
-  # Plot 5: Feature importance from predictive model 
-  # ---------------------------------------------------------------------------
-  if (!is.null(pred_results) && "rf_importance" %in% names(pred_results)) {
-    top_imp <- pred_results$rf_importance %>% dplyr::slice(1:min(15, n()))
-    if (.has_cols(top_imp, c("feature","MeanDecreaseGini"))) {
-      p5 <- ggplot(top_imp, aes(x = reorder(feature, MeanDecreaseGini), y = MeanDecreaseGini)) +
-        geom_col() + coord_flip() +
-        labs(title = "Top 15 Features for Outcome Prediction", x = "Feature", y = "Mean Decrease in Gini") +
-        theme_bw(base_size = 12)
-      .save_plot(file.path(viz_dir, "feature_importance.pdf"), p5, width = 8, height = 6)
-    }
-  }
-  
-  # ---------------------------------------------------------------------------
-  # Plot 6: Baseline vs Change in modularity 
-  # ---------------------------------------------------------------------------
-  if (.has_cols(plot_df, c("modularity","timepoint","sample_id","tissue","status_3mo"))) {
-    change_df <- plot_df %>%
-      filter(timepoint %in% c(0, 3)) %>%
-      group_by(sample_id, tissue, status_3mo) %>%
-      summarize(
-        modularity_baseline = first(modularity),
-        modularity_change   = last(modularity) - first(modularity),
-        .groups = "drop"
-      ) %>%
-      filter(!is.na(modularity_baseline), !is.na(modularity_change))
-    if (nrow(change_df)) {
-      p6 <- ggplot(change_df, aes(x = modularity_baseline, y = modularity_change,
-                                  color = status_3mo, shape = tissue)) +
-        geom_point(size = 3, alpha = 0.7) +
-        geom_hline(yintercept = 0, linetype = "dashed") +
-        scale_color_manual(values = .outcome_cols) +
-        labs(title = "Baseline Modularity vs. Early Change (0 → 3 months)",
-             x = "Baseline Modularity", y = "Δ Modularity (3m - 0m)",
-             color = "3-Month Status", shape = "Tissue") +
-        theme_bw(base_size = 12) + theme(legend.position = "right")
-      .save_plot(file.path(viz_dir, "baseline_vs_change.pdf"), p6, width = 10, height = 6)
-    }
-  }
-  
-  # ---------------------------------------------------------------------------
-  # Multi-metric panels over time 
-  # ---------------------------------------------------------------------------
-  metrics_to_plot <- intersect(
-    c("modularity","density","mean_degree","global_clust_coef","giant_comp_frac","n_communities"),
-    colnames(plot_df)
-  )
-  if (length(metrics_to_plot)) {
-    long_metrics <- plot_df %>%
-      select(sample_id, tissue, timepoint, status_3mo, all_of(metrics_to_plot)) %>%
-      pivot_longer(cols = all_of(metrics_to_plot), names_to = "metric", values_to = "value")
-    pA <- ggplot(long_metrics, aes(x = factor(timepoint), y = value,
-                                   group = sample_id, color = status_3mo)) +
-      geom_line(alpha = 0.25) +
-      geom_smooth(aes(group = status_3mo), method = "loess", se = TRUE, linewidth = 0.8) +
-      facet_grid(metric ~ tissue, scales = "free_y") +
-      scale_color_manual(values = .outcome_cols) +
-      labs(title = "Network metrics over time by outcome", x = "Months", y = NULL, color = "3-Month Status") +
-      theme_bw(base_size = 11) + theme(legend.position = "bottom")
-    .save_plot(file.path(viz_dir, "metrics_over_time_panel.pdf"), pA, width = 12, height = 10)
-  }
-  
-  # ---------------------------------------------------------------------------
-  # Turnover metrics (node_turnover, node_retention, edge_jaccard) over time
-  # ---------------------------------------------------------------------------
-  turnover_cols <- intersect(c("node_turnover","node_retention","edge_jaccard"), colnames(plot_df))
-  if (length(turnover_cols) && .has_cols(plot_df, c("sample_id","tissue","timepoint","status_3mo"))) {
-    turn_df <- plot_df %>%
-      select(sample_id, tissue, timepoint, status_3mo, all_of(turnover_cols)) %>%
-      pivot_longer(cols = all_of(turnover_cols), names_to = "metric", values_to = "value") %>%
-      distinct()
-    if (nrow(turn_df)) {
-      pC <- ggplot(turn_df, aes(x = factor(timepoint), y = value,
-                                color = status_3mo, group = sample_id)) +
-        geom_line(alpha = 0.3) + geom_point(alpha = 0.6) +
-        facet_grid(metric ~ tissue, scales = "free_y") +
-        scale_color_manual(values = .outcome_cols) +
-        labs(title = "Network turnover metrics over time",
-             x = "Months", y = NULL, color = "3-Month Status") +
-        theme_bw(base_size = 11) + theme(legend.position = "bottom")
-      .save_plot(file.path(viz_dir, "turnover_metrics.pdf"), pC, width = 12, height = 9)
-    }
-  }
-  
-  # ---------------------------------------------------------------------------
-  # Community churn alluvial 
-  # ---------------------------------------------------------------------------
-  metrics_dir <- file.path(cfg$paths$processed_dir, "Metrics", "Stratified")
-  churn_files <- list.files(metrics_dir, pattern = "_Metrics\\.rds$", full.names = TRUE)
-  if (length(churn_files)) {
-    churn_df <- purrr::map_dfr(churn_files, function(f){
-       m <- readRDS(f)
-      if (!is.null(m$community_churn) && nrow(m$community_churn)) {
-        gm <- m$graph_metrics %>% slice(1) %>% select(sample_id, tissue, timepoint)
-        m$community_churn %>% bind_cols(gm)
-      } else tibble()
-    })
-    if (nrow(churn_df) && .has_cols(churn_df, c("prev_comm","curr_comm"))) {
-      pB <- ggplot(churn_df, aes(axis1 = prev_comm, axis2 = curr_comm)) +
-        ggalluvial::geom_alluvium(aes(fill = tissue), alpha = 0.6) +
-        ggalluvial::geom_stratum(width = 0.15) +
-        ggalluvial::geom_text(stat = "stratum", aes(label = after_stat(stratum)), size = 3) +
-        facet_wrap(~ paste(sample_id, "tp", timepoint)) +
-        labs(title = "Community assignment transitions (prev → current)", x = NULL, y = "Node count") +
-        theme_bw(base_size = 10) + theme(legend.position = "bottom")
-      .save_plot(file.path(viz_dir, "community_churn_alluvial.pdf"), pB, width = 12, height = 8)
-    }
-  }
-
-  
-  # ---------------------------------------------------------------------------
-  # DRTC enrichment volcano-like dot plot (−log10 p) per community
-  # ---------------------------------------------------------------------------
-  {
-    metrics_dir <- file.path(cfg$paths$processed_dir, "Metrics", "Stratified")
-    cm_files <- list.files(metrics_dir, pattern = "_Metrics\\.rds$", full.names = TRUE)
-    if (length(cm_files)) {
-      volc_df <- purrr::map_dfr(cm_files, function(f){
-        m <- readRDS(f)
-        if (!is.null(m$cluster_metrics) && nrow(m$cluster_metrics)) {
-          gm <- m$graph_metrics %>% slice(1) %>% select(sample_id, tissue, timepoint, status_3mo)
-          pcols <- grep("_DRTC_enrichment_p$", names(m$cluster_metrics), value = TRUE)
-          if (length(pcols)) {
-            m$cluster_metrics %>%
-              select(community_id, all_of(pcols)) %>%
-              pivot_longer(cols = all_of(pcols), names_to = "drtc_type", values_to = "p") %>%
-              mutate(logp = -log10(p + 1e-12)) %>%
-              bind_cols(gm)
-          } else tibble()
-        } else tibble()
-      })
-      if (nrow(volc_df)) {
-        pD <- ggplot(volc_df, aes(x = community_id, y = logp, color = tissue)) +
-          geom_point(alpha = 0.7) +
-          facet_grid(drtc_type ~ status_3mo, scales = "free_y") +
-          labs(title = "Community-level DRTC enrichment (−log10 p)", x = "Community", y = "−log10 p") +
-          theme_bw(base_size = 10) + theme(legend.position = "bottom")
-        .save_plot(file.path(viz_dir, "drtc_enrichment_volcano.pdf"), pD, width = 12, height = 8)
-      }
-    }
-  }
-  
-  # ---------------------------------------------------------------------------
-  # Correlation heatmap among graph metrics (Spearman)
-  # ---------------------------------------------------------------------------
-  corr_candidates <- intersect(c("modularity","density","mean_degree","global_clust_coef",
-                                 "giant_comp_frac","n_communities"), colnames(unified_df))
-  if (length(corr_candidates) >= 3) {
-    wide <- unified_df %>% select(all_of(corr_candidates)) %>% drop_na()
-    if (nrow(wide) > 3) {
-      cmat <- suppressWarnings(cor(wide, method = "spearman"))
-      dfc <- as.data.frame(as.table(cmat))
-      names(dfc) <- c("Var1","Var2","rho")
-      pF <- ggplot(dfc, aes(Var1, Var2, fill = rho)) +
-        geom_tile() +
-        geom_text(aes(label = sprintf("%.2f", rho)), size = 3) +
-        scale_fill_distiller(type = "div", direction = 1) +
-        coord_equal() +
-        labs(title = "Spearman correlations among network metrics", x = NULL, y = NULL, fill = "ρ") +
-        theme_bw(base_size = 11) +
-        theme(axis.text.x = element_text(angle = 45, hjust = 1))
-      .save_plot(file.path(viz_dir, "metric_correlation_heatmap.pdf"), pF, width = 7, height = 6)
-    }
-  }
-  
-  # ---------------------------------------------------------------------------
-  # Partial effects for HLA mismatch on a chosen feature (e.g., modularity)
-  # ---------------------------------------------------------------------------
-  if (!is.null(stat_results) && !is.null(stat_results$hla)) {
-    # Try common feature names; adjust as needed
-    feature_try <- intersect(c("modularity","density","mean_degree","global_clust_coef"), names(stat_results$hla))
-    for (feat in feature_try) {
-      hla_obj <- stat_results$hla[[feat]]
-      if (is.list(hla_obj) && !is.null(hla_obj$continuous) && !is.null(hla_obj$continuous$model)) {
-        pE <- .plot_partial_effect(hla_obj$continuous$model,
-                                   var = "hla_mismatch_num",
-                                   title_txt = paste("HLA mismatch effect on", feat))
-        if (!is.null(pE)) {
-          .save_plot(file.path(viz_dir, paste0("partial_hla_", feat, ".pdf")), pE, width = 6, height = 4)
+    if(length(results$temporal) > 0) {
+      for(metric in names(results$temporal)) {
+        if(!is.null(results$temporal[[metric]]$lrt)) {
+          p_values[[paste0("temporal_", metric)]] <- results$temporal[[metric]]$lrt$`Pr(>Chisq)`[2]
         }
       }
     }
+    
+    if(length(results$tissue) > 0) {
+      for(metric in names(results$tissue)) {
+        if(!is.null(results$tissue[[metric]]$p.value)) {
+          p_values[[paste0("tissue_", metric)]] <- results$tissue[[metric]]$p.value
+        }
+      }
+    }
+    
+    if(length(results$clinical) > 0) {
+      for(metric in names(results$clinical)) {
+        if(!is.null(results$clinical[[metric]]$p.value)) {
+          p_values[[paste0("clinical_", metric)]] <- results$clinical[[metric]]$p.value
+        }
+      }
+    }
+    
+    # Apply FDR correction
+    if(length(p_values) > 0) {
+      p_values_vec <- unlist(p_values)
+      p_adjusted <- p.adjust(p_values_vec, method = "BH")
+      
+      results$summary$p_values <- data.frame(
+        test = names(p_values_vec),
+        p_value = p_values_vec,
+        p_adjusted = p_adjusted,
+        significant_05 = p_adjusted < 0.05,
+        significant_01 = p_adjusted < 0.01
+      )
+    }
+    
+    # ===========================================================================
+    # SAVE RESULTS
+    # ===========================================================================
+    
+    # Create output directory
+    stats_dir <- file.path(cfg$paths$summary_dir, "statistical_results")
+    dir.create(stats_dir, recursive = TRUE, showWarnings = FALSE)
+    
+    # Save complete results object
+    saveRDS(results, file.path(stats_dir, "complete_statistical_results.rds"))
+    
+    # Save summary tables as CSV
+    write.csv(results$summary$sample_info, 
+              file.path(stats_dir, "sample_summary.csv"), 
+              row.names = FALSE)
+    
+    if(!is.null(results$summary$p_values)) {
+      write.csv(results$summary$p_values, 
+                file.path(stats_dir, "p_value_summary.csv"), 
+                row.names = FALSE)
+    }
+    
+    message("Statistical analysis complete!")
+    message(sprintf("Results saved to: %s", stats_dir))
+    
+    return(results)
+  }
+
+################################################################################
+# STEP 06: COMPREHENSIVE VISUALIZATIONS
+################################################################################
+
+  step06_robust_visualization <- function(
+    cfg,
+    unified_df,
+    statistical_results = NULL,  # Results from step05_statistical_analysis
+    pred_results = NULL         # Optional predictive modeling results
+  ) {
+    
+
+    
+    # Create visualization directory structure
+    viz_dir <- file.path(cfg$paths$viz_dir, "visualizations")
+    dir.create(viz_dir, recursive = TRUE, showWarnings = FALSE)
+    
+    # Create subdirectories
+    dirs <- c("descriptive", "temporal", "tissue", "clinical", "statistical", "summary")
+    for(d in dirs) {
+      dir.create(file.path(viz_dir, d), recursive = TRUE, showWarnings = FALSE)
+    }
+    
+    # Define consistent theme and colors
+    theme_publication <- function(base_size = 11) {
+      theme_bw(base_size = base_size) +
+        theme(
+          panel.grid.minor = element_blank(),
+          panel.border = element_rect(fill = NA, color = "black", linewidth = 0.5),
+          axis.text = element_text(color = "black"),
+          legend.position = "right",
+          strip.background = element_rect(fill = "gray95", color = "black"),
+          plot.title = element_text(size = base_size * 1.2, face = "bold"),
+          plot.subtitle = element_text(size = base_size * 0.9, color = "gray30")
+        )
+    }
+    
+    # Color palettes
+    outcome_colors <- c("Stable" = "#2E7D32", "Borderline" = "#FFA726", "Reject" = "#C62828")
+    tissue_colors <- c("PMBC" = "#1F77B4", "Kidney" = "#FF7F0E")
+    
+    # Prepare data
+    plot_df <- unified_df %>%
+      filter(!is.na(sample_id), !is.na(tissue), !is.na(timepoint)) %>%
+      mutate(
+        timepoint_factor = factor(timepoint),
+        tissue = factor(tissue),
+        status_3mo = factor(status_3mo, levels = c("Stable", "Borderline", "Reject"))
+      )
+    
+    # Identify available metrics
+    network_metrics <- c("modularity", "density", "mean_degree", 
+                         "global_clust_coef", "giant_comp_frac", "n_communities", 
+                         "mean_local_clust", "n_components")
+    available_metrics <- intersect(network_metrics, colnames(plot_df))
+    
+    # Check for special columns
+    drtc_cols <- grep("DRTC", colnames(plot_df), value = TRUE)
+    hla_available <- "hla_mismatch_num" %in% colnames(plot_df)
+    
+    ################################################################################
+    # STEP 7: PREDICTIVE MODELING
+    ################################################################################
+    
+    step07_predictive_modeling <- function(cfg, unified_df) {
+      
+      message("Starting predictive modeling...")
+      
+      library(caret)
+      library(randomForest)
+      library(pROC)
+      
+      # Prepare data - remove rows with missing outcome
+      model_df <- unified_df %>%
+        filter(!is.na(status_3mo)) %>%
+        mutate(status_3mo = factor(status_3mo, levels = c("Stable", "Borderline", "Reject")))
+      
+      # Define features to use
+      feature_cols <- c("modularity", "density", "mean_degree", "global_clust_coef", 
+                        "giant_comp_frac", "n_communities")
+      
+      # Add DRTC features if available
+      drtc_cols <- grep("DRTC_fraction|DRTC_connectivity", colnames(model_df), value = TRUE)
+      feature_cols <- c(feature_cols, drtc_cols)
+      
+      # Keep only features that exist
+      feature_cols <- intersect(feature_cols, colnames(model_df))
+      
+      # Remove rows with NA in features
+      model_df <- model_df %>%
+        select(sample_id, status_3mo, all_of(feature_cols)) %>%
+        na.omit()
+      
+      message(sprintf("Using %d samples with %d features", nrow(model_df), length(feature_cols)))
+      
+      # Leave-one-patient-out cross-validation
+      patients <- unique(model_df$sample_id)
+      cv_folds <- groupKFold(model_df$sample_id, k = length(patients))
+      
+      ctrl <- trainControl(
+        method = "cv",
+        index = cv_folds,
+        classProbs = TRUE,
+        summaryFunction = multiClassSummary,
+        savePredictions = "final"
+      )
+      
+      # Train Random Forest
+      set.seed(42)
+      rf_model <- tryCatch({
+        train(
+          x = model_df[, feature_cols],
+          y = model_df$status_3mo,
+          method = "rf",
+          trControl = ctrl,
+          importance = TRUE,
+          tuneGrid = expand.grid(mtry = 2:min(5, length(feature_cols)))
+        )
+      }, error = function(e) {
+        message(sprintf("RF training failed: %s", e$message))
+        NULL
+      })
+      
+      results <- list()
+      
+      if(!is.null(rf_model)) {
+        # Extract results
+        results$rf_model <- rf_model
+        results$rf_performance <- confusionMatrix(rf_model)
+        results$rf_importance <- varImp(rf_model)$importance %>%
+          as.data.frame() %>%
+          rownames_to_column("feature") %>%
+          arrange(desc(Overall))
+        
+        # ROC analysis for Reject vs. Not-Reject
+        if("Reject" %in% colnames(rf_model$pred)) {
+          results$roc_reject <- roc(
+            response = rf_model$pred$obs == "Reject",
+            predictor = rf_model$pred$Reject
+          )
+          results$auc_reject <- auc(results$roc_reject)
+          message(sprintf("AUC for Reject: %.3f", results$auc_reject))
+        }
+        
+        # Save outputs
+        pred_dir <- file.path(cfg$paths$summary_dir, "PredictiveModels")
+        dir.create(pred_dir, recursive = TRUE, showWarnings = FALSE)
+        
+        saveRDS(results, file.path(pred_dir, "rf_results.rds"))
+        write.csv(results$rf_importance, file.path(pred_dir, "feature_importance.csv"), row.names = FALSE)
+        
+        message("Predictive modeling complete!")
+      }
+      
+      results
+    }
+    
+    message("Creating robust visualizations...")
+    message(sprintf("Available: %d metrics, %d DRTC columns, HLA: %s",
+                    length(available_metrics), length(drtc_cols), hla_available))
+    
+    # Initialize plot counter
+    plots_created <- 0
+    
+    # ===========================================================================
+    # SECTION 1: METRIC DISTRIBUTIONS WITH STATISTICAL TESTS
+    # ===========================================================================
+    
+    message("Creating distribution plots...")
+    
+    for(metric in available_metrics) {
+      tryCatch({
+        # Create base plot
+        p <- ggplot(plot_df, aes(x = status_3mo, y = !!sym(metric), fill = status_3mo)) +
+          geom_violin(alpha = 0.7, draw_quantiles = c(0.25, 0.5, 0.75)) +
+          geom_boxplot(width = 0.2, alpha = 0.9, outlier.shape = NA) +
+          facet_grid(tissue ~ timepoint_factor, scales = "free_y") +
+          scale_fill_manual(values = outcome_colors) +
+          labs(
+            title = sprintf("Distribution of %s", metric),
+            subtitle = "Stratified by tissue and timepoint",
+            y = metric,
+            x = "3-Month Status"
+          ) +
+          theme_publication()
+        
+        # Add statistical annotations if results available
+        if(!is.null(statistical_results) && 
+           !is.null(statistical_results$clinical[[metric]])) {
+          
+          p_value <- statistical_results$clinical[[metric]]$p.value
+          
+          if(!is.null(p_value) && !is.na(p_value)) {
+            sig_label <- case_when(
+              p_value < 0.001 ~ "***",
+              p_value < 0.01 ~ "**",
+              p_value < 0.05 ~ "*",
+              p_value < 0.1 ~ ".",
+              TRUE ~ "ns"
+            )
+            
+            p <- p + 
+              labs(subtitle = sprintf("Stratified by tissue and timepoint (Kruskal-Wallis p = %s %s)",
+                                      format.pval(p_value, digits = 3), sig_label))
+          }
+        }
+        
+        # Try to add pairwise comparisons if enough data
+        if(nrow(plot_df) > 20) {
+          p_with_stats <- tryCatch({
+            p + stat_compare_means(
+              comparisons = list(c("Stable", "Reject"), 
+                                 c("Stable", "Borderline"),
+                                 c("Borderline", "Reject")),
+              method = "wilcox.test",
+              label = "p.signif",
+              size = 3
+            )
+          }, error = function(e) p)  # Return original plot if stats fail
+          
+          p <- p_with_stats
+        }
+        
+        ggsave(file.path(viz_dir, "descriptive", paste0(metric, "_distribution.pdf")), 
+               p, width = 14, height = 10)
+        plots_created <- plots_created + 1
+        
+      }, error = function(e) {
+        message(sprintf("  Warning: Could not create distribution plot for %s: %s", 
+                        metric, e$message))
+      })
+    }
+    
+    # ===========================================================================
+    # SECTION 2: TEMPORAL TRAJECTORIES
+    # ===========================================================================
+    
+    message("Creating temporal trajectory plots...")
+    
+    for(metric in available_metrics) {
+      tryCatch({
+        # Calculate summary statistics
+        temporal_summary <- plot_df %>%
+          group_by(timepoint, status_3mo, tissue) %>%
+          summarise(
+            mean = mean(!!sym(metric), na.rm = TRUE),
+            median = median(!!sym(metric), na.rm = TRUE),
+            se = sd(!!sym(metric), na.rm = TRUE) / sqrt(n()),
+            ci_lower = mean - 1.96 * se,
+            ci_upper = mean + 1.96 * se,
+            n = n(),
+            .groups = "drop"
+          )
+        
+        p <- ggplot(temporal_summary, aes(x = timepoint, group = status_3mo)) +
+          geom_ribbon(aes(ymin = ci_lower, ymax = ci_upper, fill = status_3mo), 
+                      alpha = 0.2) +
+          geom_line(aes(y = mean, color = status_3mo), size = 1.2) +
+          geom_point(aes(y = mean, color = status_3mo), size = 2) +
+          facet_wrap(~ tissue, scales = "free_y") +
+          scale_color_manual(values = outcome_colors) +
+          scale_fill_manual(values = outcome_colors) +
+          labs(
+            title = sprintf("Temporal Dynamics of %s", metric),
+            x = "Time (months)",
+            y = sprintf("%s (mean ± 95%% CI)", metric),
+            color = "3-Month Status",
+            fill = "3-Month Status"
+          ) +
+          theme_publication() +
+          scale_x_continuous(breaks = unique(plot_df$timepoint))
+        
+        # Add interaction p-value if available
+        if(!is.null(statistical_results) && 
+           !is.null(statistical_results$temporal[[metric]]$lrt)) {
+          p_int <- statistical_results$temporal[[metric]]$lrt$`Pr(>Chisq)`[2]
+          if(!is.na(p_int)) {
+            p <- p + 
+              labs(subtitle = sprintf("Time × Outcome interaction: p = %s", 
+                                      format.pval(p_int, digits = 3)))
+          }
+        }
+        
+        ggsave(file.path(viz_dir, "temporal", paste0(metric, "_trajectory.pdf")), 
+               p, width = 12, height = 7)
+        plots_created <- plots_created + 1
+        
+      }, error = function(e) {
+        message(sprintf("  Warning: Could not create trajectory plot for %s: %s", 
+                        metric, e$message))
+      })
+    }
+    
+    # ===========================================================================
+    # SECTION 3: TISSUE COMPARISONS WITH EFFECT SIZES
+    # ===========================================================================
+    
+    if(!is.null(statistical_results) && length(statistical_results$tissue) > 0) {
+      message("Creating tissue comparison plots...")
+      
+      # Collect effect sizes
+      effect_sizes <- map_dfr(names(statistical_results$tissue), function(feat) {
+        test_result <- statistical_results$tissue[[feat]]
+        if(is.null(test_result) || "error" %in% names(test_result)) return(NULL)
+        
+        tibble(
+          feature = feat,
+          cohens_d = test_result$cohens_d,
+          p_value = test_result$p.value,
+          blood_mean = test_result$blood_mean,
+          biopsy_mean = test_result$biopsy_mean,
+          blood_sd = test_result$blood_sd,
+          biopsy_sd = test_result$biopsy_sd
+        )
+      })
+      
+      if(nrow(effect_sizes) > 0) {
+        # Add significance labels
+        effect_sizes <- effect_sizes %>%
+          mutate(
+            significance = case_when(
+              p_value < 0.001 ~ "***",
+              p_value < 0.01 ~ "**",
+              p_value < 0.05 ~ "*",
+              p_value < 0.1 ~ ".",
+              TRUE ~ "ns"
+            ),
+            sig_color = case_when(
+              p_value < 0.05 ~ "Significant",
+              TRUE ~ "Not significant"
+            )
+          )
+        
+        # Create forest plot
+        p <- ggplot(effect_sizes, aes(x = cohens_d, y = reorder(feature, cohens_d))) +
+          geom_vline(xintercept = 0, linetype = "dashed", color = "gray50") +
+          geom_vline(xintercept = c(-0.2, 0.2), linetype = "dotted", alpha = 0.3) +
+          geom_vline(xintercept = c(-0.5, 0.5), linetype = "dotted", alpha = 0.3) +
+          geom_vline(xintercept = c(-0.8, 0.8), linetype = "dotted", alpha = 0.3) +
+          geom_segment(aes(xend = 0, yend = feature), color = "gray70") +
+          geom_point(aes(color = sig_color, size = abs(cohens_d))) +
+          geom_text(aes(label = significance), hjust = -0.5, size = 4) +
+          scale_color_manual(values = c("Significant" = "red", "Not significant" = "gray50")) +
+          scale_size_continuous(range = c(3, 8)) +
+          labs(
+            title = "Effect Sizes: Blood vs Biopsy Tissue",
+            subtitle = "Cohen's d with significance indicators",
+            x = "Cohen's d (negative = lower in blood, positive = higher in blood)",
+            y = "Network Metric",
+            color = "Statistical Significance",
+            size = "|Effect Size|"
+          ) +
+          theme_publication() +
+          theme(legend.position = "bottom")
+        
+        # Add effect size labels
+        p <- p +
+          annotate("text", x = -0.2, y = 0.5, label = "Small", size = 3, alpha = 0.5) +
+          annotate("text", x = -0.5, y = 0.5, label = "Medium", size = 3, alpha = 0.5) +
+          annotate("text", x = -0.8, y = 0.5, label = "Large", size = 3, alpha = 0.5)
+        
+        ggsave(file.path(viz_dir, "tissue", "tissue_effect_sizes.pdf"),
+               p, width = 10, height = 6 + nrow(effect_sizes) * 0.3)
+        plots_created <- plots_created + 1
+      }
+    }
+    
+    # ===========================================================================
+    # SECTION 4: HLA MISMATCH ANALYSIS (if available)
+    # ===========================================================================
+    
+    if(hla_available) {
+      message("Creating HLA mismatch visualizations...")
+      
+      # Check if we have enough HLA variation
+      hla_values <- unique(plot_df$hla_mismatch_num)
+      
+      if(length(hla_values) > 1) {
+        # HLA effects on metrics
+        for(metric in available_metrics[1:min(3, length(available_metrics))]) {  # Top 3 metrics
+          tryCatch({
+            # Create plot with regression lines
+            p <- ggplot(plot_df, aes(x = hla_mismatch_num, y = !!sym(metric))) +
+              geom_point(aes(color = status_3mo), alpha = 0.5) +
+              geom_smooth(method = "lm", se = TRUE, color = "black", linetype = "dashed") +
+              geom_smooth(aes(color = status_3mo), method = "lm", se = FALSE, size = 0.8) +
+              facet_wrap(~ tissue) +
+              scale_color_manual(values = outcome_colors) +
+              labs(
+                title = sprintf("HLA Mismatch Effect on %s", metric),
+                x = "Number of HLA Mismatches",
+                y = metric,
+                color = "3-Month Status"
+              ) +
+              theme_publication()
+            
+            # Add correlation if available
+            if(!is.null(statistical_results) && 
+               !is.null(statistical_results$hla[[metric]]$correlation)) {
+              cor_result <- statistical_results$hla[[metric]]$correlation
+              p <- p + 
+                labs(subtitle = sprintf("Spearman ρ = %.3f, p = %s",
+                                        cor_result$estimate,
+                                        format.pval(cor_result$p.value, digits = 3)))
+            }
+            
+            ggsave(file.path(viz_dir, "statistical", paste0("hla_", metric, ".pdf")),
+                   p, width = 10, height = 6)
+            plots_created <- plots_created + 1
+            
+          }, error = function(e) {
+            message(sprintf("  Warning: Could not create HLA plot for %s: %s", 
+                            metric, e$message))
+          })
+        }
+        
+        # HLA stratified by outcome
+        tryCatch({
+          # Only create if we have modularity
+          if("modularity" %in% available_metrics) {
+            # Group HLA values for better visualization
+            plot_df_hla <- plot_df %>%
+              mutate(hla_group = factor(hla_mismatch_num))
+            
+            # Check if we have enough data per group
+            group_sizes <- plot_df_hla %>%
+              group_by(hla_group, status_3mo) %>%
+              summarise(n = n(), .groups = "drop")
+            
+            if(min(group_sizes$n) > 0) {
+              p <- ggplot(plot_df_hla, aes(x = hla_group, y = modularity)) +
+                geom_boxplot(aes(fill = status_3mo), position = position_dodge(0.8),
+                             alpha = 0.7, outlier.shape = NA) +
+                geom_point(aes(color = status_3mo), position = position_dodge(0.8),
+                           alpha = 0.5, size = 1) +
+                scale_fill_manual(values = outcome_colors) +
+                scale_color_manual(values = outcome_colors) +
+                labs(
+                  title = "Modularity by HLA Mismatch and Outcome",
+                  x = "Number of HLA Mismatches",
+                  y = "Modularity",
+                  fill = "3-Month Status",
+                  color = "3-Month Status"
+                ) +
+                theme_publication()
+              
+              ggsave(file.path(viz_dir, "statistical", "hla_outcome_interaction.pdf"),
+                     p, width = 10, height = 6)
+              plots_created <- plots_created + 1
+            }
+          }
+        }, error = function(e) {
+          message(sprintf("  Warning: Could not create HLA interaction plot: %s", e$message))
+        })
+      }
+    }
+    
+    # ===========================================================================
+    # SECTION 5: DRTC ANALYSIS (if available)
+    # ===========================================================================
+    
+    if(length(drtc_cols) > 0) {
+      message("Creating DRTC visualizations...")
+      
+      # DRTC temporal dynamics
+      tryCatch({
+        drtc_long <- plot_df %>%
+          select(sample_id, tissue, timepoint, status_3mo, all_of(drtc_cols)) %>%
+          pivot_longer(cols = all_of(drtc_cols), 
+                       names_to = "drtc_type", 
+                       values_to = "value") %>%
+          filter(!is.na(value))
+        
+        if(nrow(drtc_long) > 0) {
+          # Clean DRTC names for better display
+          drtc_long <- drtc_long %>%
+            mutate(drtc_type = str_replace_all(drtc_type, "_", " "))
+          
+          p <- ggplot(drtc_long, aes(x = timepoint, y = value)) +
+            geom_smooth(aes(color = status_3mo, fill = status_3mo), 
+                        method = "loess", alpha = 0.2, se = TRUE) +
+            geom_point(aes(color = status_3mo), alpha = 0.4, size = 0.8) +
+            facet_wrap(~ drtc_type, scales = "free_y", ncol = 2) +
+            scale_color_manual(values = outcome_colors) +
+            scale_fill_manual(values = outcome_colors) +
+            labs(
+              title = "Donor-Reactive T Cell Dynamics",
+              subtitle = "LOESS smoothed trajectories by outcome",
+              x = "Time (months)",
+              y = "DRTC Metric Value",
+              color = "3-Month Status",
+              fill = "3-Month Status"
+            ) +
+            theme_publication()
+          
+          ggsave(file.path(viz_dir, "temporal", "drtc_dynamics.pdf"),
+                 p, width = 12, height = 4 * ceiling(length(unique(drtc_long$drtc_type))/2))
+          plots_created <- plots_created + 1
+        }
+      }, error = function(e) {
+        message(sprintf("  Warning: Could not create DRTC dynamics plot: %s", e$message))
+      })
+      
+      # DRTC correlations with network metrics
+      if(!is.null(statistical_results) && length(statistical_results$drtc) > 0) {
+        tryCatch({
+          # Extract correlations
+          cor_data <- map_dfr(names(statistical_results$drtc), function(drtc_name) {
+            if(is.null(statistical_results$drtc[[drtc_name]]$correlations)) return(NULL)
+            
+            map_dfr(names(statistical_results$drtc[[drtc_name]]$correlations), function(metric) {
+              cor_info <- statistical_results$drtc[[drtc_name]]$correlations[[metric]]
+              tibble(
+                drtc = drtc_name,
+                metric = metric,
+                rho = cor_info$rho,
+                p_value = cor_info$p.value
+              )
+            })
+          })
+          
+          if(nrow(cor_data) > 0) {
+            # Create heatmap
+            cor_matrix <- cor_data %>%
+              mutate(
+                rho_display = ifelse(p_value < 0.05, rho, NA),
+                sig_mark = case_when(
+                  p_value < 0.001 ~ "***",
+                  p_value < 0.01 ~ "**",
+                  p_value < 0.05 ~ "*",
+                  TRUE ~ ""
+                )
+              ) %>%
+              select(drtc, metric, rho_display, sig_mark)
+            
+            # Reshape for heatmap
+            cor_wide <- cor_matrix %>%
+              select(drtc, metric, rho_display) %>%
+              pivot_wider(names_from = metric, values_from = rho_display)
+            
+            # Create plot
+            cor_long <- cor_matrix %>%
+              filter(!is.na(rho_display))
+            
+            p <- ggplot(cor_long, aes(x = metric, y = drtc, fill = rho_display)) +
+              geom_tile(color = "white") +
+              geom_text(aes(label = sprintf("%.2f%s", rho_display, sig_mark)), 
+                        size = 3) +
+              scale_fill_gradient2(low = "blue", mid = "white", high = "red",
+                                   midpoint = 0, limits = c(-1, 1),
+                                   na.value = "gray95") +
+              labs(
+                title = "DRTC-Network Metric Correlations",
+                subtitle = "Spearman correlations (only p < 0.05 shown)",
+                x = "Network Metric",
+                y = "DRTC Measure",
+                fill = "Spearman ρ"
+              ) +
+              theme_publication() +
+              theme(axis.text.x = element_text(angle = 45, hjust = 1))
+            
+            ggsave(file.path(viz_dir, "statistical", "drtc_correlations.pdf"),
+                   p, width = 8, height = 6)
+            plots_created <- plots_created + 1
+          }
+        }, error = function(e) {
+          message(sprintf("  Warning: Could not create DRTC correlation plot: %s", e$message))
+        })
+      }
+    }
+    
+    # ===========================================================================
+    # SECTION 6: SUMMARY DASHBOARD
+    # ===========================================================================
+    
+    message("Creating summary dashboard...")
+    
+    tryCatch({
+      # Select key visualizations for dashboard
+      plots <- list()
+      
+      # Panel 1: Sample distribution
+      p1 <- plot_df %>%
+        count(status_3mo, tissue, timepoint) %>%
+        ggplot(aes(x = factor(timepoint), y = n, fill = status_3mo)) +
+        geom_col(position = "stack") +
+        facet_wrap(~ tissue) +
+        scale_fill_manual(values = outcome_colors) +
+        labs(title = "Sample Distribution", x = "Timepoint", y = "Count") +
+        theme_publication(base_size = 9)
+      plots[[1]] <- p1
+      
+      # Panel 2: Key metric trajectory (if modularity available)
+      if("modularity" %in% available_metrics) {
+        p2 <- plot_df %>%
+          group_by(timepoint, status_3mo) %>%
+          summarise(
+            mean = mean(modularity, na.rm = TRUE),
+            se = sd(modularity, na.rm = TRUE) / sqrt(n()),
+            .groups = "drop"
+          ) %>%
+          ggplot(aes(x = timepoint, y = mean, color = status_3mo)) +
+          geom_errorbar(aes(ymin = mean - se, ymax = mean + se), width = 0.1) +
+          geom_line(size = 1) +
+          geom_point(size = 2) +
+          scale_color_manual(values = outcome_colors) +
+          labs(title = "Modularity Trajectory", x = "Time (months)", y = "Mean ± SE") +
+          theme_publication(base_size = 9)
+        plots[[2]] <- p2
+      }
+      
+      # Panel 3: Metric correlations
+      if(length(available_metrics) >= 3) {
+        cor_mat <- plot_df %>%
+          select(all_of(available_metrics[1:min(5, length(available_metrics))])) %>%
+          cor(use = "complete.obs", method = "spearman")
+        
+        cor_df <- as.data.frame(as.table(cor_mat)) %>%
+          rename(Var1 = 1, Var2 = 2, value = 3)
+        
+        p3 <- ggplot(cor_df, aes(Var1, Var2, fill = value)) +
+          geom_tile() +
+          geom_text(aes(label = sprintf("%.2f", value)), size = 2.5) +
+          scale_fill_gradient2(low = "blue", mid = "white", high = "red", 
+                               midpoint = 0, limits = c(-1, 1)) +
+          labs(title = "Metric Correlations", fill = "ρ") +
+          theme_publication(base_size = 9) +
+          theme(axis.text.x = element_text(angle = 45, hjust = 1),
+                axis.title = element_blank())
+        plots[[3]] <- p3
+      }
+      
+      # Panel 4: P-value summary (if available)
+      if(!is.null(statistical_results$summary$p_values)) {
+        p_summary <- statistical_results$summary$p_values %>%
+          filter(p_adjusted < 0.1) %>%
+          slice_head(n = 10) %>%
+          mutate(
+            test_clean = str_replace(test, "_", "\n"),
+            neg_log_p = -log10(p_adjusted + 1e-10)
+          )
+        
+        if(nrow(p_summary) > 0) {
+          p4 <- ggplot(p_summary, aes(x = reorder(test_clean, neg_log_p), 
+                                      y = neg_log_p)) +
+            geom_col(fill = "steelblue") +
+            geom_hline(yintercept = -log10(0.05), linetype = "dashed", color = "red") +
+            coord_flip() +
+            labs(title = "Top Significant Tests", 
+                 x = NULL, 
+                 y = "-log10(adjusted p-value)") +
+            theme_publication(base_size = 9)
+          plots[[4]] <- p4
+        }
+      }
+      
+      # Combine available plots
+      if(length(plots) > 0) {
+        combined <- wrap_plots(plots, ncol = 2) +
+          plot_annotation(
+            title = "TCR Network Analysis Summary",
+            subtitle = sprintf("Analysis date: %s | %d samples | %d timepoints",
+                               Sys.Date(), 
+                               n_distinct(plot_df$sample_id),
+                               n_distinct(plot_df$timepoint)),
+            theme = theme(
+              plot.title = element_text(size = 14, face = "bold"),
+              plot.subtitle = element_text(size = 11)
+            )
+          )
+        
+        ggsave(file.path(viz_dir, "summary", "analysis_dashboard.pdf"),
+               combined, width = 14, height = 10)
+        plots_created <- plots_created + 1
+      }
+    }, error = function(e) {
+      message(sprintf("  Warning: Could not create summary dashboard: %s", e$message))
+    })
+    
+    # ===========================================================================
+    # STATISTICAL SUMMARY TABLES
+    # ===========================================================================
+    
+    message("Creating summary tables...")
+    
+    # Create summary statistics table
+    summary_stats <- plot_df %>%
+      group_by(status_3mo, tissue) %>%
+      summarise(
+        n_samples = n_distinct(sample_id),
+        n_observations = n(),
+        across(all_of(available_metrics),
+               list(mean = ~mean(., na.rm = TRUE),
+                    sd = ~sd(., na.rm = TRUE),
+                    median = ~median(., na.rm = TRUE)),
+               .names = "{.col}_{.fn}"),
+        .groups = "drop"
+      )
+    
+    write.csv(summary_stats, 
+              file.path(viz_dir, "summary", "descriptive_statistics.csv"),
+              row.names = FALSE)
+    
+    # Save p-value summary if available
+    if(!is.null(statistical_results$summary$p_values)) {
+      write.csv(statistical_results$summary$p_values,
+                file.path(viz_dir, "summary", "statistical_tests_summary.csv"),
+                row.names = FALSE)
+    }
+    
+    # ===========================================================================
+    # FINAL REPORT
+    # ===========================================================================
+    
+    message("=" * 60)
+    message("Visualization complete!")
+    message(sprintf("Created %d plots", plots_created))
+    message(sprintf("Output directory: %s", viz_dir))
+    message("=" * 60)
+    
+    # Return summary
+    return(list(
+      output_dir = viz_dir,
+      plots_created = plots_created,
+      metrics_analyzed = available_metrics,
+      drtc_analyzed = length(drtc_cols) > 0,
+      hla_analyzed = hla_available
+    ))
   }
   
-  message("Visualizations complete.")
-}
