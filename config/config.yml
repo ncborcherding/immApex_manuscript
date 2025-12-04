@@ -1,14 +1,206 @@
+# ==============================================================================
+# TCR NETWORK ANALYSIS PIPELINE CONFIGURATION
+# ==============================================================================
+
+# ------------------------------------------------------------------------------
+# FILE PATHS
+# ------------------------------------------------------------------------------
 paths:
+  # Input data
   data_dir: "data/Sanders_IA_2024/tsvs"
   sample_overview: "data/Sanders_IA_2024/Sanders_IA_2024_sample_overview.tsv"
   supplemental_xlsx: "data/Sanders_IA_2024/HLA_TCR_Meta.xlsx"
+  
+  # Output directories
   processed_dir: "output/Objects"
   viz_dir: "output/Visuals"
   summary_dir: "output/Summaries"
 
+# ------------------------------------------------------------------------------
+# DATA FILTERS
+# ------------------------------------------------------------------------------
 filters:
+  # Patterns to exclude from file names
   exclude_patterns: ["Urine", "for_cause", "at-Rejection"]
+  
+  # Timepoints to keep (months post-transplant)
   time_keep: [0, 3, 6, 12]
   
+  # Minimum clone count per sample
+  min_clones: 100
+  
+  # Minimum reads per sample
+  min_reads: 1000
+
+# ------------------------------------------------------------------------------
+# FACTOR LEVELS (for consistent ordering)
+# ------------------------------------------------------------------------------
+factors:
+  # Clinical outcome levels (ordered)
+  status_levels: ["Stable", "Borderline", "Reject"]
+  
+  # Tissue types
+  tissue_levels: ["PBMC", "Kidney"]
+  
+  # HLA mismatch categories
+  hla_mismatch_levels: ["0", "1-2", "3-4", "5-6"]
+  
+  # Induction therapy types
+  induction_levels: ["atg", "alemtuzumab", "basiliximab", "none"]
+
+# ------------------------------------------------------------------------------
+# NETWORK CONSTRUCTION PARAMETERS
+# ------------------------------------------------------------------------------
 network:
-  similarity_threshold: 0.7
+  # Edit distance threshold (normalized by sequence length)
+  # Higher values = more edges (more connections between sequences)
+  similarity_threshold: 0.15
+  
+  # V-gene filtering: only connect clones with identical V-gene
+  filter_v_gene: TRUE
+  
+  # Normalization method: "length" or "none"
+  distance_normalization: "length"
+  
+  # Community detection resolution (higher = more communities)
+  community_resolution: 1.0
+  
+  # Minimum network size to analyze
+  min_network_nodes: 10
+
+# ------------------------------------------------------------------------------
+# STATISTICAL ANALYSIS PARAMETERS
+# ------------------------------------------------------------------------------
+statistics:
+  # Multiple testing correction method
+  p_adjust_method: "BH"  # Benjamini-Hochberg
+  
+  # Significance threshold
+  alpha: 0.05
+  
+  # Minimum samples per group for comparison
+  min_group_size: 5
+  
+  # Bootstrap iterations for stability testing
+  n_bootstrap: 500
+
+# ------------------------------------------------------------------------------
+# PREDICTIVE MODELING PARAMETERS
+# ------------------------------------------------------------------------------
+modeling:
+  # Random Forest parameters
+  rf_ntree: 500
+  rf_mtry_range: [2, 6]
+  
+  # Cross-validation
+  cv_method: "LOOCV"  # Leave-one-patient-out
+  
+  # Feature selection
+  max_na_fraction: 0.30  # Remove features with >30% missing
+  min_features: 3
+  
+  # Random seed for reproducibility
+  seed: 42
+
+# ------------------------------------------------------------------------------
+# VISUALIZATION PARAMETERS
+# ------------------------------------------------------------------------------
+visualization:
+  # Color schemes
+  outcome_colors:
+    Stable: "#2E7D32"      # Green
+    Borderline: "#FFA726"   # Orange
+    Reject: "#C62828"       # Red
+  
+  tissue_colors:
+    PBMC: "#1F77B4"        # Blue
+    Kidney: "#FF7F0E"       # Orange
+  
+  # Plot dimensions (inches)
+  plot_width: 10
+  plot_height: 7
+  
+  # Theme settings
+  base_font_size: 11
+  
+  # Output formats
+  save_pdf: TRUE
+  save_png: TRUE
+  png_dpi: 300
+
+# ------------------------------------------------------------------------------
+# ANALYSIS STEPS TO RUN
+# ------------------------------------------------------------------------------
+# Set to TRUE to run, FALSE to skip
+run_steps:
+  import: TRUE
+  qc: TRUE
+  networks: TRUE
+  quantify: TRUE
+  unify: TRUE
+  overlap: TRUE
+  statistics: TRUE
+  sensitivity: TRUE
+  visualize: TRUE
+  predict: TRUE
+  hla: TRUE
+  report: TRUE
+
+# ------------------------------------------------------------------------------
+# DRTC ANALYSIS PARAMETERS
+# ------------------------------------------------------------------------------
+drtc:
+  # Minimum DRTC clones to include patient
+  min_drtc_clones: 5
+  
+  # Types of DRTCs to analyze
+  drtc_types: ["CD4", "CD8"]
+  
+  # Enrichment significance threshold
+  enrichment_alpha: 0.05
+
+# ------------------------------------------------------------------------------
+# HLA ANALYSIS PARAMETERS
+# ------------------------------------------------------------------------------
+hla:
+  # Minimum allele frequency to test
+  min_allele_frequency: 5
+  
+  # Resolution for allele parsing (2 or 4 digit)
+  resolution: 2
+  
+  # Loci to analyze
+  loci: ["A", "B", "C", "DR", "DQ"]
+
+# ------------------------------------------------------------------------------
+# ADVANCED METRICS
+# Add these metrics to the standard network quantification
+# ------------------------------------------------------------------------------
+advanced_metrics:
+  # Centrality measures
+  compute_betweenness: TRUE
+  compute_kcore: TRUE
+  compute_constraint: TRUE
+  
+  # Small-world properties
+  compute_path_length: TRUE
+  compute_diameter: TRUE
+  compute_efficiency: TRUE
+  
+  # Degree distribution
+  compute_degree_entropy: TRUE
+  compute_degree_cv: TRUE
+
+# ------------------------------------------------------------------------------
+# LOGGING AND OUTPUT
+# ------------------------------------------------------------------------------
+logging:
+  # Verbosity level: 0=quiet, 1=normal, 2=verbose
+  verbosity: 1
+  
+  # Log to file
+  log_to_file: TRUE
+  log_file: "output/pipeline.log"
+  
+  # Progress reporting interval (number of items)
+  progress_interval: 10
