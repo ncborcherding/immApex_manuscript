@@ -1,6 +1,7 @@
 ################################################################################
 # STREAMLINED DATA IMPORT & PREPROCESSING
 # Single unified module for loading and preparing all data
+# Updated to work with enhanced config.yml parameters
 ################################################################################
 
 suppressPackageStartupMessages({
@@ -24,14 +25,27 @@ log_message <- function(msg) {
 
 #' Process a single TCR repertoire file
 #' @param file_path Path to the repertoire TSV file
+#' @param cfg Configuration list (optional, for filtering parameters)
 #' @return Cleaned and standardized data frame
-process_repertoire_file <- function(file_path) {
+process_repertoire_file <- function(file_path, cfg = NULL) {
   
   tryCatch({
     # Read file (handles both .tsv and .tsv.gz)
     rep_data <- read_tsv(file_path, show_col_types = FALSE) %>%
       janitor::clean_names()
     
+    # Standardize column names - ensure amino_acid exists
+    # Handle various input formats
+    if(!"amino_acid" %in% colnames(rep_data)) {
+      # Try to find CDR3 amino acid column with various names
+      cdr3_cols <- c("aminoacid", "cdr3_aa", "cdr3_amino_acid", "junction_aa", "cdr3aa")
+      for(col in cdr3_cols) {
+        if(col %in% colnames(rep_data)) {
+          rep_data <- rep_data %>% rename(amino_acid = !!sym(col))
+          break
+        }
+      }
+    }
     
     # Add count if missing
     if(!"count" %in% colnames(rep_data)) {
@@ -173,6 +187,7 @@ step01_unified_import <- function(cfg) {
           available <- cfg$filters$time_keep
           available[which.min(abs(available - x))]
         }),
+        # Standardize tissue names - CRITICAL: use PBMC/Kidney consistently
         tissue = case_when(
           str_detect(tissue, "PBMC|Peripheral|Blood") ~ "PBMC",
           str_detect(tissue, "Kidney|Biopsy|Graft") ~ "Kidney",
@@ -188,11 +203,19 @@ step01_unified_import <- function(cfg) {
     colnames(supp) <- janitor::make_clean_names(colnames(supp))
     colnames(supp)[1] <- "sample_id"
     
+    # Get factor levels from config (with defaults if not specified)
+    hla_levels <- if(!is.null(cfg$factors$hla_mismatch_levels)) {
+      cfg$factors$hla_mismatch_levels
+    } else {
+      c("0", "1-2", "3-4", "5-6")
+    }
+    
     supp <- supp %>%
       mutate(
         hla_mismatch_num = as.numeric(str_extract(hla_mismatch, "\\d+")),
-        hla_mismatch_cat = factor(hla_mismatch_num, 
-                                  levels = cfg$factors$hla_mismatch_levels),
+        hla_mismatch_cat = cut(hla_mismatch_num,
+                               breaks = c(-Inf, 0, 2, 4, Inf),
+                               labels = hla_levels),
         across(where(is.character), ~case_when(
           . %in% c("NO", "No", "no") ~ "No",
           . %in% c("YES", "Yes", "yes") ~ "Yes",
@@ -203,11 +226,18 @@ step01_unified_import <- function(cfg) {
     meta_df <- meta_df %>% left_join(supp, by = "sample_id")
   }
   
+  # Get status levels from config (with defaults)
+  status_levels <- if(!is.null(cfg$factors$status_levels)) {
+    cfg$factors$status_levels
+  } else {
+    c("Stable", "Borderline", "Reject")
+  }
+  
   # Final metadata cleanup
   meta_df <- meta_df %>%
     mutate(
       status_3mo = if("status" %in% colnames(.)) {
-        factor(status, levels = cfg$factors$status_levels)
+        factor(status, levels = status_levels)
       } else {
         NA
       },
@@ -233,6 +263,13 @@ step01_unified_import <- function(cfg) {
   n_processed <- 0
   n_failed <- 0
   
+  # Get progress interval from config
+  progress_interval <- if(!is.null(cfg$logging$progress_interval)) {
+    cfg$logging$progress_interval
+  } else {
+    10
+  }
+  
   for(i in seq_along(file_paths)) {
     file_path <- file_paths[i]
     file_name <- all_files[i]
@@ -246,11 +283,11 @@ step01_unified_import <- function(cfg) {
       next
     }
     
-    if(i %% 10 == 0 || i == length(file_paths)) {
+    if(i %% progress_interval == 0 || i == length(file_paths)) {
       log_message(sprintf("  [%d/%d] Processing files...", i, length(file_paths)))
     }
     
-    processed_data <- process_repertoire_file(file_path)
+    processed_data <- process_repertoire_file(file_path, cfg)
     
     if(!is.null(processed_data) && nrow(processed_data) > 0) {
       saveRDS(processed_data, output_file)
@@ -259,7 +296,7 @@ step01_unified_import <- function(cfg) {
       n_failed <- n_failed + 1
     }
     
-    if(i %% 10 == 0) gc()
+    if(i %% progress_interval == 0) gc()
   }
   
   log_message(sprintf("Processing complete: %d succeeded, %d failed", 
@@ -307,6 +344,11 @@ step01_unified_import <- function(cfg) {
     print(table(meta_df$timepoint))
   }
   
+  if("status_3mo" %in% colnames(meta_df)) {
+    cat("\nBy clinical outcome:\n")
+    print(table(meta_df$status_3mo, useNA = "ifany"))
+  }
+  
   log_message("═══════════════════════════════════════════════════════\n")
   
   # Prepare return object with DRTC separation
@@ -326,6 +368,9 @@ step01_unified_import <- function(cfg) {
 ################################################################################
 
 #' Generate QC report for imported data
+#' @param import_results Results from step01_unified_import
+#' @param cfg Configuration list
+#' @return List with QC statistics
 generate_import_qc <- function(import_results, cfg) {
   
   log_message("Generating QC report...")
@@ -347,10 +392,45 @@ generate_import_qc <- function(import_results, cfg) {
   
   write_csv(sample_sizes, file.path(qc_dir, "sample_sizes.csv"))
   
- 
+  # Check for samples below minimum thresholds
+  min_clones <- if(!is.null(cfg$filters$min_clones)) cfg$filters$min_clones else 100
+  min_reads <- if(!is.null(cfg$filters$min_reads)) cfg$filters$min_reads else 1000
+  
+  low_quality <- sample_sizes %>%
+    filter(n_clones < min_clones | n_total_reads < min_reads)
+  
+  if(nrow(low_quality) > 0) {
+    log_message(sprintf("WARNING: %d samples below quality thresholds", nrow(low_quality)))
+    write_csv(low_quality, file.path(qc_dir, "low_quality_samples.csv"))
+  }
+  
+  # Summary statistics
+  qc_summary <- list(
+    n_patients = n_distinct(meta$sample_id),
+    n_samples = nrow(meta),
+    n_repertoires = length(rep_list),
+    median_clones = median(sample_sizes$n_clones),
+    median_reads = median(sample_sizes$n_total_reads),
+    n_low_quality = nrow(low_quality)
+  )
+  
+  # Write QC summary
+  sink(file.path(qc_dir, "qc_summary.txt"))
+  cat("QC SUMMARY\n")
+  cat("==========\n\n")
+  cat(sprintf("Patients: %d\n", qc_summary$n_patients))
+  cat(sprintf("Samples: %d\n", qc_summary$n_samples))
+  cat(sprintf("Repertoires loaded: %d\n", qc_summary$n_repertoires))
+  cat(sprintf("Median clones per sample: %d\n", qc_summary$median_clones))
+  cat(sprintf("Median reads per sample: %d\n", qc_summary$median_reads))
+  cat(sprintf("Low quality samples: %d\n", qc_summary$n_low_quality))
+  sink()
+  
   log_message(sprintf("QC report saved to: %s", qc_dir))
   
   list(
-    sample_sizes = sample_sizes
+    sample_sizes = sample_sizes,
+    low_quality = low_quality,
+    summary = qc_summary
   )
 }
