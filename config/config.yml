@@ -54,7 +54,7 @@ factors:
 network:
   # Edit distance threshold (normalized by sequence length)
   # Higher values = more edges (more connections between sequences)
-  similarity_threshold: 0.15
+  similarity_threshold: 0.7
   
   # V-gene filtering: only connect clones with identical V-gene
   filter_v_gene: TRUE
