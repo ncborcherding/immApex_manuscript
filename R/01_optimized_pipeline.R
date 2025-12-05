@@ -9,13 +9,13 @@ suppressPackageStartupMessages({
   library(igraph)
   library(lme4)
   library(broom)
-  library(lme4)
   library(broom.mixed)
   library(lmerTest)
   library(effectsize)
   library(MuMIn)
   library(caret)
   library(randomForest)
+  library(pROC)
   library(ggplot2)
   library(patchwork)
   library(ggalluvial)
@@ -486,133 +486,152 @@ step02_build_stratified_networks <- function(cfg, metadata_obj, repertoire_list)
   # Uses drtc_clones to compute DRTC-specific enrichment and connectivity metrics
   ################################################################################
   
-  calculate_enhanced_network_metrics <- function(network_obj, 
-                                                 previous_network = NULL,
-                                                 heavy_metrics = FALSE) {
-    
-    edges <- network_obj$edges
-    drtc_labels <- network_obj$drtc_labels
-    metadata <- network_obj$metadata
-    
-    if(is.null(edges) || nrow(edges) == 0) {
-      return(NULL)
+calculate_enhanced_network_metrics <- function(network_obj, 
+                                               previous_network = NULL,
+                                               heavy_metrics = FALSE,
+                                               skip_expensive = TRUE) {  
+  
+  edges <- network_obj$edges
+  drtc_labels <- network_obj$drtc_labels
+  metadata <- network_obj$metadata
+  
+  if(is.null(edges) || nrow(edges) == 0) {
+    return(NULL)
+  }
+  
+  # Build igraph object
+  g <- graph_from_data_frame(edges, directed = FALSE)
+  n_vertices <- vcount(g)
+  vertex_names <- V(g)$name  # Store vertex names for consistent indexing
+  
+  # Attach vertex metadata for V gene
+  if (!is.null(network_obj$node_meta)) {
+    nm <- network_obj$node_meta
+    nm <- nm %>% dplyr::rename(id = amino_acid) %>% dplyr::distinct(id, v)
+    nm <- nm %>% dplyr::group_by(id) %>% dplyr::slice(1) %>% dplyr::ungroup()
+    igraph::V(g)$id <- vertex_names
+    Vv <- nm$v[match(vertex_names, nm$id)]
+    igraph::V(g)$v <- Vv
+  }
+  
+  # --- Basic Network Metrics ---
+  deg <- degree(g)
+  pr <- page_rank(g)$vector
+  eig <- eigen_centrality(g)$vector
+  clcoef <- transitivity(g, type = "local")
+  clcoef[is.nan(clcoef)] <- 0
+  
+  # Community detection
+  comm <- cluster_louvain(g, resolution = 1.0)
+  
+  community_churn <- tibble::tibble()
+  if (!is.null(previous_network)) {
+    prev_g <- igraph::graph_from_data_frame(previous_network$edges, directed = FALSE)
+    prev_comm <- igraph::cluster_louvain(prev_g)
+    prev_map <- igraph::membership(prev_comm)
+    curr_map <- igraph::membership(comm)
+    common <- intersect(names(prev_map), names(curr_map))
+    if (length(common)) {
+      community_churn <- tibble::tibble(
+        node_id  = common,
+        prev_comm = as.integer(prev_map[common]),
+        curr_comm = as.integer(curr_map[common])
+      )
     }
+  }
+  
+  # Node-level metrics - use vertex_names for consistent ordering
+  node_metrics <- tibble::tibble(
+    node_id = vertex_names,
+    degree = as.numeric(deg),           # Ensure numeric, drop names
+    pagerank = as.numeric(pr),
+    eigen_centrality = as.numeric(eig),
+    clust_coef = as.numeric(clcoef),
+    community_id = as.integer(igraph::membership(comm)),
+    v = dplyr::coalesce(igraph::V(g)$v, NA_character_)
+  )
+  
+  # --- ENHANCED NODE METRICS ---
+  
+  if (!skip_expensive) {
+    # Betweenness centrality (expensive: O(V*E))
+    betw <- igraph::betweenness(g, normalized = TRUE)
+    node_metrics$betweenness <- as.numeric(betw)  # Direct assignment, same order as V(g)
     
-    # Build igraph object
-    g <- graph_from_data_frame(edges, directed = FALSE)
+    # Constraint (expensive for dense networks)
+    constraint_vals <- tryCatch({
+      as.numeric(igraph::constraint(g))
+    }, error = function(e) rep(NA_real_, n_vertices))
+    node_metrics$constraint <- constraint_vals
     
-    # Attach vertex metadata for V gene
-    if (!is.null(network_obj$node_meta)) {
-      nm <- network_obj$node_meta
-      nm <- nm %>% dplyr::rename(id = amino_acid) %>% dplyr::distinct(id, v)
-      # ensure 1:1 mapping by id; if multiple V per AA slipped in, keep first
-      nm <- nm %>% dplyr::group_by(id) %>% dplyr::slice(1) %>% dplyr::ungroup()
-      igraph::V(g)$id <- igraph::V(g)$name
-      # fill vertex attribute 'v' by id
-      Vv <- nm$v[match(igraph::V(g)$id, nm$id)]
-      igraph::V(g)$v <- Vv
-    }
+  } else {
+    # Skip expensive metrics
+    node_metrics$betweenness <- NA_real_
+    node_metrics$constraint <- NA_real_
+    betw <- rep(NA_real_, n_vertices)
+    constraint_vals <- rep(NA_real_, n_vertices)
+  }
+  
+  # K-core decomposition (relatively fast)
+  kcore <- igraph::coreness(g)
+  node_metrics$kcore <- as.numeric(kcore)  # Direct assignment
+  
+  # --- DRTC Integration ---
+  if(!is.null(drtc_labels) && length(drtc_labels) > 0) {
+    drtc_all_nodes <- unique(unlist(lapply(drtc_labels, function(x) {
+      if (is.data.frame(x) && "amino_acid" %in% colnames(x)) x$amino_acid else x
+    })))
     
-    # --- Basic Network Metrics ---
-    deg <- degree(g)
-    pr <- page_rank(g)$vector
-    eig <- eigen_centrality(g)$vector
-    clcoef <- transitivity(g, type = "local")
-    clcoef[is.nan(clcoef)] <- 0
+    drtc_by_aa <- vertex_names %in% drtc_all_nodes
+    names(drtc_by_aa) <- vertex_names
     
-    # Community detection
-    comm <- cluster_louvain(g, resolution = 1.0)
-    
-    community_churn <- tibble::tibble()
-    if (!is.null(previous_network)) {
-      prev_g <- igraph::graph_from_data_frame(previous_network$edges, directed = FALSE)
-      prev_comm <- igraph::cluster_louvain(prev_g) # use same algorithm
-      prev_map <- igraph::membership(prev_comm)
-      curr_map <- igraph::membership(comm)
-      common <- intersect(names(prev_map), names(curr_map))
-      if (length(common)) {
-        community_churn <- tibble::tibble(
-          node_id  = common,
-          prev_comm = as.integer(prev_map[common]),
-          curr_comm = as.integer(curr_map[common])
-        )
-      }
-    }
-    
-    
-    # Node-level metrics
-    node_metrics <- tibble::tibble(
-      node_id = names(deg),
-      degree = deg,
-      pagerank = pr,
-      eigen_centrality = eig,
-      clust_coef = clcoef,
-      community_id = igraph::membership(comm),
-      v = dplyr::coalesce(igraph::V(g)$v, NA_character_)
-    )
-    
-    
-    # --- DRTC Integration ---
-    if(!is.null(drtc_labels) && length(drtc_labels) > 0) {
-      # union of DRTC amino_acid sequences
-      drtc_all_nodes <- unique(unlist(lapply(drtc_labels, function(x) {
-        if (is.data.frame(x) && "amino_acid" %in% colnames(x)) x$amino_acid else x
-      })))
-      
-      # mark nodes that are DRTC by (amino_acid) first
-      drtc_by_aa <- setNames(igraph::V(g)$name %in% drtc_all_nodes, igraph::V(g)$name)
-      
-      # optionally refine to (v, aa) if both are present in labels & vertex attribute
-      for (drtc_type in names(drtc_labels)) {
-        lbl <- drtc_labels[[drtc_type]]
-        if (is.data.frame(lbl) && all(c("v","amino_acid") %in% names(lbl)) && !all(is.na(igraph::V(g)$v))) {
-          key_lbl <- paste(lbl$v, lbl$amino_acid, sep = ":")
-          key_vtx <- paste(igraph::V(g)$v, igraph::V(g)$name, sep = ":")
-          hit <- key_vtx %in% key_lbl
-          # store a logical column per type in the node table later
-          assign(paste0("flag_", drtc_type), setNames(hit, igraph::V(g)$name))
-        } else {
-          assign(paste0("flag_", drtc_type), drtc_by_aa)
-        }
-      }
-      
-      # Attach DRTC flags (if defined above)
-      if (exists("flag_CD8_DRTC", inherits = FALSE)) {
-        node_metrics$CD8_DRTC <- flag_CD8_DRTC[node_metrics$node_id]
+    for (drtc_type in names(drtc_labels)) {
+      lbl <- drtc_labels[[drtc_type]]
+      if (is.data.frame(lbl) && all(c("v","amino_acid") %in% names(lbl)) && !all(is.na(igraph::V(g)$v))) {
+        key_lbl <- paste(lbl$v, lbl$amino_acid, sep = ":")
+        key_vtx <- paste(igraph::V(g)$v, vertex_names, sep = ":")
+        hit <- key_vtx %in% key_lbl
+        assign(paste0("flag_", drtc_type), setNames(hit, vertex_names))
       } else {
-        node_metrics$CD8_DRTC <- FALSE
-      }
-      if (exists("flag_CD4_DRTC", inherits = FALSE)) {
-        node_metrics$CD4_DRTC <- flag_CD4_DRTC[node_metrics$node_id]
-      } else {
-        node_metrics$CD4_DRTC <- FALSE
-      }
-      
-      # Node-level metrics of homophily & constraint for union of DRTC nodes
-      drtc_in_network <- names(drtc_by_aa)[drtc_by_aa]
-      if (length(drtc_in_network) > 0) {
-        drtc_constraints <- igraph::constraint(g, nodes = drtc_in_network)
-        
-        # homophily (neighbors also DRTC)
-        drtc_homophily <- purrr::map_dfr(drtc_in_network, function(n) {
-          nbr_ids <- igraph::as_ids(igraph::neighbors(g, n))
-          n_neighbors <- length(nbr_ids)
-          hom <- if (n_neighbors > 0) mean(nbr_ids %in% drtc_in_network) else NA_real_
-          tibble::tibble(node_id = n, drtc_homophily = hom)
-        })
-        
-        drtc_node_metrics <- tibble::tibble(
-          node_id = names(drtc_constraints),
-          drtc_constraint = drtc_constraints
-        ) |>
-          dplyr::left_join(drtc_homophily, by = "node_id")
-      } else {
-        drtc_node_metrics <- tibble::tibble(node_id = character(), drtc_constraint = numeric(), drtc_homophily = numeric())
+        assign(paste0("flag_", drtc_type), drtc_by_aa)
       }
     }
     
-    # Community-level DRTC enrichment (hypergeometric) per community
-    comm_drtc_enrichment <- tibble::tibble()
+    if (exists("flag_CD8_DRTC", inherits = FALSE)) {
+      node_metrics$CD8_DRTC <- flag_CD8_DRTC[node_metrics$node_id]
+    } else {
+      node_metrics$CD8_DRTC <- FALSE
+    }
+    if (exists("flag_CD4_DRTC", inherits = FALSE)) {
+      node_metrics$CD4_DRTC <- flag_CD4_DRTC[node_metrics$node_id]
+    } else {
+      node_metrics$CD4_DRTC <- FALSE
+    }
+    
+    drtc_in_network <- names(drtc_by_aa)[drtc_by_aa]
+    drtc_node_metrics <- tibble::tibble()
+    
+    if (length(drtc_in_network) > 0 && !skip_expensive) {
+      drtc_constraints <- igraph::constraint(g, nodes = drtc_in_network)
+      
+      drtc_homophily <- purrr::map_dfr(drtc_in_network, function(n) {
+        nbr_ids <- igraph::as_ids(igraph::neighbors(g, n))
+        n_neighbors <- length(nbr_ids)
+        hom <- if (n_neighbors > 0) mean(nbr_ids %in% drtc_in_network) else NA_real_
+        tibble::tibble(node_id = n, drtc_homophily = hom)
+      })
+      
+      drtc_node_metrics <- tibble::tibble(
+        node_id = names(drtc_constraints),
+        drtc_constraint = drtc_constraints
+      ) |>
+        dplyr::left_join(drtc_homophily, by = "node_id")
+    }
+  }
+  
+  # Community-level DRTC enrichment
+  comm_drtc_enrichment <- tibble::tibble()
+  if ("CD8_DRTC" %in% names(node_metrics) && "CD4_DRTC" %in% names(node_metrics)) {
     if (any(node_metrics$CD8_DRTC | node_metrics$CD4_DRTC)) {
       node_metrics$DRTC_any <- node_metrics$CD8_DRTC | node_metrics$CD4_DRTC
       comm_drtc_enrichment <- purrr::map_dfr(unique(node_metrics$community_id), function(cid) {
@@ -631,193 +650,678 @@ step02_build_stratified_networks <- function(cfg, metadata_obj, repertoire_list)
         )
       })
     }
+  }
+  
+  # --- Graph-level metrics ---
+  comp <- components(g)
+  
+  graph_metrics <- tibble(
+    n_nodes = n_vertices,
+    n_edges = igraph::ecount(g),
+    density = safe_density(g),
+    mean_degree = mean(deg),
+    sd_degree = stats::sd(deg),
+    global_clust_coef = if (n_vertices > 2) igraph::transitivity(g, type = "global") else NA_real_,
+    mean_local_clust = mean(clcoef, na.rm = TRUE),
+    n_components = comp$no,
+    giant_comp_frac = giant_component_fraction(g),
+    modularity = igraph::modularity(comm),
+    n_communities = length(unique(igraph::membership(comm)))
+  )
+  
+  # --- ENHANCED GRAPH-LEVEL METRICS ---
+  if (!skip_expensive) {
+    graph_metrics$mean_betweenness <- mean(betw, na.rm = TRUE)
+    graph_metrics$max_betweenness <- max(betw, na.rm = TRUE)
     
-    # --- Graph-level metrics ---
-    comp <- components(g)
+    # NOTE: centr_betw() recalculates betweenness - skip if we already have it
+    # Use the formula: centralization = sum(max(betw) - betw) / theoretical_max
+    # For speed, just report max betweenness instead of full centralization
+    graph_metrics$betweenness_centralization <- tryCatch({
+      max_betw <- max(betw)
+      sum_diff <- sum(max_betw - betw)
+      n <- n_vertices
+      theoretical_max <- (n - 1) * (n - 2) / 2  # For star graph
+      if (theoretical_max > 0) sum_diff / theoretical_max else NA_real_
+    }, error = function(e) NA_real_)
     
-    graph_metrics <- tibble(
-      n_nodes = igraph::vcount(g),
-      n_edges = igraph::ecount(g),
-      density = safe_density(g),
-      mean_degree = mean(deg),
-      sd_degree = stats::sd(deg),
-      global_clust_coef = if (igraph::vcount(g) > 2) igraph::transitivity(g, type = "global") else NA_real_,
-      mean_local_clust = mean(clcoef, na.rm = TRUE),
-      n_components = comp$no,
-      giant_comp_frac = giant_component_fraction(g),
-      modularity = igraph::modularity(comm),
-      n_communities = length(unique(igraph::membership(comm)))
-    )
+    graph_metrics$mean_constraint <- mean(constraint_vals, na.rm = TRUE)
     
-    # DRTC graph-level metrics
-    if(!is.null(drtc_labels) && length(drtc_labels) > 0) {
-      for(drtc_type in names(drtc_labels)) {
-        drtc_data <- drtc_labels[[drtc_type]]
-        
-        # Extract amino acid sequences (handling both formats)
-        if(is.data.frame(drtc_data) && "amino_acid" %in% colnames(drtc_data)) {
-          drtc_seqs <- unique(drtc_data$amino_acid)
-        } else {
-          drtc_seqs <- unique(drtc_data)
-        }
-        
-        drtc_nodes <- intersect(drtc_seqs, V(g)$name)
-        
-        graph_metrics[[paste0(drtc_type, "_fraction")]] <- 
-          length(drtc_nodes) / vcount(g)
-        
-        if(length(drtc_nodes) > 1) {
-          drtc_subgraph <- induced_subgraph(g, drtc_nodes)
-          graph_metrics[[paste0(drtc_type, "_connectivity")]] <- 
-            edge_density(drtc_subgraph)
-        }
+    # Global efficiency (VERY expensive for large graphs)
+    if (n_vertices <= 1000) {  # Only calculate for smaller networks
+      graph_metrics$global_efficiency <- tryCatch({
+        igraph::global_efficiency(g)
+      }, error = function(e) NA_real_)
+    } else {
+      graph_metrics$global_efficiency <- NA_real_
+    }
+  } else {
+    graph_metrics$mean_betweenness <- NA_real_
+    graph_metrics$max_betweenness <- NA_real_
+    graph_metrics$betweenness_centralization <- NA_real_
+    graph_metrics$mean_constraint <- NA_real_
+    graph_metrics$global_efficiency <- NA_real_
+  }
+  
+  # K-core metrics (fast)
+  graph_metrics$max_kcore <- max(kcore, na.rm = TRUE)
+  graph_metrics$mean_kcore <- mean(kcore, na.rm = TRUE)
+  graph_metrics$frac_in_max_core <- sum(kcore == max(kcore)) / n_vertices
+  
+  # Average path length and diameter
+  if(igraph::is_connected(g)) {
+    graph_metrics$avg_path_length <- igraph::mean_distance(g, directed = FALSE)
+    graph_metrics$diameter <- igraph::diameter(g, directed = FALSE)
+  } else {
+    gc_nodes <- which(igraph::components(g)$membership == 
+                        which.max(igraph::components(g)$csize))
+    if(length(gc_nodes) > 1) {
+      gc_subgraph <- igraph::induced_subgraph(g, gc_nodes)
+      graph_metrics$avg_path_length <- igraph::mean_distance(gc_subgraph, directed = FALSE)
+      graph_metrics$diameter <- igraph::diameter(gc_subgraph, directed = FALSE)
+    } else {
+      graph_metrics$avg_path_length <- NA_real_
+      graph_metrics$diameter <- NA_real_
+    }
+  }
+  
+  # Degree distribution properties (fast)
+  graph_metrics$degree_variance <- var(deg, na.rm = TRUE)
+  graph_metrics$degree_cv <- if(mean(deg, na.rm = TRUE) > 0) {
+    sd(deg, na.rm = TRUE) / mean(deg, na.rm = TRUE)
+  } else NA_real_
+  
+  deg_freq <- table(deg) / length(deg)
+  graph_metrics$degree_entropy <- -sum(deg_freq * log2(deg_freq + 1e-10))
+  
+  # DRTC graph-level metrics
+  if(!is.null(drtc_labels) && length(drtc_labels) > 0) {
+    for(drtc_type in names(drtc_labels)) {
+      drtc_data <- drtc_labels[[drtc_type]]
+      
+      if(is.data.frame(drtc_data) && "amino_acid" %in% colnames(drtc_data)) {
+        drtc_seqs <- unique(drtc_data$amino_acid)
+      } else {
+        drtc_seqs <- unique(drtc_data)
+      }
+      
+      drtc_nodes <- intersect(drtc_seqs, vertex_names)
+      
+      graph_metrics[[paste0(drtc_type, "_fraction")]] <- 
+        length(drtc_nodes) / n_vertices
+      
+      if(length(drtc_nodes) > 1) {
+        drtc_subgraph <- induced_subgraph(g, drtc_nodes)
+        graph_metrics[[paste0(drtc_type, "_connectivity")]] <- 
+          edge_density(drtc_subgraph)
       }
     }
+  }
+  
+  if (all(c("CD8_DRTC","CD4_DRTC") %in% names(node_metrics))) {
+    drtc_union_flag <- setNames(node_metrics$CD8_DRTC | node_metrics$CD4_DRTC, node_metrics$node_id)
+    graph_metrics$assortativity_drtc <- compute_assortativity(g, drtc_union_flag)
+    mix <- mixing_matrix_df(g, ifelse(drtc_union_flag, "DRTC", "Non-DRTC"))
+    graph_metrics$mix_drtc_drtc <- mix %>% dplyr::filter(from=="DRTC", to=="DRTC") %>% dplyr::pull(frac) %>% dplyr::first()
+    graph_metrics$mix_drtc_nond <- mix %>% dplyr::filter(from=="DRTC", to=="Non-DRTC") %>% dplyr::pull(frac) %>% dplyr::first()
+    graph_metrics$mix_nond_nond <- mix %>% dplyr::filter(from=="Non-DRTC", to=="Non-DRTC") %>% dplyr::pull(frac) %>% dplyr::first()
+  }
+  
+  # --- Temporal metrics (if previous network provided) ---
+  if(!is.null(previous_network)) {
+    prev_g <- graph_from_data_frame(previous_network$edges, directed = FALSE)
     
-    if (all(c("CD8_DRTC","CD4_DRTC") %in% names(node_metrics))) {
-      drtc_union_flag <- setNames(node_metrics$CD8_DRTC | node_metrics$CD4_DRTC, node_metrics$node_id)
-      graph_metrics$assortativity_drtc <- compute_assortativity(g, drtc_union_flag)
-      mix <- mixing_matrix_df(g, ifelse(drtc_union_flag, "DRTC", "Non-DRTC"))
-      graph_metrics$mix_drtc_drtc <- mix %>% dplyr::filter(from=="DRTC", to=="DRTC") %>% dplyr::pull(frac) %>% dplyr::first()
-      graph_metrics$mix_drtc_nond <- mix %>% dplyr::filter(from=="DRTC", to=="Non-DRTC") %>% dplyr::pull(frac) %>% dplyr::first()
-      graph_metrics$mix_nond_nond <- mix %>% dplyr::filter(from=="Non-DRTC", to=="Non-DRTC") %>% dplyr::pull(frac) %>% dplyr::first()
+    prev_nodes <- V(prev_g)$name
+    curr_nodes <- vertex_names
+    
+    nodes_gained <- setdiff(curr_nodes, prev_nodes)
+    nodes_lost <- setdiff(prev_nodes, curr_nodes)
+    nodes_stable <- intersect(curr_nodes, prev_nodes)
+    
+    graph_metrics$node_turnover <- (length(nodes_gained) + length(nodes_lost)) / 
+      (length(prev_nodes) + length(curr_nodes))
+    graph_metrics$node_retention <- length(nodes_stable) / length(prev_nodes)
+    
+    prev_edges <- as_edgelist(prev_g) %>% 
+      apply(1, function(x) paste(sort(x), collapse = "-"))
+    curr_edges <- as_edgelist(g) %>%
+      apply(1, function(x) paste(sort(x), collapse = "-"))
+    
+    edge_jaccard <- length(intersect(curr_edges, prev_edges)) / 
+      length(union(curr_edges, prev_edges))
+    
+    graph_metrics$edge_jaccard <- edge_jaccard
+  }
+  
+  # Add metadata
+  graph_metrics <- bind_cols(
+    graph_metrics,
+    metadata %>% 
+      select(sample_id, timepoint, tissue, status_3mo, 
+             hla_mismatch_cat, hla_mismatch_num, induction) %>%
+      slice(1)
+  )
+  
+  # --- Cluster-level metrics ---
+  cluster_metrics <- tibble(
+    community_id = sizes(comm) %>% names() %>% as.numeric(),
+    n_nodes = sizes(comm) %>% as.integer()
+  ) %>%
+    mutate(
+      metrics = map(community_id, function(id) {
+        cluster_nodes <- which(membership(comm) == id)
+        subgraph <- induced_subgraph(g, cluster_nodes)
+        tibble(
+          n_edges = ecount(subgraph),
+          density = safe_density(subgraph)
+        )
+      })
+    ) %>%
+    unnest(metrics)
+  
+  if(!is.null(drtc_labels) && length(drtc_labels) > 0 && nrow(comm_drtc_enrichment) > 0) {
+    cluster_metrics <- cluster_metrics %>%
+      left_join(comm_drtc_enrichment, by = "community_id")
+  }
+  
+  list(
+    node_metrics = node_metrics,
+    graph_metrics = graph_metrics,
+    cluster_metrics = cluster_metrics,
+    community_churn = community_churn
+  )
+}
+
+  
+calculate_enhanced_network_metrics <- function(network_obj, 
+                                               previous_network = NULL,
+                                               heavy_metrics = FALSE,
+                                               skip_expensive = TRUE) {
+  
+  
+  edges <- network_obj$edges
+  drtc_labels <- network_obj$drtc_labels
+  metadata <- network_obj$metadata
+  
+  if(is.null(edges) || nrow(edges) == 0) {
+    return(NULL)
+  }
+  
+  # Build igraph object
+  g <- igraph::graph_from_data_frame(edges, directed = FALSE)
+  n_vertices <- igraph::vcount(g)
+  vertex_names <- igraph::V(g)$name
+  
+  # Attach vertex metadata for V gene
+  v_genes <- rep(NA_character_, n_vertices)  # Initialize with NAs
+  if (!is.null(network_obj$node_meta)) {
+    nm <- network_obj$node_meta
+    if ("amino_acid" %in% colnames(nm) && "v" %in% colnames(nm)) {
+      nm <- nm %>% 
+        dplyr::rename(id = amino_acid) %>% 
+        dplyr::distinct(id, v) %>%
+        dplyr::group_by(id) %>% 
+        dplyr::slice(1) %>% 
+        dplyr::ungroup()
+      igraph::V(g)$id <- vertex_names
+      v_genes <- nm$v[match(vertex_names, nm$id)]
+      v_genes[is.na(v_genes)] <- NA_character_
+      igraph::V(g)$v <- v_genes
     }
+  }
+  
+  # --- Basic Network Metrics ---
+  # Ensure all are plain numeric vectors (drop names and classes)
+  deg <- as.numeric(igraph::degree(g))
+  pr <- as.numeric(igraph::page_rank(g)$vector)
+  eig <- as.numeric(igraph::eigen_centrality(g)$vector)
+  clcoef <- as.numeric(igraph::transitivity(g, type = "local"))
+  clcoef[is.nan(clcoef)] <- 0
+  
+  # Community detection
+  comm <- igraph::cluster_louvain(g, resolution = 1.0)
+  comm_membership <- as.integer(igraph::membership(comm))
+  
+  # Community churn (temporal comparison)
+  community_churn <- tibble::tibble()
+  if (!is.null(previous_network) && !is.null(previous_network$edges) && nrow(previous_network$edges) > 0) {
+    tryCatch({
+      prev_g <- igraph::graph_from_data_frame(previous_network$edges, directed = FALSE)
+      prev_comm <- igraph::cluster_louvain(prev_g)
+      prev_map <- igraph::membership(prev_comm)
+      curr_map <- igraph::membership(comm)
+      common <- intersect(names(prev_map), names(curr_map))
+      if (length(common) > 0) {
+        community_churn <- tibble::tibble(
+          node_id  = common,
+          prev_comm = as.integer(prev_map[common]),
+          curr_comm = as.integer(curr_map[common])
+        )
+      }
+    }, error = function(e) {
+      warning("Could not compute community churn: ", e$message)
+    })
+  }
+  
+  # --- Node-level metrics ---
+  # Create tibble with explicit type conversions
+  node_metrics <- tibble::tibble(
+    node_id = vertex_names,
+    degree = deg,
+    pagerank = pr,
+    eigen_centrality = eig,
+    clust_coef = clcoef,
+    community_id = comm_membership,
+    v = v_genes
+  )
+  
+  # --- ENHANCED NODE METRICS ---
+  # K-core decomposition (relatively fast, always compute)
+  kcore <- as.numeric(igraph::coreness(g))
+  node_metrics$kcore <- kcore
+  
+  # Expensive metrics - compute unless skipped
+  if (!skip_expensive) {
+    # Betweenness centrality - O(V*E)
+    betw <- tryCatch({
+      as.numeric(igraph::betweenness(g, normalized = TRUE))
+    }, error = function(e) {
+      warning("Betweenness calculation failed: ", e$message)
+      rep(NA_real_, n_vertices)
+    })
+    node_metrics$betweenness <- betw
     
+    # Constraint (structural holes) - expensive for dense networks
+    constraint_vals <- tryCatch({
+      as.numeric(igraph::constraint(g))
+    }, error = function(e) {
+      warning("Constraint calculation failed: ", e$message)
+      rep(NA_real_, n_vertices)
+    })
+    node_metrics$constraint <- constraint_vals
+  } else {
+    betw <- rep(NA_real_, n_vertices)
+    constraint_vals <- rep(NA_real_, n_vertices)
+    node_metrics$betweenness <- betw
+    node_metrics$constraint <- constraint_vals
+  }
+  
+  # --- DRTC Integration ---
+  node_metrics$CD8_DRTC <- FALSE
+  node_metrics$CD4_DRTC <- FALSE
+  
+  if (!is.null(drtc_labels) && length(drtc_labels) > 0) {
+    # Get all DRTC sequences
+    drtc_all_nodes <- unique(unlist(lapply(drtc_labels, function(x) {
+      if (is.data.frame(x) && "amino_acid" %in% colnames(x)) {
+        as.character(x$amino_acid)
+      } else {
+        as.character(x)
+      }
+    })))
     
-    # --- Temporal metrics (if previous network provided) ---
-    if(!is.null(previous_network)) {
-      prev_g <- graph_from_data_frame(previous_network$edges, directed = FALSE)
+    # Basic AA-based matching
+    drtc_by_aa <- vertex_names %in% drtc_all_nodes
+    
+    # Process each DRTC type
+    for (drtc_type in names(drtc_labels)) {
+      lbl <- drtc_labels[[drtc_type]]
+      flag_vec <- drtc_by_aa  # Default to AA-based matching
       
-      # Node turnover
-      prev_nodes <- V(prev_g)$name
-      curr_nodes <- V(g)$name
+      # Try V+AA matching if possible
+      if (is.data.frame(lbl) && all(c("v", "amino_acid") %in% names(lbl))) {
+        if (!all(is.na(v_genes))) {
+          key_lbl <- paste(lbl$v, lbl$amino_acid, sep = ":")
+          key_vtx <- paste(v_genes, vertex_names, sep = ":")
+          flag_vec <- key_vtx %in% key_lbl
+        }
+      }
+      
+      # Assign to appropriate column
+      if (drtc_type == "CD8_DRTC") {
+        node_metrics$CD8_DRTC <- flag_vec
+      } else if (drtc_type == "CD4_DRTC") {
+        node_metrics$CD4_DRTC <- flag_vec
+      }
+    }
+  }
+  
+  # DRTC node-level metrics (homophily, constraint)
+  drtc_node_metrics <- tibble::tibble()
+  drtc_by_aa <- node_metrics$CD8_DRTC | node_metrics$CD4_DRTC
+  drtc_in_network <- node_metrics$node_id[drtc_by_aa]
+  
+  if (length(drtc_in_network) > 0 && !skip_expensive) {
+    tryCatch({
+      drtc_constraints <- igraph::constraint(g, nodes = drtc_in_network)
+      
+      drtc_homophily <- purrr::map_dfr(drtc_in_network, function(n) {
+        nbr_ids <- igraph::as_ids(igraph::neighbors(g, n))
+        n_neighbors <- length(nbr_ids)
+        hom <- if (n_neighbors > 0) mean(nbr_ids %in% drtc_in_network) else NA_real_
+        tibble::tibble(node_id = n, drtc_homophily = hom)
+      })
+      
+      drtc_node_metrics <- tibble::tibble(
+        node_id = names(drtc_constraints),
+        drtc_constraint = as.numeric(drtc_constraints)
+      ) %>%
+        dplyr::left_join(drtc_homophily, by = "node_id")
+    }, error = function(e) {
+      warning("DRTC node metrics failed: ", e$message)
+    })
+  }
+  
+  # Community-level DRTC enrichment
+  comm_drtc_enrichment <- tibble::tibble()
+  if (any(drtc_by_aa)) {
+    node_metrics$DRTC_any <- drtc_by_aa
+    
+    tryCatch({
+      comm_drtc_enrichment <- purrr::map_dfr(unique(node_metrics$community_id), function(cid) {
+        cm <- dplyr::filter(node_metrics, community_id == cid)
+        n_comm <- nrow(cm)
+        total_n <- nrow(node_metrics)
+        drtc_tot <- sum(node_metrics$DRTC_any)
+        drtc_in <- sum(cm$DRTC_any)
+        
+        p_val <- if (drtc_tot > 0 && n_comm > 0) {
+          stats::phyper(q = drtc_in - 1, m = drtc_tot, n = total_n - drtc_tot, 
+                        k = n_comm, lower.tail = FALSE)
+        } else {
+          NA_real_
+        }
+        
+        tibble::tibble(
+          community_id = cid,
+          DRTC_count = drtc_in,
+          DRTC_enrichment_p = p_val,
+          CD8_DRTC_count = sum(cm$CD8_DRTC),
+          CD4_DRTC_count = sum(cm$CD4_DRTC)
+        )
+      })
+    }, error = function(e) {
+      warning("Community DRTC enrichment failed: ", e$message)
+    })
+  }
+  
+  # --- Graph-level metrics ---
+  comp <- igraph::components(g)
+  
+  # Helper for safe density
+  safe_density <- function(g) {
+    if (igraph::vcount(g) > 1) igraph::edge_density(g) else 0
+  }
+  
+  # Helper for giant component fraction
+  giant_component_fraction <- function(g) {
+    if (igraph::vcount(g) == 0) return(0)
+    comp <- igraph::components(g)
+    max(comp$csize) / igraph::vcount(g)
+  }
+  
+  graph_metrics <- tibble::tibble(
+    n_nodes = n_vertices,
+    n_edges = igraph::ecount(g),
+    density = safe_density(g),
+    mean_degree = mean(deg, na.rm = TRUE),
+    sd_degree = stats::sd(deg, na.rm = TRUE),
+    global_clust_coef = if (n_vertices > 2) igraph::transitivity(g, type = "global") else NA_real_,
+    mean_local_clust = mean(clcoef, na.rm = TRUE),
+    n_components = comp$no,
+    giant_comp_frac = giant_component_fraction(g),
+    modularity = igraph::modularity(comm),
+    n_communities = length(unique(comm_membership))
+  )
+  
+  # --- ENHANCED GRAPH-LEVEL METRICS ---
+  # K-core metrics (fast)
+  graph_metrics$max_kcore <- max(kcore, na.rm = TRUE)
+  graph_metrics$mean_kcore <- mean(kcore, na.rm = TRUE)
+  graph_metrics$frac_in_max_core <- sum(kcore == max(kcore, na.rm = TRUE)) / n_vertices
+  
+  # Degree distribution properties (fast)
+  graph_metrics$degree_variance <- stats::var(deg, na.rm = TRUE)
+  graph_metrics$degree_cv <- if (mean(deg, na.rm = TRUE) > 0) {
+    stats::sd(deg, na.rm = TRUE) / mean(deg, na.rm = TRUE)
+  } else NA_real_
+  
+  deg_freq <- table(deg) / length(deg)
+  graph_metrics$degree_entropy <- -sum(deg_freq * log2(deg_freq + 1e-10))
+  
+  # Expensive graph metrics
+  if (!skip_expensive) {
+    graph_metrics$mean_betweenness <- mean(betw, na.rm = TRUE)
+    graph_metrics$max_betweenness <- max(betw, na.rm = TRUE)
+    
+    # Compute centralization from existing betweenness (avoid recalculating!)
+    graph_metrics$betweenness_centralization <- tryCatch({
+      if (all(is.na(betw))) {
+        NA_real_
+      } else {
+        max_betw <- max(betw, na.rm = TRUE)
+        sum_diff <- sum(max_betw - betw, na.rm = TRUE)
+        theoretical_max <- (n_vertices - 1) * (n_vertices - 2) / 2
+        if (theoretical_max > 0) sum_diff / theoretical_max else NA_real_
+      }
+    }, error = function(e) NA_real_)
+    
+    graph_metrics$mean_constraint <- mean(constraint_vals, na.rm = TRUE)
+    
+    # Global efficiency (very expensive - only for smaller networks)
+    if (n_vertices <= 500) {
+      graph_metrics$global_efficiency <- tryCatch({
+        igraph::global_efficiency(g)
+      }, error = function(e) NA_real_)
+    } else {
+      graph_metrics$global_efficiency <- NA_real_
+    }
+  } else {
+    graph_metrics$mean_betweenness <- NA_real_
+    graph_metrics$max_betweenness <- NA_real_
+    graph_metrics$betweenness_centralization <- NA_real_
+    graph_metrics$mean_constraint <- NA_real_
+    graph_metrics$global_efficiency <- NA_real_
+  }
+  
+  # Average path length and diameter
+  tryCatch({
+    if (igraph::is_connected(g)) {
+      graph_metrics$avg_path_length <- igraph::mean_distance(g, directed = FALSE)
+      graph_metrics$diameter <- igraph::diameter(g, directed = FALSE)
+    } else {
+      gc_idx <- which.max(comp$csize)
+      gc_nodes <- which(comp$membership == gc_idx)
+      if (length(gc_nodes) > 1) {
+        gc_subgraph <- igraph::induced_subgraph(g, gc_nodes)
+        graph_metrics$avg_path_length <- igraph::mean_distance(gc_subgraph, directed = FALSE)
+        graph_metrics$diameter <- igraph::diameter(gc_subgraph, directed = FALSE)
+      } else {
+        graph_metrics$avg_path_length <- NA_real_
+        graph_metrics$diameter <- NA_real_
+      }
+    }
+  }, error = function(e) {
+    graph_metrics$avg_path_length <<- NA_real_
+    graph_metrics$diameter <<- NA_real_
+  })
+  
+  # DRTC graph-level metrics
+  if (!is.null(drtc_labels) && length(drtc_labels) > 0) {
+    for (drtc_type in names(drtc_labels)) {
+      drtc_data <- drtc_labels[[drtc_type]]
+      
+      if (is.data.frame(drtc_data) && "amino_acid" %in% colnames(drtc_data)) {
+        drtc_seqs <- unique(as.character(drtc_data$amino_acid))
+      } else {
+        drtc_seqs <- unique(as.character(drtc_data))
+      }
+      
+      drtc_nodes <- intersect(drtc_seqs, vertex_names)
+      
+      graph_metrics[[paste0(drtc_type, "_fraction")]] <- length(drtc_nodes) / n_vertices
+      
+      if (length(drtc_nodes) > 1) {
+        drtc_subgraph <- igraph::induced_subgraph(g, drtc_nodes)
+        graph_metrics[[paste0(drtc_type, "_connectivity")]] <- 
+          igraph::edge_density(drtc_subgraph)
+      } else {
+        graph_metrics[[paste0(drtc_type, "_connectivity")]] <- NA_real_
+      }
+    }
+  }
+  
+  # DRTC assortativity and mixing matrix
+  if (any(drtc_by_aa)) {
+    tryCatch({
+      drtc_union_flag <- setNames(drtc_by_aa, node_metrics$node_id)
+      
+      # Assortativity
+      node_types_int <- as.integer(drtc_union_flag)
+      if (!all(node_types_int == 0) && !all(node_types_int == 1)) {
+        graph_metrics$assortativity_drtc <- igraph::assortativity_nominal(
+          g, types = node_types_int, directed = FALSE
+        )
+      } else {
+        graph_metrics$assortativity_drtc <- NA_real_
+      }
+      
+      # Mixing matrix
+      type_labels <- ifelse(drtc_union_flag, "DRTC", "Non-DRTC")
+      names(type_labels) <- node_metrics$node_id
+      
+      if (igraph::ecount(g) > 0) {
+        el <- igraph::as_edgelist(g, names = TRUE)
+        from_types <- type_labels[el[, 1]]
+        to_types <- type_labels[el[, 2]]
+        
+        edge_pairs <- data.frame(
+          from = pmin(from_types, to_types),
+          to = pmax(from_types, to_types),
+          stringsAsFactors = FALSE
+        )
+        
+        mix <- edge_pairs %>%
+          dplyr::count(from, to, name = "count") %>%
+          dplyr::mutate(frac = count / sum(count))
+        
+        graph_metrics$mix_drtc_drtc <- mix %>% 
+          dplyr::filter(from == "DRTC", to == "DRTC") %>% 
+          dplyr::pull(frac) %>% 
+          {if (length(.) == 0) 0 else .[1]}
+        
+        graph_metrics$mix_drtc_nond <- mix %>% 
+          dplyr::filter(from == "DRTC", to == "Non-DRTC") %>% 
+          dplyr::pull(frac) %>% 
+          {if (length(.) == 0) 0 else .[1]}
+        
+        graph_metrics$mix_nond_nond <- mix %>% 
+          dplyr::filter(from == "Non-DRTC", to == "Non-DRTC") %>% 
+          dplyr::pull(frac) %>% 
+          {if (length(.) == 0) 0 else .[1]}
+      }
+    }, error = function(e) {
+      warning("DRTC assortativity/mixing failed: ", e$message)
+      graph_metrics$assortativity_drtc <<- NA_real_
+      graph_metrics$mix_drtc_drtc <<- NA_real_
+      graph_metrics$mix_drtc_nond <<- NA_real_
+      graph_metrics$mix_nond_nond <<- NA_real_
+    })
+  }
+  
+  # --- Temporal metrics (if previous network provided) ---
+  if (!is.null(previous_network) && !is.null(previous_network$edges) && nrow(previous_network$edges) > 0) {
+    tryCatch({
+      prev_g <- igraph::graph_from_data_frame(previous_network$edges, directed = FALSE)
+      
+      prev_nodes <- igraph::V(prev_g)$name
+      curr_nodes <- vertex_names
       
       nodes_gained <- setdiff(curr_nodes, prev_nodes)
       nodes_lost <- setdiff(prev_nodes, curr_nodes)
       nodes_stable <- intersect(curr_nodes, prev_nodes)
       
-      graph_metrics$node_turnover <- (length(nodes_gained) + length(nodes_lost)) / 
-        (length(prev_nodes) + length(curr_nodes))
-      graph_metrics$node_retention <- length(nodes_stable) / length(prev_nodes)
+      total_nodes <- length(prev_nodes) + length(curr_nodes)
+      graph_metrics$node_turnover <- if (total_nodes > 0) {
+        (length(nodes_gained) + length(nodes_lost)) / total_nodes
+      } else NA_real_
       
-      # Edge turnover
-      prev_edges <- as_edgelist(prev_g) %>% 
+      graph_metrics$node_retention <- if (length(prev_nodes) > 0) {
+        length(nodes_stable) / length(prev_nodes)
+      } else NA_real_
+      
+      # Edge Jaccard
+      prev_edges <- igraph::as_edgelist(prev_g) %>%
         apply(1, function(x) paste(sort(x), collapse = "-"))
-      curr_edges <- as_edgelist(g) %>%
+      curr_edges <- igraph::as_edgelist(g) %>%
         apply(1, function(x) paste(sort(x), collapse = "-"))
       
-      edge_jaccard <- length(intersect(curr_edges, prev_edges)) / 
-        length(union(curr_edges, prev_edges))
+      union_edges <- length(union(curr_edges, prev_edges))
+      graph_metrics$edge_jaccard <- if (union_edges > 0) {
+        length(intersect(curr_edges, prev_edges)) / union_edges
+      } else NA_real_
       
-      graph_metrics$edge_jaccard <- edge_jaccard
-    }
-    
-    # Add metadata
-    graph_metrics <- bind_cols(
-      graph_metrics,
-      metadata %>% 
-        select(sample_id, timepoint, tissue, status_3mo, 
-               hla_mismatch_cat, hla_mismatch_num, induction) %>%
-        slice(1)
-    )
-    
-    # --- Cluster-level metrics ---
-    cluster_metrics <- tibble(
-      community_id = sizes(comm) %>% names() %>% as.numeric(),
-      n_nodes = sizes(comm) %>% as.integer()
-    ) %>%
-      mutate(
-        metrics = map(community_id, function(id) {
-          cluster_nodes <- which(membership(comm) == id)
-          subgraph <- induced_subgraph(g, cluster_nodes)
-          tibble(
-            n_edges = ecount(subgraph),
-            density = safe_density(subgraph)
-          )
-        })
-      ) %>%
-      unnest(metrics)
-    
-    if(!is.null(drtc_labels) && length(drtc_labels) > 0 && nrow(comm_drtc_enrichment) > 0) {
-      cluster_metrics <- cluster_metrics %>%
-        left_join(comm_drtc_enrichment, by = "community_id")
-    }
-    
-    list(
-      node_metrics = node_metrics,
-      graph_metrics = graph_metrics,
-      cluster_metrics = cluster_metrics,
-      community_churn = community_churn
-    )
+    }, error = function(e) {
+      warning("Temporal metrics failed: ", e$message)
+      graph_metrics$node_turnover <<- NA_real_
+      graph_metrics$node_retention <<- NA_real_
+      graph_metrics$edge_jaccard <<- NA_real_
+    })
   }
   
-  step03_quantify_all_networks <- function(cfg, drtc_clones) {
-    log_message("=== Quantifying all networks with DRTC integration ===")
+  # Add metadata
+  if (!is.null(metadata) && nrow(metadata) > 0) {
+    meta_cols <- c("sample_id", "timepoint", "tissue", "status_3mo", 
+                   "hla_mismatch_cat", "hla_mismatch_num", "induction")
+    available_cols <- intersect(meta_cols, colnames(metadata))
     
-    # Note: drtc_clones parameter is not directly used here because DRTC labels
-    # are already embedded in each network object that was saved during step02.
-    # This parameter is kept for potential future use or backward compatibility.
-    
-    network_dir <- file.path(cfg$paths$processed_dir, "Networks", "Stratified")
-    metrics_dir <- file.path(cfg$paths$processed_dir, "Metrics", "Stratified")
-    dir.create(metrics_dir, recursive = TRUE, showWarnings = FALSE)
-    
-    network_files <- list.files(network_dir, pattern = "\\.rds$", full.names = TRUE)
-    
-    for(net_file in network_files) {
-      base_name <- tools::file_path_sans_ext(basename(net_file))
-      output_file <- file.path(metrics_dir, paste0(base_name, "_Metrics.rds"))
+    if (length(available_cols) > 0) {
+      meta_row <- metadata %>%
+        dplyr::select(dplyr::any_of(available_cols)) %>%
+        dplyr::slice(1)
       
-      if(file.exists(output_file)) {
-        log_message(sprintf("Skipping %s (metrics exist)", basename(net_file)))
-        next
-      }
-      
-      # Parse patient, timepoint, tissue from filename
-      parsed <- str_match(base_name, "(.+)_tp(\\d+)_(\\w+)_Network")
-      patient <- parsed[2]
-      timepoint <- as.numeric(parsed[3])
-      tissue <- parsed[4]
-      
-      # Load current network
-      network_obj <- readRDS(net_file)
-      
-      # Try to load previous timepoint for temporal comparison
-      pattern <- paste0("^", patient, "_tp\\d+_", tissue, "_Network\\.rds$")
-      patient_tissue_files <- list.files(network_dir, pattern = pattern, full.names = TRUE)
-      available_tps <- stringr::str_match(basename(patient_tissue_files), "_tp(\\d+)_")[,2] |> as.integer()
-      prev_tp <- if (any(available_tps < timepoint)) max(available_tps[available_tps < timepoint]) else NA_integer_
-      previous_network <- NULL
-      
-      if (is.finite(prev_tp)) {
-        prev_file <- file.path(
-          network_dir,
-          sprintf("%s_tp%02d_%s_Network.rds", patient, prev_tp, tissue)
-        )
-        if (file.exists(prev_file)) {
-          # safely read; returns NULL on error
-          previous_network <- tryCatch(readRDS(prev_file), error = function(e) NULL)
-        }
-      }
-      
-      log_message(sprintf("Calculating metrics: %s", basename(net_file)))
-      
-      metrics <- calculate_enhanced_network_metrics(
-        network_obj = network_obj,
-        previous_network = previous_network,
-        heavy_metrics = FALSE
-      )
-      
-      if(!is.null(metrics)) {
-        saveRDS(metrics, output_file)
-      }
-      
-      rm(network_obj, previous_network, metrics)
-      gc()
+      graph_metrics <- dplyr::bind_cols(graph_metrics, meta_row)
     }
-    
-    log_message("Network quantification complete")
   }
+  
+  # --- Cluster-level metrics ---
+  cluster_metrics <- tibble::tibble(
+    community_id = as.numeric(names(igraph::sizes(comm))),
+    n_nodes = as.integer(igraph::sizes(comm))
+  )
+  
+  # Add density for each cluster
+  cluster_metrics <- cluster_metrics %>%
+    dplyr::mutate(
+      metrics = purrr::map(community_id, function(id) {
+        cluster_nodes <- which(comm_membership == id)
+        if (length(cluster_nodes) > 0) {
+          subgraph <- igraph::induced_subgraph(g, cluster_nodes)
+          tibble::tibble(
+            n_edges = igraph::ecount(subgraph),
+            density = safe_density(subgraph)
+          )
+        } else {
+          tibble::tibble(n_edges = 0L, density = 0)
+        }
+      })
+    ) %>%
+    tidyr::unnest(metrics)
+  
+  # Add DRTC enrichment to clusters
+  if (nrow(comm_drtc_enrichment) > 0) {
+    cluster_metrics <- cluster_metrics %>%
+      dplyr::left_join(comm_drtc_enrichment, by = "community_id")
+  }
+  
+  # Return results
+  list(
+    node_metrics = node_metrics,
+    graph_metrics = graph_metrics,
+    cluster_metrics = cluster_metrics,
+    community_churn = community_churn
+  )
+}
   
   ################################################################################
   # STEP 4: BUILD UNIFIED ANALYSIS DATAFRAME
@@ -866,6 +1370,124 @@ step02_build_stratified_networks <- function(cfg, metadata_obj, repertoire_list)
     
     all_graph_metrics
   }
+  
+  ################################################################################
+  # Step 4B: PBMC-KIDNEY TISSUE OVERLAP ANALYSIS
+  ################################################################################
+  
+  #' Analyze clone overlap between PBMC and Kidney networks
+  #' @param cfg Configuration list
+  #' @param unified_df The unified graph metrics dataframe
+  #' @return Tibble with overlap statistics per patient-timepoint
+  step04b_tissue_overlap_analysis <- function(cfg, unified_df) {
+    
+    log_message("=== Analyzing PBMC-Kidney Clone Overlap ===")
+    
+    network_dir <- file.path(cfg$paths$processed_dir, "Networks", "Stratified")
+    output_dir <- file.path(cfg$paths$summary_dir, "TissueOverlap")
+    dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
+    
+    # Get unique patient-timepoint combinations
+    patient_timepoints <- unified_df %>%
+      dplyr::distinct(sample_id, timepoint) %>%
+      dplyr::filter(!is.na(sample_id), !is.na(timepoint))
+    
+    log_message(sprintf("Analyzing %d patient-timepoint combinations", 
+                        nrow(patient_timepoints)))
+    
+    # Calculate overlap for each patient-timepoint
+    overlap_results <- purrr::pmap_dfr(patient_timepoints, function(sample_id, timepoint) {
+      
+      # Construct file paths
+      pbmc_file <- file.path(network_dir, 
+                             sprintf("%s_tp%02d_PBMC_Network.rds", sample_id, timepoint))
+      kidney_file <- file.path(network_dir, 
+                               sprintf("%s_tp%02d_Kidney_Network.rds", sample_id, timepoint))
+      
+      # Check if both files exist
+      if(!file.exists(pbmc_file) || !file.exists(kidney_file)) {
+        return(NULL)
+      }
+      
+      # Load networks
+      pbmc_net <- tryCatch(readRDS(pbmc_file), error = function(e) NULL)
+      kidney_net <- tryCatch(readRDS(kidney_file), error = function(e) NULL)
+      
+      if(is.null(pbmc_net) || is.null(kidney_net)) {
+        return(NULL)
+      }
+      
+      # Extract node lists
+      pbmc_nodes <- extract_network_nodes(pbmc_net)
+      kidney_nodes <- extract_network_nodes(kidney_net)
+      
+      if(length(pbmc_nodes) == 0 || length(kidney_nodes) == 0) {
+        return(NULL)
+      }
+      
+      # Calculate overlap metrics
+      shared_nodes <- intersect(pbmc_nodes, kidney_nodes)
+      pbmc_only <- setdiff(pbmc_nodes, kidney_nodes)
+      kidney_only <- setdiff(kidney_nodes, pbmc_nodes)
+      all_nodes <- union(pbmc_nodes, kidney_nodes)
+      
+      # Jaccard similarity
+      jaccard <- length(shared_nodes) / length(all_nodes)
+      
+      # Sorensen-Dice coefficient
+      sorensen <- 2 * length(shared_nodes) / (length(pbmc_nodes) + length(kidney_nodes))
+      
+      # Overlap coefficient (Szymkiewicz-Simpson)
+      overlap_coef <- length(shared_nodes) / min(length(pbmc_nodes), length(kidney_nodes))
+      
+      tibble::tibble(
+        sample_id = sample_id,
+        timepoint = timepoint,
+        n_pbmc_nodes = length(pbmc_nodes),
+        n_kidney_nodes = length(kidney_nodes),
+        n_shared = length(shared_nodes),
+        n_pbmc_only = length(pbmc_only),
+        n_kidney_only = length(kidney_only),
+        jaccard_similarity = jaccard,
+        sorensen_dice = sorensen,
+        overlap_coefficient = overlap_coef,
+        frac_pbmc_shared = length(shared_nodes) / length(pbmc_nodes),
+        frac_kidney_shared = length(shared_nodes) / length(kidney_nodes),
+        frac_kidney_unique = length(kidney_only) / length(kidney_nodes)
+      )
+    })
+    
+    if(nrow(overlap_results) == 0) {
+      log_message("WARNING: No valid overlap comparisons found")
+      return(NULL)
+    }
+    
+    # Add clinical metadata
+    metadata_cols <- c("sample_id", "status_3mo", "induction", "hla_mismatch_num")
+    available_cols <- intersect(metadata_cols, colnames(unified_df))
+    
+    if(length(available_cols) > 1) {
+      patient_meta <- unified_df %>%
+        dplyr::select(dplyr::all_of(available_cols)) %>%
+        dplyr::distinct()
+      
+      overlap_results <- overlap_results %>%
+        dplyr::left_join(patient_meta, by = "sample_id")
+    }
+    
+    # Save results
+    saveRDS(overlap_results, file.path(output_dir, "tissue_overlap_metrics.rds"))
+    readr::write_csv(overlap_results, file.path(output_dir, "tissue_overlap_metrics.csv"))
+    
+    log_message(sprintf("Overlap analysis complete: %d comparisons", nrow(overlap_results)))
+    
+    # Generate summary statistics
+    overlap_summary <- generate_overlap_summary(overlap_results, output_dir)
+    
+    overlap_results
+  }
+  
+  
   
   ################################################################################
   # STEP 5: STATISTICAL COMPARISONS
@@ -1330,7 +1952,190 @@ step02_build_stratified_networks <- function(cfg, metadata_obj, repertoire_list)
     
     return(results)
   }
-
+  
+  
+  ################################################################################
+  # STEP 5b: SENSITIVITY ANALYSIS
+  ################################################################################
+  
+  #' Run comprehensive sensitivity analyses
+  step05b_sensitivity_analysis <- function(cfg, unified_df, stat_results = NULL) {
+    
+    log_message("═══════════════════════════════════════════════════════")
+    log_message("SENSITIVITY ANALYSIS")
+    log_message("═══════════════════════════════════════════════════════")
+    
+    # Create output directory
+    sens_dir <- file.path(cfg$paths$summary_dir, "SensitivityAnalysis")
+    dir.create(sens_dir, recursive = TRUE, showWarnings = FALSE)
+    
+    results <- list()
+    
+    # ==========================================================================
+    # 1. THRESHOLD SENSITIVITY
+    # Tests how network metrics change with different edit distance thresholds
+    # ==========================================================================
+    
+    log_message("[1/4] Testing threshold sensitivity...")
+    
+    # Note: threshold_sensitivity() function already exists in the codebase (line 165)
+    # This extends it to test statistical conclusions
+    
+    results$threshold <- test_threshold_sensitivity(cfg, unified_df)
+    
+    # ==========================================================================
+    # 2. NETWORK SIZE NORMALIZATION
+    # Tests whether results hold after controlling for network size
+    # ==========================================================================
+    
+    log_message("[2/4] Testing network size effects...")
+    
+    results$size_effects <- test_size_normalization(unified_df)
+    
+    # ==========================================================================
+    # 3. BOOTSTRAP STABILITY
+    # Tests stability of key findings via bootstrap resampling
+    # ==========================================================================
+    
+    log_message("[3/4] Bootstrap stability testing...")
+    
+    results$bootstrap <- test_bootstrap_stability(unified_df, n_boot = 500)
+    
+    # ==========================================================================
+    # 4. INFLUENTIAL OBSERVATIONS
+    # Identifies patients with outsized influence on results
+    # ==========================================================================
+    
+    log_message("[4/4] Checking for influential observations...")
+    
+    results$influential <- test_influential_observations(unified_df)
+    
+    # ==========================================================================
+    # SAVE RESULTS
+    # ==========================================================================
+    
+    saveRDS(results, file.path(sens_dir, "sensitivity_results.rds"))
+    
+    # Generate summary report
+    generate_sensitivity_report(results, sens_dir)
+    
+    log_message("Sensitivity analysis complete")
+    log_message(sprintf("Output directory: %s", sens_dir))
+    
+    results
+  }
+  
+  
+  # =============================================================================
+  # THRESHOLD SENSITIVITY
+  # =============================================================================
+  
+  #' Test sensitivity of results to edit distance threshold
+  #' @param cfg Configuration list
+  #' @param unified_df Unified dataframe
+  #' @return Tibble with metrics across thresholds
+  test_threshold_sensitivity <- function(cfg, unified_df) {
+    
+    # This would ideally rebuild networks at different thresholds
+    
+    # For now, we analyze how metrics correlate with network size
+    # (a proxy for threshold effects)
+    
+    # Test correlation between n_nodes (affected by threshold) and key metrics
+    metrics_to_test <- c("modularity", "density", "mean_degree", "global_clust_coef")
+    available <- intersect(metrics_to_test, colnames(unified_df))
+    
+    if(!"n_nodes" %in% colnames(unified_df) || length(available) == 0) {
+      return(tibble::tibble(
+        metric = character(),
+        cor_with_size = numeric(),
+        p_value = numeric()
+      ))
+    }
+    
+    purrr::map_dfr(available, function(metric) {
+      test <- cor.test(unified_df$n_nodes, unified_df[[metric]], 
+                       method = "spearman", use = "complete.obs")
+      tibble::tibble(
+        metric = metric,
+        cor_with_size = test$estimate,
+        p_value = test$p.value,
+        interpretation = dplyr::case_when(
+          abs(test$estimate) > 0.7 ~ "Strong size dependence - interpret with caution",
+          abs(test$estimate) > 0.4 ~ "Moderate size dependence - consider normalizing",
+          TRUE ~ "Weak size dependence - likely robust"
+        )
+      )
+    })
+  }
+  
+  
+  # =============================================================================
+  # NETWORK SIZE NORMALIZATION
+  # =============================================================================
+  
+  #' Test whether outcome associations hold after size adjustment
+  #' @param unified_df Unified dataframe
+  #' @return List with size-adjusted analysis results
+  test_size_normalization <- function(unified_df) {
+    
+    if(!"n_nodes" %in% colnames(unified_df) || !"status_3mo" %in% colnames(unified_df)) {
+      return(list(error = "Missing required columns"))
+    }
+    
+    metrics_to_test <- c("modularity", "density", "mean_degree", "global_clust_coef")
+    available <- intersect(metrics_to_test, colnames(unified_df))
+    
+    results <- list()
+    
+    for(metric in available) {
+      
+      # Unadjusted model
+      formula_unadj <- as.formula(paste(metric, "~ status_3mo"))
+      model_unadj <- tryCatch(
+        lm(formula_unadj, data = unified_df),
+        error = function(e) NULL
+      )
+      
+      # Size-adjusted model
+      formula_adj <- as.formula(paste(metric, "~ status_3mo + n_nodes"))
+      model_adj <- tryCatch(
+        lm(formula_adj, data = unified_df),
+        error = function(e) NULL
+      )
+      
+      if(!is.null(model_unadj) && !is.null(model_adj)) {
+        
+        # Extract p-values for status effect
+        p_unadj <- tryCatch({
+          anova(model_unadj)["status_3mo", "Pr(>F)"]
+        }, error = function(e) NA)
+        
+        p_adj <- tryCatch({
+          anova(model_adj)["status_3mo", "Pr(>F)"]
+        }, error = function(e) NA)
+        
+        results[[metric]] <- tibble::tibble(
+          metric = metric,
+          p_unadjusted = p_unadj,
+          p_size_adjusted = p_adj,
+          sig_unadjusted = p_unadj < 0.05,
+          sig_adjusted = p_adj < 0.05,
+          conclusion = dplyr::case_when(
+            is.na(p_unadj) | is.na(p_adj) ~ "Could not test",
+            p_unadj < 0.05 & p_adj < 0.05 ~ "Robust to size adjustment",
+            p_unadj < 0.05 & p_adj >= 0.05 ~ "Effect confounded by network size",
+            p_unadj >= 0.05 & p_adj < 0.05 ~ "Effect revealed after size adjustment",
+            TRUE ~ "No significant effect"
+          )
+        )
+      }
+    }
+    
+    dplyr::bind_rows(results)
+  }
+  
+  
 ################################################################################
 # STEP 06: COMPREHENSIVE VISUALIZATIONS
 ################################################################################
@@ -1397,95 +2202,407 @@ step02_build_stratified_networks <- function(cfg, metadata_obj, repertoire_list)
     
     step07_predictive_modeling <- function(cfg, unified_df) {
       
-      message("Starting predictive modeling...")
+      log_message("═══════════════════════════════════════════════════════")
+      log_message("PREDICTIVE MODELING")
+      log_message("═══════════════════════════════════════════════════════")
       
-      library(caret)
-      library(randomForest)
-      library(pROC)
+      # Load required packages
+      suppressPackageStartupMessages({
+        require(caret)
+        require(randomForest)
+        require(pROC)
+      })
       
-      # Prepare data - remove rows with missing outcome
+      # Create output directory
+      pred_dir <- file.path(cfg$paths$summary_dir, "PredictiveModels")
+      dir.create(pred_dir, recursive = TRUE, showWarnings = FALSE)
+      
+      # Initialize results
+      results <- list()
+      
+      # ==========================================================================
+      # DATA PREPARATION
+      # ==========================================================================
+      
+      log_message("[1/5] Preparing data...")
+      
+      # Filter to complete cases with valid outcome
       model_df <- unified_df %>%
-        filter(!is.na(status_3mo)) %>%
-        mutate(status_3mo = factor(status_3mo, levels = c("Stable", "Borderline", "Reject")))
+        dplyr::filter(!is.na(status_3mo), !is.na(sample_id)) %>%
+        dplyr::mutate(
+          status_3mo = factor(status_3mo, levels = c("Stable", "Borderline", "Reject")),
+          # Binary outcome for ROC analysis
+          is_reject = factor(ifelse(status_3mo == "Reject", "Reject", "NotReject"),
+                             levels = c("NotReject", "Reject"))
+        )
       
-      # Define features to use
-      feature_cols <- c("modularity", "density", "mean_degree", "global_clust_coef", 
-                        "giant_comp_frac", "n_communities")
+      # Define candidate features
+      network_features <- c(
+        "modularity", "density", "mean_degree", "sd_degree",
+        "global_clust_coef", "mean_local_clust",
+        "giant_comp_frac", "n_components", "n_communities"
+      )
       
-      # Add DRTC features if available
-      drtc_cols <- grep("DRTC_fraction|DRTC_connectivity", colnames(model_df), value = TRUE)
-      feature_cols <- c(feature_cols, drtc_cols)
+      # Enhanced network features (from updated metrics)
+      enhanced_features <- c(
+        "mean_betweenness", "max_betweenness", "betweenness_centralization",
+        "max_kcore", "mean_kcore", "frac_in_max_core",
+        "avg_path_length", "diameter",
+        "degree_variance", "degree_cv", "degree_entropy",
+        "global_efficiency", "mean_constraint"
+      )
       
-      # Keep only features that exist
-      feature_cols <- intersect(feature_cols, colnames(model_df))
+      drtc_features <- c(
+        "CD8_DRTC_fraction", "CD4_DRTC_fraction",
+        "CD8_DRTC_connectivity", "CD4_DRTC_connectivity",
+        "assortativity_drtc", "mix_drtc_drtc"
+      )
       
-      # Remove rows with NA in features
-      model_df <- model_df %>%
-        select(sample_id, status_3mo, all_of(feature_cols)) %>%
-        na.omit()
+      temporal_features <- c(
+        "node_turnover", "node_retention", "edge_jaccard"
+      )
       
-      message(sprintf("Using %d samples with %d features", nrow(model_df), length(feature_cols)))
+      # Select features that exist in data
+      all_candidate_features <- c(network_features, enhanced_features, drtc_features, temporal_features)
+      available_features <- intersect(all_candidate_features, colnames(model_df))
+      
+      log_message(sprintf("  Available features: %d / %d candidates", 
+                          length(available_features), length(all_candidate_features)))
+      
+      # Remove features with too many NAs (>30%)
+      na_fracs <- sapply(model_df[, available_features], function(x) mean(is.na(x)))
+      valid_features <- names(na_fracs)[na_fracs < 0.30]
+      
+      log_message(sprintf("  Features after NA filter: %d", length(valid_features)))
+      
+      if(length(valid_features) < 3) {
+        log_message("ERROR: Insufficient features for modeling")
+        return(list(error = "Insufficient features"))
+      }
+      
+      # Prepare final modeling dataset
+      model_data <- model_df %>%
+        dplyr::select(sample_id, status_3mo, is_reject, timepoint, tissue, 
+                      dplyr::all_of(valid_features)) %>%
+        tidyr::drop_na(dplyr::all_of(valid_features))
+      
+      log_message(sprintf("  Final dataset: %d samples, %d features", 
+                          nrow(model_data), length(valid_features)))
+      
+      results$n_samples <- nrow(model_data)
+      results$n_features <- length(valid_features)
+      results$features_used <- valid_features
+      
+      # ==========================================================================
+      # CROSS-VALIDATION SETUP
+      # ==========================================================================
+      
+      log_message("[2/5] Setting up cross-validation...")
       
       # Leave-one-patient-out cross-validation
-      patients <- unique(model_df$sample_id)
-      cv_folds <- groupKFold(model_df$sample_id, k = length(patients))
+      patients <- unique(model_data$sample_id)
+      n_patients <- length(patients)
       
-      ctrl <- trainControl(
+      # Create fold indices (group by patient)
+      cv_folds <- caret::groupKFold(model_data$sample_id, k = n_patients)
+      
+      # Training control
+      train_control <- caret::trainControl(
         method = "cv",
         index = cv_folds,
         classProbs = TRUE,
-        summaryFunction = multiClassSummary,
-        savePredictions = "final"
+        summaryFunction = caret::multiClassSummary,
+        savePredictions = "final",
+        verboseIter = FALSE
       )
       
-      # Train Random Forest
+      # Binary outcome control (for Reject vs. NotReject)
+      train_control_binary <- caret::trainControl(
+        method = "cv",
+        index = cv_folds,
+        classProbs = TRUE,
+        summaryFunction = caret::twoClassSummary,
+        savePredictions = "final",
+        verboseIter = FALSE
+      )
+      
+      log_message(sprintf("  Cross-validation: Leave-one-patient-out (%d folds)", n_patients))
+      
+      # ==========================================================================
+      # RANDOM FOREST - MULTICLASS
+      # ==========================================================================
+      
+      log_message("[3/5] Training Random Forest (3-class)...")
+      
       set.seed(42)
-      rf_model <- tryCatch({
-        train(
-          x = model_df[, feature_cols],
-          y = model_df$status_3mo,
+      
+      rf_multiclass <- tryCatch({
+        caret::train(
+          x = model_data[, valid_features],
+          y = model_data$status_3mo,
           method = "rf",
-          trControl = ctrl,
+          trControl = train_control,
+          tuneGrid = expand.grid(mtry = seq(2, min(6, length(valid_features)), by = 1)),
           importance = TRUE,
-          tuneGrid = expand.grid(mtry = 2:min(5, length(feature_cols)))
+          ntree = 500
         )
       }, error = function(e) {
-        message(sprintf("RF training failed: %s", e$message))
+        log_message(sprintf("  ERROR: RF multiclass failed - %s", e$message))
         NULL
       })
       
-      results <- list()
-      
-      if(!is.null(rf_model)) {
-        # Extract results
-        results$rf_model <- rf_model
-        results$rf_performance <- confusionMatrix(rf_model)
-        results$rf_importance <- varImp(rf_model)$importance %>%
-          as.data.frame() %>%
-          rownames_to_column("feature") %>%
-          arrange(desc(Overall))
+      if(!is.null(rf_multiclass)) {
+        results$rf_multiclass <- list(
+          model = rf_multiclass,
+          best_mtry = rf_multiclass$bestTune$mtry,
+          cv_accuracy = max(rf_multiclass$results$Accuracy),
+          cv_kappa = max(rf_multiclass$results$Kappa)
+        )
         
-        # ROC analysis for Reject vs. Not-Reject
-        if("Reject" %in% colnames(rf_model$pred)) {
-          results$roc_reject <- roc(
-            response = rf_model$pred$obs == "Reject",
-            predictor = rf_model$pred$Reject
-          )
-          results$auc_reject <- auc(results$roc_reject)
-          message(sprintf("AUC for Reject: %.3f", results$auc_reject))
-        }
+        # Confusion matrix from CV predictions
+        cv_preds <- rf_multiclass$pred %>%
+          dplyr::filter(mtry == rf_multiclass$bestTune$mtry)
         
-        # Save outputs
-        pred_dir <- file.path(cfg$paths$summary_dir, "PredictiveModels")
-        dir.create(pred_dir, recursive = TRUE, showWarnings = FALSE)
+        results$rf_multiclass$confusion <- caret::confusionMatrix(
+          cv_preds$pred, cv_preds$obs
+        )
         
-        saveRDS(results, file.path(pred_dir, "rf_results.rds"))
-        write.csv(results$rf_importance, file.path(pred_dir, "feature_importance.csv"), row.names = FALSE)
+        # Variable importance
+        var_imp <- caret::varImp(rf_multiclass)$importance
+        var_imp$feature <- rownames(var_imp)
+        var_imp <- var_imp %>%
+          dplyr::arrange(dplyr::desc(Overall)) %>%
+          dplyr::select(feature, dplyr::everything())
         
-        message("Predictive modeling complete!")
+        results$rf_multiclass$importance <- var_imp
+        
+        log_message(sprintf("  CV Accuracy: %.3f, Kappa: %.3f", 
+                            results$rf_multiclass$cv_accuracy,
+                            results$rf_multiclass$cv_kappa))
       }
       
-      results
+      # ==========================================================================
+      # RANDOM FOREST - BINARY (Reject vs. Not)
+      # ==========================================================================
+      
+      log_message("[4/5] Training Random Forest (Binary: Reject vs. Not)...")
+      
+      set.seed(42)
+      
+      rf_binary <- tryCatch({
+        caret::train(
+          x = model_data[, valid_features],
+          y = model_data$is_reject,
+          method = "rf",
+          trControl = train_control_binary,
+          tuneGrid = expand.grid(mtry = seq(2, min(6, length(valid_features)), by = 1)),
+          metric = "ROC",
+          importance = TRUE,
+          ntree = 500
+        )
+      }, error = function(e) {
+        log_message(sprintf("  ERROR: RF binary failed - %s", e$message))
+        NULL
+      })
+      
+      if(!is.null(rf_binary)) {
+        results$rf_binary <- list(
+          model = rf_binary,
+          best_mtry = rf_binary$bestTune$mtry,
+          cv_auc = max(rf_binary$results$ROC),
+          cv_sensitivity = rf_binary$results$Sens[which.max(rf_binary$results$ROC)],
+          cv_specificity = rf_binary$results$Spec[which.max(rf_binary$results$ROC)]
+        )
+        
+        # ROC curve from CV predictions
+        cv_preds_binary <- rf_binary$pred %>%
+          dplyr::filter(mtry == rf_binary$bestTune$mtry)
+        
+        results$rf_binary$roc <- pROC::roc(
+          response = cv_preds_binary$obs,
+          predictor = cv_preds_binary$Reject,
+          levels = c("NotReject", "Reject"),
+          direction = "<"
+        )
+        
+        results$rf_binary$auc <- pROC::auc(results$rf_binary$roc)
+        results$rf_binary$ci <- pROC::ci.auc(results$rf_binary$roc)
+        
+        log_message(sprintf("  CV AUC: %.3f (95%% CI: %.3f - %.3f)", 
+                            results$rf_binary$auc,
+                            results$rf_binary$ci[1],
+                            results$rf_binary$ci[3]))
+      }
+      
+      # ==========================================================================
+      # TIMEPOINT-SPECIFIC MODELS
+      # ==========================================================================
+      
+      log_message("[5/5] Training timepoint-specific models...")
+      
+      timepoints <- sort(unique(model_data$timepoint))
+      results$timepoint_models <- list()
+      
+      for(tp in timepoints) {
+        
+        tp_data <- model_data %>% dplyr::filter(timepoint == tp)
+        
+        if(nrow(tp_data) < 10 || length(unique(tp_data$status_3mo)) < 2) {
+          log_message(sprintf("  Timepoint %d: Insufficient data, skipping", tp))
+          next
+        }
+        
+        # Simplified CV for smaller samples
+        tp_patients <- unique(tp_data$sample_id)
+        if(length(tp_patients) >= 5) {
+          tp_folds <- caret::groupKFold(tp_data$sample_id, k = min(length(tp_patients), 10))
+        } else {
+          tp_folds <- caret::createFolds(tp_data$is_reject, k = 3)
+        }
+        
+        tp_control <- caret::trainControl(
+          method = "cv",
+          index = tp_folds,
+          classProbs = TRUE,
+          summaryFunction = caret::twoClassSummary,
+          savePredictions = "final"
+        )
+        
+        tp_model <- tryCatch({
+          caret::train(
+            x = tp_data[, valid_features],
+            y = tp_data$is_reject,
+            method = "rf",
+            trControl = tp_control,
+            tuneGrid = data.frame(mtry = max(2, floor(sqrt(length(valid_features))))),
+            metric = "ROC",
+            ntree = 200
+          )
+        }, error = function(e) NULL)
+        
+        if(!is.null(tp_model)) {
+          tp_auc <- max(tp_model$results$ROC, na.rm = TRUE)
+          results$timepoint_models[[paste0("tp_", tp)]] <- list(
+            timepoint = tp,
+            n_samples = nrow(tp_data),
+            cv_auc = tp_auc
+          )
+          log_message(sprintf("  Timepoint %d: AUC = %.3f (n=%d)", tp, tp_auc, nrow(tp_data)))
+        }
+      }
+      
+      # ==========================================================================
+      # SAVE OUTPUTS
+      # ==========================================================================
+      
+      log_message("Saving results...")
+      
+      # Save complete results object
+      saveRDS(results, file.path(pred_dir, "predictive_modeling_results.rds"))
+      
+      # Save feature importance as CSV
+      if(!is.null(results$rf_multiclass$importance)) {
+        readr::write_csv(results$rf_multiclass$importance, 
+                         file.path(pred_dir, "feature_importance.csv"))
+      }
+      
+      # Save confusion matrix
+      if(!is.null(results$rf_multiclass$confusion)) {
+        sink(file.path(pred_dir, "confusion_matrix.txt"))
+        print(results$rf_multiclass$confusion)
+        sink()
+      }
+      
+      # Create ROC plot
+      if(!is.null(results$rf_binary$roc)) {
+        pdf(file.path(pred_dir, "roc_curve.pdf"), width = 7, height = 7)
+        plot(results$rf_binary$roc, 
+             main = sprintf("ROC Curve: Reject vs. Not-Reject\nAUC = %.3f (95%% CI: %.3f - %.3f)",
+                            results$rf_binary$auc,
+                            results$rf_binary$ci[1],
+                            results$rf_binary$ci[3]),
+             col = "#C62828", lwd = 2)
+        abline(a = 0, b = 1, lty = 2, col = "gray50")
+        dev.off()
+      }
+      
+      # Create feature importance plot
+      if(!is.null(results$rf_multiclass$importance)) {
+        imp_plot_data <- results$rf_multiclass$importance %>%
+          dplyr::slice_head(n = 15) %>%
+          dplyr::mutate(feature = factor(feature, levels = rev(feature)))
+        
+        p <- ggplot2::ggplot(imp_plot_data, 
+                             ggplot2::aes(x = feature, y = Overall)) +
+          ggplot2::geom_col(fill = "#2c5282") +
+          ggplot2::coord_flip() +
+          ggplot2::labs(
+            title = "Random Forest Feature Importance",
+            subtitle = sprintf("Top 15 features (CV Accuracy: %.1f%%)", 
+                               results$rf_multiclass$cv_accuracy * 100),
+            x = NULL,
+            y = "Mean Decrease in Accuracy"
+          ) +
+          ggplot2::theme_bw(base_size = 11)
+        
+        ggplot2::ggsave(file.path(pred_dir, "feature_importance.pdf"), 
+                        p, width = 8, height = 6)
+      }
+      
+      # Summary report
+      sink(file.path(pred_dir, "modeling_summary.txt"))
+      cat("═══════════════════════════════════════════════════════\n")
+      cat("PREDICTIVE MODELING SUMMARY\n")
+      cat("═══════════════════════════════════════════════════════\n\n")
+      cat(sprintf("Dataset: %d samples, %d features\n", results$n_samples, results$n_features))
+      cat(sprintf("Cross-validation: Leave-one-patient-out (%d patients)\n\n", n_patients))
+      
+      cat("MULTICLASS CLASSIFICATION (Stable/Borderline/Reject):\n")
+      if(!is.null(results$rf_multiclass)) {
+        cat(sprintf("  Accuracy: %.3f\n", results$rf_multiclass$cv_accuracy))
+        cat(sprintf("  Kappa: %.3f\n", results$rf_multiclass$cv_kappa))
+      }
+      
+      cat("\nBINARY CLASSIFICATION (Reject vs. Not-Reject):\n")
+      if(!is.null(results$rf_binary)) {
+        cat(sprintf("  AUC: %.3f (95%% CI: %.3f - %.3f)\n", 
+                    results$rf_binary$auc,
+                    results$rf_binary$ci[1],
+                    results$rf_binary$ci[3]))
+        cat(sprintf("  Sensitivity: %.3f\n", results$rf_binary$cv_sensitivity))
+        cat(sprintf("  Specificity: %.3f\n", results$rf_binary$cv_specificity))
+      }
+      
+      cat("\nTIMEPOINT-SPECIFIC MODELS:\n")
+      for(tp_name in names(results$timepoint_models)) {
+        tp_info <- results$timepoint_models[[tp_name]]
+        cat(sprintf("  Month %d: AUC = %.3f (n=%d)\n", 
+                    tp_info$timepoint, tp_info$cv_auc, tp_info$n_samples))
+      }
+      
+      cat("\nTOP 10 FEATURES:\n")
+      if(!is.null(results$rf_multiclass$importance)) {
+        top10 <- head(results$rf_multiclass$importance, 10)
+        for(i in 1:nrow(top10)) {
+          cat(sprintf("  %2d. %s (%.2f)\n", i, top10$feature[i], top10$Overall[i]))
+        }
+      }
+      cat("\n═══════════════════════════════════════════════════════\n")
+      sink()
+      
+      log_message("═══════════════════════════════════════════════════════")
+      log_message("PREDICTIVE MODELING COMPLETE")
+      log_message(sprintf("Output directory: %s", pred_dir))
+      log_message("═══════════════════════════════════════════════════════")
+      
+      # Return for use in downstream analyses
+      list(
+        rf_performance = results$rf_multiclass$confusion,
+        rf_importance = results$rf_multiclass$importance,
+        auc_reject = results$rf_binary$auc,
+        timepoint_aucs = results$timepoint_models,
+        full_results = results
+      )
     }
     
     message("Creating robust visualizations...")
@@ -1676,9 +2793,9 @@ step02_build_stratified_networks <- function(cfg, metadata_obj, repertoire_list)
           scale_color_manual(values = c("Significant" = "red", "Not significant" = "gray50")) +
           scale_size_continuous(range = c(3, 8)) +
           labs(
-            title = "Effect Sizes: Blood vs Biopsy Tissue",
+            title = "Effect Sizes: PBMC vs Kidney Tissue",
             subtitle = "Cohen's d with significance indicators",
-            x = "Cohen's d (negative = lower in blood, positive = higher in blood)",
+            x = "Cohen's d (negative = lower in PBMC, positive = higher in PBMC)",
             y = "Network Metric",
             color = "Statistical Significance",
             size = "|Effect Size|"
@@ -2061,3 +3178,372 @@ step02_build_stratified_networks <- function(cfg, metadata_obj, repertoire_list)
     ))
   }
   
+  test_bootstrap_stability <- function(unified_df, n_boot = 500) {
+    
+    if(!"status_3mo" %in% colnames(unified_df)) {
+      return(list(error = "Missing status_3mo column"))
+    }
+    
+    # Focus on key metric
+    if(!"modularity" %in% colnames(unified_df)) {
+      return(list(error = "Missing modularity column"))
+    }
+    
+    set.seed(42)
+    
+    # Bootstrap the Reject vs. Stable difference in modularity
+    reject_vals <- unified_df$modularity[unified_df$status_3mo == "Reject"]
+    stable_vals <- unified_df$modularity[unified_df$status_3mo == "Stable"]
+    
+    reject_vals <- reject_vals[!is.na(reject_vals)]
+    stable_vals <- stable_vals[!is.na(stable_vals)]
+    
+    if(length(reject_vals) < 3 || length(stable_vals) < 3) {
+      return(list(error = "Insufficient data for bootstrap"))
+    }
+    
+    boot_diffs <- replicate(n_boot, {
+      r_samp <- sample(reject_vals, length(reject_vals), replace = TRUE)
+      s_samp <- sample(stable_vals, length(stable_vals), replace = TRUE)
+      mean(r_samp) - mean(s_samp)
+    })
+    
+    # Calculate statistics
+    observed_diff <- mean(reject_vals) - mean(stable_vals)
+    boot_ci <- quantile(boot_diffs, probs = c(0.025, 0.975))
+    boot_se <- sd(boot_diffs)
+    
+    # P-value from bootstrap null
+    p_boot <- mean(abs(boot_diffs) >= abs(observed_diff))
+    
+    list(
+      metric = "modularity",
+      comparison = "Reject vs Stable",
+      observed_difference = observed_diff,
+      bootstrap_se = boot_se,
+      ci_lower = boot_ci[1],
+      ci_upper = boot_ci[2],
+      ci_excludes_zero = boot_ci[1] > 0 | boot_ci[2] < 0,
+      bootstrap_p = p_boot,
+      n_bootstrap = n_boot,
+      interpretation = ifelse(boot_ci[1] > 0 | boot_ci[2] < 0,
+                              "Effect is stable across bootstrap samples",
+                              "Effect may be unstable - CI includes zero")
+    )
+  }
+  
+  
+  # =============================================================================
+  # INFLUENTIAL OBSERVATIONS
+  # =============================================================================
+  
+  #' Identify influential patients/observations
+  #' @param unified_df Unified dataframe
+  #' @return Tibble with influence metrics per patient
+  test_influential_observations <- function(unified_df) {
+    
+    if(!all(c("sample_id", "status_3mo", "modularity") %in% colnames(unified_df))) {
+      return(tibble::tibble(error = "Missing required columns"))
+    }
+    
+    patients <- unique(unified_df$sample_id)
+    
+    # Fit full model
+    full_model <- tryCatch(
+      lm(modularity ~ status_3mo, data = unified_df),
+      error = function(e) NULL
+    )
+    
+    if(is.null(full_model)) {
+      return(tibble::tibble(error = "Could not fit model"))
+    }
+    
+    full_coef <- coef(full_model)
+    full_r2 <- summary(full_model)$r.squared
+    
+    # Leave-one-patient-out analysis
+    influence_results <- purrr::map_dfr(patients, function(pt) {
+      
+      loo_data <- unified_df %>% dplyr::filter(sample_id != pt)
+      
+      loo_model <- tryCatch(
+        lm(modularity ~ status_3mo, data = loo_data),
+        error = function(e) NULL
+      )
+      
+      if(is.null(loo_model)) {
+        return(tibble::tibble(
+          sample_id = pt,
+          n_obs_removed = sum(unified_df$sample_id == pt),
+          dfbeta_reject = NA_real_,
+          delta_r2 = NA_real_
+        ))
+      }
+      
+      loo_coef <- coef(loo_model)
+      loo_r2 <- summary(loo_model)$r.squared
+      
+      # Calculate influence metrics
+      dfbeta_reject <- if("status_3moReject" %in% names(full_coef) & 
+                          "status_3moReject" %in% names(loo_coef)) {
+        full_coef["status_3moReject"] - loo_coef["status_3moReject"]
+      } else {
+        NA_real_
+      }
+      
+      tibble::tibble(
+        sample_id = pt,
+        n_obs_removed = sum(unified_df$sample_id == pt),
+        dfbeta_reject = dfbeta_reject,
+        delta_r2 = full_r2 - loo_r2
+      )
+    })
+    
+    # Flag influential observations
+    influence_results <- influence_results %>%
+      dplyr::mutate(
+        influential = abs(dfbeta_reject) > 2 * sd(dfbeta_reject, na.rm = TRUE) |
+          abs(delta_r2) > 2 * sd(delta_r2, na.rm = TRUE)
+      ) %>%
+      dplyr::arrange(dplyr::desc(abs(dfbeta_reject)))
+    
+    influence_results
+  }
+  
+  
+  # =============================================================================
+  # REPORT GENERATION
+  # =============================================================================
+  
+  #' Generate sensitivity analysis report
+  #' @param results List of sensitivity results
+  #' @param output_dir Output directory
+  generate_sensitivity_report <- function(results, output_dir) {
+    
+    sink(file.path(output_dir, "sensitivity_report.txt"))
+    
+    cat("═══════════════════════════════════════════════════════════════════\n")
+    cat("SENSITIVITY ANALYSIS REPORT\n")
+    cat("═══════════════════════════════════════════════════════════════════\n\n")
+    
+    # Threshold sensitivity
+    cat("1. THRESHOLD/SIZE SENSITIVITY\n")
+    cat("─────────────────────────────\n")
+    if(!is.null(results$threshold) && nrow(results$threshold) > 0) {
+      for(i in 1:nrow(results$threshold)) {
+        row <- results$threshold[i,]
+        cat(sprintf("   %s: r = %.3f (p = %.4f) - %s\n",
+                    row$metric, row$cor_with_size, row$p_value, row$interpretation))
+      }
+    } else {
+      cat("   Could not perform threshold sensitivity analysis\n")
+    }
+    
+    # Size normalization
+    cat("\n2. SIZE ADJUSTMENT EFFECTS\n")
+    cat("─────────────────────────────\n")
+    if(!is.null(results$size_effects) && is.data.frame(results$size_effects)) {
+      for(i in 1:nrow(results$size_effects)) {
+        row <- results$size_effects[i,]
+        cat(sprintf("   %s: p(unadj) = %.4f, p(adj) = %.4f - %s\n",
+                    row$metric, row$p_unadjusted, row$p_size_adjusted, row$conclusion))
+      }
+    } else {
+      cat("   Could not perform size adjustment analysis\n")
+    }
+    
+    # Bootstrap stability
+    cat("\n3. BOOTSTRAP STABILITY\n")
+    cat("─────────────────────────────\n")
+    if(!is.null(results$bootstrap) && is.list(results$bootstrap) && !"error" %in% names(results$bootstrap)) {
+      cat(sprintf("   Metric: %s\n", results$bootstrap$metric))
+      cat(sprintf("   Comparison: %s\n", results$bootstrap$comparison))
+      cat(sprintf("   Observed difference: %.4f\n", results$bootstrap$observed_difference))
+      cat(sprintf("   Bootstrap SE: %.4f\n", results$bootstrap$bootstrap_se))
+      cat(sprintf("   95%% CI: [%.4f, %.4f]\n", results$bootstrap$ci_lower, results$bootstrap$ci_upper))
+      cat(sprintf("   Conclusion: %s\n", results$bootstrap$interpretation))
+    } else {
+      cat("   Could not perform bootstrap analysis\n")
+    }
+    
+    # Influential observations
+    cat("\n4. INFLUENTIAL OBSERVATIONS\n")
+    cat("─────────────────────────────\n")
+    if(!is.null(results$influential) && is.data.frame(results$influential) && 
+       !"error" %in% colnames(results$influential)) {
+      influential_pts <- results$influential %>% dplyr::filter(influential == TRUE)
+      if(nrow(influential_pts) > 0) {
+        cat(sprintf("   %d influential patient(s) identified:\n", nrow(influential_pts)))
+        for(i in 1:nrow(influential_pts)) {
+          cat(sprintf("      - %s (dfbeta = %.4f)\n", 
+                      influential_pts$sample_id[i], influential_pts$dfbeta_reject[i]))
+        }
+        cat("   Consider re-running analyses excluding these patients\n")
+      } else {
+        cat("   No highly influential patients identified\n")
+      }
+    } else {
+      cat("   Could not perform influence analysis\n")
+    }
+    
+    cat("\n═══════════════════════════════════════════════════════════════════\n")
+    
+    sink()
+  }
+  
+  generate_overlap_summary <- function(overlap_df, output_dir) {
+    
+    # Overall statistics
+    overall_stats <- overlap_df %>%
+      dplyr::summarise(
+        n_comparisons = dplyr::n(),
+        mean_jaccard = mean(jaccard_similarity, na.rm = TRUE),
+        sd_jaccard = sd(jaccard_similarity, na.rm = TRUE),
+        median_jaccard = median(jaccard_similarity, na.rm = TRUE),
+        mean_frac_kidney_unique = mean(frac_kidney_unique, na.rm = TRUE),
+        sd_frac_kidney_unique = sd(frac_kidney_unique, na.rm = TRUE)
+      )
+    
+    # By outcome (if available)
+    if("status_3mo" %in% colnames(overlap_df)) {
+      by_outcome <- overlap_df %>%
+        dplyr::group_by(status_3mo) %>%
+        dplyr::summarise(
+          n = dplyr::n(),
+          mean_jaccard = mean(jaccard_similarity, na.rm = TRUE),
+          se_jaccard = sd(jaccard_similarity, na.rm = TRUE) / sqrt(dplyr::n()),
+          mean_frac_kidney_unique = mean(frac_kidney_unique, na.rm = TRUE),
+          se_frac_kidney_unique = sd(frac_kidney_unique, na.rm = TRUE) / sqrt(dplyr::n()),
+          .groups = "drop"
+        )
+      
+      readr::write_csv(by_outcome, file.path(output_dir, "overlap_by_outcome.csv"))
+    } else {
+      by_outcome <- NULL
+    }
+    
+    # By timepoint
+    by_timepoint <- overlap_df %>%
+      dplyr::group_by(timepoint) %>%
+      dplyr::summarise(
+        n = dplyr::n(),
+        mean_jaccard = mean(jaccard_similarity, na.rm = TRUE),
+        se_jaccard = sd(jaccard_similarity, na.rm = TRUE) / sqrt(dplyr::n()),
+        mean_frac_kidney_unique = mean(frac_kidney_unique, na.rm = TRUE),
+        .groups = "drop"
+      )
+    
+    readr::write_csv(by_timepoint, file.path(output_dir, "overlap_by_timepoint.csv"))
+    
+    # Create visualization
+    if("status_3mo" %in% colnames(overlap_df)) {
+      p <- ggplot2::ggplot(overlap_df, 
+                           ggplot2::aes(x = factor(timepoint), y = jaccard_similarity, 
+                                        color = status_3mo, group = sample_id)) +
+        ggplot2::geom_line(alpha = 0.3) +
+        ggplot2::geom_point(alpha = 0.5) +
+        ggplot2::stat_summary(ggplot2::aes(group = status_3mo), 
+                              fun = mean, geom = "line", size = 1.5) +
+        ggplot2::stat_summary(ggplot2::aes(group = status_3mo), 
+                              fun = mean, geom = "point", size = 3) +
+        ggplot2::scale_color_manual(values = c("Stable" = "#2E7D32", 
+                                               "Borderline" = "#FFA726", 
+                                               "Reject" = "#C62828")) +
+        ggplot2::labs(
+          title = "PBMC-Kidney Clone Overlap Over Time",
+          subtitle = "Individual trajectories with group means",
+          x = "Months Post-Transplant",
+          y = "Jaccard Similarity",
+          color = "3-Month Status"
+        ) +
+        ggplot2::theme_bw(base_size = 11) +
+        ggplot2::theme(legend.position = "bottom")
+      
+      ggplot2::ggsave(file.path(output_dir, "overlap_trajectories.pdf"), 
+                      p, width = 10, height = 7)
+    }
+    
+    list(
+      overall = overall_stats,
+      by_outcome = by_outcome,
+      by_timepoint = by_timepoint
+    )
+  }
+  
+  
+  #' Characterize clones shared between PBMC and kidney
+  #' @param cfg Configuration list
+  #' @param patient Patient ID
+  #' @param timepoint Timepoint
+  #' @return Tibble with properties of shared clones
+  characterize_shared_clones <- function(cfg, patient, timepoint) {
+    
+    network_dir <- file.path(cfg$paths$processed_dir, "Networks", "Stratified")
+    
+    pbmc_file <- file.path(network_dir, 
+                           sprintf("%s_tp%02d_PBMC_Network.rds", patient, timepoint))
+    kidney_file <- file.path(network_dir, 
+                             sprintf("%s_tp%02d_Kidney_Network.rds", patient, timepoint))
+    
+    if(!file.exists(pbmc_file) || !file.exists(kidney_file)) {
+      return(NULL)
+    }
+    
+    pbmc_net <- readRDS(pbmc_file)
+    kidney_net <- readRDS(kidney_file)
+    
+    # Build graphs
+    g_pbmc <- igraph::graph_from_data_frame(pbmc_net$edges, directed = FALSE)
+    g_kidney <- igraph::graph_from_data_frame(kidney_net$edges, directed = FALSE)
+    
+    # Find shared nodes
+    pbmc_nodes <- igraph::V(g_pbmc)$name
+    kidney_nodes <- igraph::V(g_kidney)$name
+    shared_nodes <- intersect(pbmc_nodes, kidney_nodes)
+    
+    if(length(shared_nodes) == 0) {
+      return(tibble::tibble())
+    }
+    
+    # Get properties in each compartment
+    purrr::map_dfr(shared_nodes, function(node) {
+      
+      pbmc_degree <- igraph::degree(g_pbmc, node)
+      kidney_degree <- igraph::degree(g_kidney, node)
+      
+      pbmc_clust <- igraph::transitivity(g_pbmc, type = "local", vids = node)
+      kidney_clust <- igraph::transitivity(g_kidney, type = "local", vids = node)
+      
+      # Check DRTC status
+      is_drtc <- FALSE
+      drtc_type <- NA_character_
+      
+      if(!is.null(pbmc_net$drtc_labels)) {
+        for(dtype in names(pbmc_net$drtc_labels)) {
+          drtc_seqs <- if(is.data.frame(pbmc_net$drtc_labels[[dtype]])) {
+            pbmc_net$drtc_labels[[dtype]]$amino_acid
+          } else {
+            pbmc_net$drtc_labels[[dtype]]
+          }
+          if(node %in% drtc_seqs) {
+            is_drtc <- TRUE
+            drtc_type <- dtype
+            break
+          }
+        }
+      }
+      
+      tibble::tibble(
+        sample_id = patient,
+        timepoint = timepoint,
+        node_id = node,
+        pbmc_degree = pbmc_degree,
+        kidney_degree = kidney_degree,
+        degree_ratio = kidney_degree / max(pbmc_degree, 1),
+        pbmc_clust_coef = pbmc_clust,
+        kidney_clust_coef = kidney_clust,
+        is_drtc = is_drtc,
+        drtc_type = drtc_type
+      )
+    })
+  }
