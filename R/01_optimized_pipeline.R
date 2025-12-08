@@ -515,14 +515,46 @@ calculate_enhanced_network_metrics <- function(network_obj,
   }
   
   # --- Basic Network Metrics ---
-  deg <- degree(g)
-  pr <- page_rank(g)$vector
-  eig <- eigen_centrality(g)$vector
-  clcoef <- transitivity(g, type = "local")
+  deg <- igraph::degree(g)
+  # Ensure degree is a simple numeric vector
+  if (is.list(deg)) deg <- unlist(deg)
+  deg <- as.numeric(deg)
+  
+  # PageRank - handle potential list returns
+  
+  pr_result <- tryCatch({
+    igraph::page_rank(g)
+  }, error = function(e) NULL)
+  
+  if (!is.null(pr_result) && !is.null(pr_result$vector)) {
+    pr <- pr_result$vector
+    if (is.list(pr)) pr <- unlist(pr)
+    pr <- as.numeric(pr)
+  } else {
+    pr <- rep(NA_real_, n_vertices)
+  }
+  
+  # Eigenvector centrality - handle potential list returns
+  eig_result <- tryCatch({
+    igraph::eigen_centrality(g)
+  }, error = function(e) NULL)
+  
+  if (!is.null(eig_result) && !is.null(eig_result$vector)) {
+    eig <- eig_result$vector
+    if (is.list(eig)) eig <- unlist(eig)
+    eig <- as.numeric(eig)
+  } else {
+    eig <- rep(NA_real_, n_vertices)
+  }
+  
+  # Local clustering coefficient
+  clcoef <- igraph::transitivity(g, type = "local")
+  if (is.list(clcoef)) clcoef <- unlist(clcoef)
+  clcoef <- as.numeric(clcoef)
   clcoef[is.nan(clcoef)] <- 0
   
   # Community detection
-  comm <- cluster_louvain(g, resolution = 1.0)
+  comm <- igraph::cluster_louvain(g, resolution = 1.0)
   
   community_churn <- tibble::tibble()
   if (!is.null(previous_network)) {
@@ -541,14 +573,26 @@ calculate_enhanced_network_metrics <- function(network_obj,
   }
   
   # Node-level metrics - use vertex_names for consistent ordering
+  # Safely extract V gene attribute (may be NULL or list)
+  v_attr <- igraph::V(g)$v
+  if (is.null(v_attr) || length(v_attr) == 0) {
+    v_attr <- rep(NA_character_, n_vertices)
+  } else if (is.list(v_attr)) {
+    v_attr <- as.character(unlist(v_attr))
+  }
+  v_attr <- as.character(v_attr)
+  if (length(v_attr) != n_vertices) {
+    v_attr <- rep(NA_character_, n_vertices)
+  }
+  
   node_metrics <- tibble::tibble(
     node_id = vertex_names,
-    degree = as.numeric(deg),           # Ensure numeric, drop names
+    degree = as.numeric(deg),
     pagerank = as.numeric(pr),
     eigen_centrality = as.numeric(eig),
     clust_coef = as.numeric(clcoef),
     community_id = as.integer(igraph::membership(comm)),
-    v = dplyr::coalesce(igraph::V(g)$v, NA_character_)
+    v = v_attr
   )
   
   # --- ENHANCED NODE METRICS ---
@@ -587,9 +631,9 @@ calculate_enhanced_network_metrics <- function(network_obj,
     
     for (drtc_type in names(drtc_labels)) {
       lbl <- drtc_labels[[drtc_type]]
-      if (is.data.frame(lbl) && all(c("v","amino_acid") %in% names(lbl)) && !all(is.na(igraph::V(g)$v))) {
+      if (is.data.frame(lbl) && all(c("v","amino_acid") %in% names(lbl)) && !all(is.na(v_attr))) {
         key_lbl <- paste(lbl$v, lbl$amino_acid, sep = ":")
-        key_vtx <- paste(igraph::V(g)$v, vertex_names, sep = ":")
+        key_vtx <- paste(v_attr, vertex_names, sep = ":")
         hit <- key_vtx %in% key_lbl
         assign(paste0("flag_", drtc_type), setNames(hit, vertex_names))
       } else {
