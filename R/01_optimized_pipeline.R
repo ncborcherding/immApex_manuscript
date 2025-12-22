@@ -1,7 +1,6 @@
 ################################################################################
 # OPTIMIZED TCR NETWORK ANALYSIS PIPELINE
 # Focus: Temporal, Tissue, Clinical, and HLA-associated network changes
-# Key addition: Integration of donor-reactive T cells (DRTCs)
 ################################################################################
 
 suppressPackageStartupMessages({
