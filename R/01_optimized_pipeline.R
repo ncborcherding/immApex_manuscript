@@ -161,7 +161,7 @@ bootstrap_graph_metrics <- function(g, B = 200, seed = 1) {
     dplyr::rename(mean = `50%`, lwr = `2.5%`, upr = `97.5%`)
 }
 
-threshold_sensitivity <- function(edgelist, weight_col = "weight", thresholds = 0:3) {
+threshold_sensitivity <- function(edgelist, weight_col = "weight", thresholds = seq(0, 0.3, by = 0.05)) {
   purrr::map_dfr(thresholds, function(th) {
     e2 <- edgelist
     if (weight_col %in% names(edgelist)) e2 <- dplyr::filter(edgelist, .data[[weight_col]] <= th)
@@ -1601,9 +1601,6 @@ step05b_sensitivity_analysis <- function(cfg, unified_df, stat_results = NULL) {
   # ==========================================================================
   
   log_message("[1/4] Testing threshold sensitivity...")
-  
-  # Note: threshold_sensitivity() function already exists in the codebase (line 165)
-  # This extends it to test statistical conclusions
   
   results$threshold <- test_threshold_sensitivity(cfg, unified_df)
   
