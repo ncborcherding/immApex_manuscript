@@ -30,171 +30,189 @@ suppressPackageStartupMessages({
   library(emmeans)
 })
 
-
-# Helper function for Cliff's delta (if effectsize package not available)
-cliff.delta <- function(x, y) {
-  nx <- length(x)
-  ny <- length(y)
-  
-  mat <- outer(x, y, FUN = function(a, b) sign(a - b))
-  delta <- sum(mat) / (nx * ny)
-  
-  return(list(estimate = delta))
+# Source modular utility functions
+utils_dir <- file.path(dirname(sys.frame(1)$ofile %||% "."), "utils")
+if(dir.exists(utils_dir)) {
+  for(util_file in c("network_helpers.R", "plot_helpers.R", "statistical_helpers.R")) {
+    util_path <- file.path(utils_dir, util_file)
+    if(file.exists(util_path)) source(util_path)
+  }
 }
 
-# Helper function for correlation test with p-values
-cor.mtest <- function(mat, conf.level = 0.95) {
-  mat <- as.matrix(mat)
-  n <- ncol(mat)
-  p.mat <- matrix(NA, n, n)
-  diag(p.mat) <- 0
-  for(i in 1:(n-1)) {
-    for(j in (i+1):n) {
-      tmp <- cor.test(mat[,i], mat[,j], method = "spearman")
-      p.mat[i,j] <- p.mat[j,i] <- tmp$p.value
+# Define helpers locally if not loaded from utils (for standalone use)
+if(!exists("safe_density")) {
+  safe_density <- function(g) if (igraph::vcount(g) > 1) igraph::edge_density(g) else 0
+}
+
+if(!exists("giant_component_fraction")) {
+  giant_component_fraction <- function(g) {
+    if (igraph::vcount(g) == 0) return(0)
+    comp <- igraph::components(g)
+    max(comp$csize) / igraph::vcount(g)
+  }
+}
+
+if(!exists("cliff.delta")) {
+  cliff.delta <- function(x, y) {
+    nx <- length(x)
+    ny <- length(y)
+    mat <- outer(x, y, FUN = function(a, b) sign(a - b))
+    delta <- sum(mat) / (nx * ny)
+    return(list(estimate = delta))
+  }
+}
+
+if(!exists("cor.mtest")) {
+  cor.mtest <- function(mat, conf.level = 0.95) {
+    mat <- as.matrix(mat)
+    n <- ncol(mat)
+    p.mat <- matrix(NA, n, n)
+    diag(p.mat) <- 0
+    for(i in 1:(n-1)) {
+      for(j in (i+1):n) {
+        tmp <- cor.test(mat[,i], mat[,j], method = "spearman")
+        p.mat[i,j] <- p.mat[j,i] <- tmp$p.value
+      }
     }
+    colnames(p.mat) <- rownames(p.mat) <- colnames(mat)
+    return(list(p = p.mat))
   }
-  colnames(p.mat) <- rownames(p.mat) <- colnames(mat)
-  return(list(p = p.mat))
 }
 
-safe_density <- function(g) if (igraph::vcount(g) > 1) igraph::edge_density(g) else 0
-
-giant_component_fraction <- function(g) {
-  if (igraph::vcount(g) == 0) return(0)
-  comp <- igraph::components(g)
-  max(comp$csize) / igraph::vcount(g)
+if(!exists("compute_assortativity")) {
+  compute_assortativity <- function(g, node_flag) {
+    if(vcount(g) == 0 || is.null(node_flag) || length(node_flag) == 0) {
+      return(NA_real_)
+    }
+    vertex_names <- V(g)$name
+    if(!is.null(names(node_flag))) {
+      node_types <- node_flag[vertex_names]
+    } else if(length(node_flag) == vcount(g)) {
+      node_types <- node_flag
+    } else {
+      return(NA_real_)
+    }
+    node_types_int <- as.integer(node_types)
+    node_types_int[is.na(node_types_int)] <- 0L
+    if(all(node_types_int == 0) || all(node_types_int == 1)) {
+      return(NA_real_)
+    }
+    tryCatch({
+      assortativity_nominal(g, types = node_types_int, directed = FALSE)
+    }, error = function(e) NA_real_)
+  }
 }
 
-#' Compute assortativity for binary node attribute
-compute_assortativity <- function(g, node_flag) {
-  if(vcount(g) == 0 || is.null(node_flag) || length(node_flag) == 0) {
-    return(NA_real_)
-  }
-  
-  vertex_names <- V(g)$name
-  if(!is.null(names(node_flag))) {
-    node_types <- node_flag[vertex_names]
-  } else if(length(node_flag) == vcount(g)) {
-    node_types <- node_flag
-  } else {
-    return(NA_real_)
-  }
-  
-  # Convert to integer (0 and 1) - igraph requires non-negative integers
-  node_types_int <- as.integer(node_types)
-  node_types_int[is.na(node_types_int)] <- 0L
-  
-  if(all(node_types_int == 0) || all(node_types_int == 1)) {
-    return(NA_real_)
-  }
-  
-  tryCatch({
-    assortativity_nominal(g, types = node_types_int, directed = FALSE)
-  }, error = function(e) NA_real_)
-}
-
-#' Create mixing matrix for node types
-mixing_matrix_df <- function(g, node_types) {
-  if(vcount(g) == 0 || ecount(g) == 0) {
-    return(tibble(from = character(), to = character(), 
-                  count = integer(), frac = numeric()))
-  }
-  
-  vertex_names <- V(g)$name
-  if(!is.null(names(node_types))) {
-    types <- node_types[vertex_names]
-  } else if(length(node_types) == vcount(g)) {
-    types <- node_types
-    names(types) <- vertex_names
-  } else {
-    return(tibble(from = character(), to = character(), 
-                  count = integer(), frac = numeric()))
-  }
-  el <- as_edgelist(g, names = TRUE)
-  from_types <- types[el[,1]]
-  to_types <- types[el[,2]]
-  
-  edge_type_pairs <- data.frame(
-    from = pmin(from_types, to_types),
-    to = pmax(from_types, to_types),
-    stringsAsFactors = FALSE
-  )
-  mixing <- edge_type_pairs %>%
-    count(from, to, name = "count") %>%
-    mutate(frac = count / sum(count))
-  
-  all_types <- unique(c(from_types, to_types))
-  all_types <- all_types[!is.na(all_types)]
-  
-  if(length(all_types) > 0) {
-    all_combos <- expand.grid(from = all_types, to = all_types, 
-                              stringsAsFactors = FALSE) %>%
-      filter(from <= to) %>%
-      as_tibble()
-    mixing <- all_combos %>%
-      left_join(mixing, by = c("from", "to")) %>%
-      mutate(count = replace_na(count, 0L), frac = replace_na(frac, 0))
-  }
-  mixing
-}
-
-bootstrap_graph_metrics <- function(g, B = 200, seed = 1) {
-  set.seed(seed)
-  if (igraph::vcount(g) == 0) return(tibble::tibble(metric = character(), mean = numeric(), lwr = numeric(), upr = numeric()))
-  vnames <- igraph::V(g)$name
-  Tm <- replicate(B, {
-    keep <- unique(sample(vnames, length(vnames), replace = TRUE))
-    gs <- igraph::induced_subgraph(g, vids = keep)
-    c(
-      density          = safe_density(gs),
-      mean_degree      = if (igraph::vcount(gs) > 0) mean(igraph::degree(gs)) else 0,
-      global_clust     = if (igraph::vcount(gs) > 2) igraph::transitivity(gs, type="global") else 0,
-      giant_comp_frac  = giant_component_fraction(gs),
-      n_components     = igraph::components(gs)$no
+if(!exists("mixing_matrix_df")) {
+  mixing_matrix_df <- function(g, node_types) {
+    if(vcount(g) == 0 || ecount(g) == 0) {
+      return(tibble(from = character(), to = character(),
+                    count = integer(), frac = numeric()))
+    }
+    vertex_names <- V(g)$name
+    if(!is.null(names(node_types))) {
+      types <- node_types[vertex_names]
+    } else if(length(node_types) == vcount(g)) {
+      types <- node_types
+      names(types) <- vertex_names
+    } else {
+      return(tibble(from = character(), to = character(),
+                    count = integer(), frac = numeric()))
+    }
+    el <- as_edgelist(g, names = TRUE)
+    from_types <- types[el[,1]]
+    to_types <- types[el[,2]]
+    edge_type_pairs <- data.frame(
+      from = pmin(from_types, to_types),
+      to = pmax(from_types, to_types),
+      stringsAsFactors = FALSE
     )
-  })
-  df <- tibble::as_tibble(t(Tm))
-  dplyr::summarise_all(df, ~stats::quantile(., probs = c(0.5, 0.025, 0.975), na.rm = TRUE)) |>
-    tidyr::pivot_longer(dplyr::everything(), names_to = c("metric",".stat"), names_sep = "_") |>
-    tidyr::pivot_wider(names_from = ".stat", values_from = value) |>
-    dplyr::rename(mean = `50%`, lwr = `2.5%`, upr = `97.5%`)
+    mixing <- edge_type_pairs %>%
+      count(from, to, name = "count") %>%
+      mutate(frac = count / sum(count))
+    all_types <- unique(c(from_types, to_types))
+    all_types <- all_types[!is.na(all_types)]
+    if(length(all_types) > 0) {
+      all_combos <- expand.grid(from = all_types, to = all_types,
+                                stringsAsFactors = FALSE) %>%
+        filter(from <= to) %>%
+        as_tibble()
+      mixing <- all_combos %>%
+        left_join(mixing, by = c("from", "to")) %>%
+        mutate(count = replace_na(count, 0L), frac = replace_na(frac, 0))
+    }
+    mixing
+  }
 }
 
-threshold_sensitivity <- function(edgelist, weight_col = "weight", thresholds = seq(0, 0.3, by = 0.05)) {
-  purrr::map_dfr(thresholds, function(th) {
-    e2 <- edgelist
-    if (weight_col %in% names(edgelist)) e2 <- dplyr::filter(edgelist, .data[[weight_col]] <= th)
-    g  <- igraph::graph_from_data_frame(e2, directed = FALSE)
-    tibble::tibble(
-      threshold = th,
-      n_nodes = igraph::vcount(g),
-      n_edges = igraph::ecount(g),
-      giant_comp_frac = giant_component_fraction(g),
-      density = safe_density(g)
-    )
-  })
+if(!exists("bootstrap_graph_metrics")) {
+  bootstrap_graph_metrics <- function(g, B = 200, seed = 1) {
+    set.seed(seed)
+    if (igraph::vcount(g) == 0) return(tibble::tibble(metric = character(), mean = numeric(), lwr = numeric(), upr = numeric()))
+    vnames <- igraph::V(g)$name
+    Tm <- replicate(B, {
+      keep <- unique(sample(vnames, length(vnames), replace = TRUE))
+      gs <- igraph::induced_subgraph(g, vids = keep)
+      c(
+        density          = safe_density(gs),
+        mean_degree      = if (igraph::vcount(gs) > 0) mean(igraph::degree(gs)) else 0,
+        global_clust     = if (igraph::vcount(gs) > 2) igraph::transitivity(gs, type="global") else 0,
+        giant_comp_frac  = giant_component_fraction(gs),
+        n_components     = igraph::components(gs)$no
+      )
+    })
+    df <- tibble::as_tibble(t(Tm))
+    dplyr::summarise_all(df, ~stats::quantile(., probs = c(0.5, 0.025, 0.975), na.rm = TRUE)) |>
+      tidyr::pivot_longer(dplyr::everything(), names_to = c("metric",".stat"), names_sep = "_") |>
+      tidyr::pivot_wider(names_from = ".stat", values_from = value) |>
+      dplyr::rename(mean = `50%`, lwr = `2.5%`, upr = `97.5%`)
+  }
+}
+
+if(!exists("threshold_sensitivity")) {
+  threshold_sensitivity <- function(edgelist, weight_col = "weight", thresholds = seq(0, 0.3, by = 0.05)) {
+    purrr::map_dfr(thresholds, function(th) {
+      e2 <- edgelist
+      if (weight_col %in% names(edgelist)) e2 <- dplyr::filter(edgelist, .data[[weight_col]] <= th)
+      g  <- igraph::graph_from_data_frame(e2, directed = FALSE)
+      tibble::tibble(
+        threshold = th,
+        n_nodes = igraph::vcount(g),
+        n_edges = igraph::ecount(g),
+        giant_comp_frac = giant_component_fraction(g),
+        density = safe_density(g)
+      )
+    })
+  }
 }
 
 # Consistent color mapping for outcomes
-.outcome_cols <- c("Stable" = "#FDE725", "Borderline" = "#21908C", "Reject" = "#440154")
+if(!exists(".outcome_cols")) {
+  .outcome_cols <- c("Stable" = "#FDE725", "Borderline" = "#21908C", "Reject" = "#440154")
+}
 
 # Helper: try to save a plot with safe defaults
-.save_plot <- function(path, p, width = 10, height = 6) {
-  dir.create(dirname(path), recursive = TRUE, showWarnings = FALSE)
-  ggsave(path, p, width = width, height = height, limitsize = FALSE)
+if(!exists(".save_plot")) {
+  .save_plot <- function(path, p, width = 10, height = 6) {
+    dir.create(dirname(path), recursive = TRUE, showWarnings = FALSE)
+    ggsave(path, p, width = width, height = height, limitsize = FALSE)
+  }
 }
 
 # Helper: check columns
-.has_cols <- function(df, cols) all(cols %in% colnames(df))
+if(!exists(".has_cols")) {
+  .has_cols <- function(df, cols) all(cols %in% colnames(df))
+}
 
 # Helper: partial effect plot from a fitted model (ggeffects)
-.plot_partial_effect <- function(model, var, title_txt) {
-  eff <- ggeffects::ggpredict(model, terms = paste0(var, " [all]"))
-  ggplot(eff, aes(x = x, y = predicted, ymin = conf.low, ymax = conf.high)) +
-    geom_ribbon(alpha = 0.2) + geom_line() +
-    labs(title = title_txt, x = var, y = "Predicted value") +
-    theme_bw(base_size = 11)
+if(!exists(".plot_partial_effect")) {
+  .plot_partial_effect <- function(model, var, title_txt) {
+    eff <- ggeffects::ggpredict(model, terms = paste0(var, " [all]"))
+    ggplot(eff, aes(x = x, y = predicted, ymin = conf.low, ymax = conf.high)) +
+      geom_ribbon(alpha = 0.2) + geom_line() +
+      labs(title = title_txt, x = var, y = "Predicted value") +
+      theme_bw(base_size = 11)
+  }
 }
 
 extract_p_values <- function(test_list, comparison_name) {
@@ -965,19 +983,50 @@ step04_build_unified_dataframe <- function(cfg, results) {
       mutate(metric_file = basename(f))
   })
   
-  # Fixing issue with status
+  # Fix status assignment using proper join instead of loop
   meta <- results$metadata$meta
-  subjects <- unique(all_graph_metrics$sample_id)
-  all_graph_metrics$status_3mo <- as.character(all_graph_metrics$status_3mo)
-  for(subject in subjects) {
-    status.idx <- meta$status[meta$sample_id == subject][1]
-    all_graph_metrics$status_3mo[all_graph_metrics$sample_id == subject] <- status.idx
+  if(!is.null(meta) && "status" %in% colnames(meta) && "sample_id" %in% colnames(meta)) {
+    # Get unique status per patient
+    patient_status <- meta %>%
+      dplyr::select(sample_id, status) %>%
+      dplyr::distinct(sample_id, .keep_all = TRUE) %>%
+      dplyr::rename(status_corrected = status)
+
+    # Join to update status_3mo
+    all_graph_metrics <- all_graph_metrics %>%
+      dplyr::left_join(patient_status, by = "sample_id") %>%
+      dplyr::mutate(
+        status_3mo = dplyr::coalesce(status_corrected, as.character(status_3mo))
+      ) %>%
+      dplyr::select(-status_corrected)
   }
-  
-  all_graph_metrics$status_3mo <- as.factor(all_graph_metrics$status_3mo)
-  
-  #Fixing HLA_cat
-  all_graph_metrics$hla_mismatch_cat <- as.factor(all_graph_metrics$hla_mismatch_num)
+
+  # Convert to ordered factor with correct levels from config
+  status_levels <- cfg$factors$status_levels
+  if(is.null(status_levels)) {
+    status_levels <- c("Stable", "Borderline", "Reject")
+  }
+  all_graph_metrics$status_3mo <- factor(all_graph_metrics$status_3mo, levels = status_levels)
+
+  # Fix HLA mismatch categories - create proper categorical groups
+  if("hla_mismatch_num" %in% colnames(all_graph_metrics)) {
+    hla_mismatch_levels <- cfg$factors$hla_mismatch_levels
+    if(is.null(hla_mismatch_levels)) {
+      hla_mismatch_levels <- c("0", "1-2", "3-4", "5-6")
+    }
+
+    all_graph_metrics <- all_graph_metrics %>%
+      dplyr::mutate(
+        hla_mismatch_cat = dplyr::case_when(
+          hla_mismatch_num == 0 ~ "0",
+          hla_mismatch_num %in% c(1, 2) ~ "1-2",
+          hla_mismatch_num %in% c(3, 4) ~ "3-4",
+          hla_mismatch_num >= 5 ~ "5-6",
+          TRUE ~ NA_character_
+        ),
+        hla_mismatch_cat = factor(hla_mismatch_cat, levels = hla_mismatch_levels)
+      )
+  }
   
   
   # Save unified dataframe
@@ -998,6 +1047,65 @@ step04_build_unified_dataframe <- function(cfg, results) {
 ################################################################################
 # Step 4B: PBMC-KIDNEY TISSUE OVERLAP ANALYSIS
 ################################################################################
+
+#' Extract node names from a network object
+#' @param network_obj Network object (list with edges and metadata)
+#' @return Character vector of node names (CDR3 sequences)
+extract_network_nodes <- function(network_obj) {
+
+  if(is.null(network_obj)) {
+    return(character(0))
+  }
+
+
+  # Handle different network object structures
+  edges <- NULL
+
+  if(is.data.frame(network_obj)) {
+    # Direct edge list
+    edges <- network_obj
+  } else if(is.list(network_obj)) {
+    # List structure with edges component
+    if("edges" %in% names(network_obj)) {
+      edges <- network_obj$edges
+    } else if("edge_list" %in% names(network_obj)) {
+      edges <- network_obj$edge_list
+    }
+  }
+
+  if(is.null(edges) || !is.data.frame(edges) || nrow(edges) == 0) {
+    return(character(0))
+  }
+
+  # Extract unique nodes from edge list
+  # Try common column name patterns
+  from_col <- NULL
+  to_col <- NULL
+
+  if(all(c("from", "to") %in% colnames(edges))) {
+    from_col <- "from"
+    to_col <- "to"
+  } else if(all(c("source", "target") %in% colnames(edges))) {
+    from_col <- "source"
+    to_col <- "target"
+  } else if(all(c("V1", "V2") %in% colnames(edges))) {
+    from_col <- "V1"
+    to_col <- "V2"
+  } else if(ncol(edges) >= 2) {
+    # Assume first two columns are from/to
+    from_col <- colnames(edges)[1]
+    to_col <- colnames(edges)[2]
+  }
+
+  if(is.null(from_col) || is.null(to_col)) {
+    return(character(0))
+  }
+
+  nodes <- unique(c(edges[[from_col]], edges[[to_col]]))
+  nodes <- nodes[!is.na(nodes)]
+
+  return(as.character(nodes))
+}
 
 #' Analyze clone overlap between PBMC and Kidney networks
 #' @param cfg Configuration list
@@ -1139,78 +1247,106 @@ step05_statistical_analysis <- function(cfg, unified_df) {
     mutate(
       tissue = factor(tissue),
       status_3mo = factor(status_3mo, levels = c("Stable", "Borderline", "Reject")),
-      timepoint_factor = factor(timepoint)
+      timepoint_factor = factor(timepoint),
+      # CRITICAL: Add log-transformed network size for controlling repertoire size
+      log_n_nodes = log10(n_nodes + 1),
+      log_n_edges = if("n_edges" %in% colnames(.)) log10(n_edges + 1) else NA_real_
     )
-  
+
   # Define metrics to analyze
-  network_metrics <- c("modularity", "density", "mean_degree", 
+  network_metrics <- c("modularity", "density", "mean_degree",
                        "global_clust_coef", "giant_comp_frac", "n_communities")
-  
+
   # Check which metrics are actually present
   available_metrics <- intersect(network_metrics, colnames(analysis_df))
-  
+
   # Check for DRTC columns
   drtc_cols <- grep("DRTC", colnames(analysis_df), value = TRUE)
-  
+
   # Check for HLA columns
   hla_cols <- grep("hla|HLA", colnames(analysis_df), value = TRUE)
-  
+
   message(sprintf("Found %d network metrics, %d DRTC columns, %d HLA columns",
                   length(available_metrics), length(drtc_cols), length(hla_cols)))
+
+  # Report repertoire size range
+  size_range <- range(analysis_df$n_nodes, na.rm = TRUE)
+  message(sprintf("Repertoire size range: %d to %d nodes (%.1fx difference)",
+                  size_range[1], size_range[2], size_range[2]/max(1, size_range[1])))
   
   # ===========================================================================
   # TEMPORAL ANALYSIS (Mixed Effects Models)
+  # Now includes log(n_nodes) to control for repertoire size differences
   # ===========================================================================
-  
+
   message("Performing temporal analysis with mixed effects models...")
-  
+  message("  (All models control for log(repertoire size))")
+
   for(metric in available_metrics) {
     tryCatch({
-      # Full model with interaction
+      # Full model with interaction + SIZE ADJUSTMENT
+      # log_n_nodes controls for the vast differences in repertoire sizes
       formula_full <- as.formula(paste0(
+        metric, " ~ timepoint * status_3mo + tissue + log_n_nodes + (1|sample_id)"
+      ))
+
+      model_full <- lmer(formula_full, data = analysis_df, REML = FALSE)
+
+      # Reduced model without interaction (still size-adjusted)
+      formula_reduced <- as.formula(paste0(
+        metric, " ~ timepoint + status_3mo + tissue + log_n_nodes + (1|sample_id)"
+      ))
+
+      model_reduced <- lmer(formula_reduced, data = analysis_df, REML = FALSE)
+
+      # Likelihood ratio test for interaction
+      lrt <- anova(model_reduced, model_full)
+
+      # Also fit unadjusted model for comparison
+      formula_unadj <- as.formula(paste0(
         metric, " ~ timepoint * status_3mo + tissue + (1|sample_id)"
       ))
-      
-      model_full <- lmer(formula_full, data = analysis_df, REML = FALSE)
-      
-      # Reduced model without interaction
-      formula_reduced <- as.formula(paste0(
-        metric, " ~ timepoint + status_3mo + tissue + (1|sample_id)"
-      ))
-      
-      model_reduced <- lmer(formula_reduced, data = analysis_df, REML = FALSE)
-      
-      # Likelihood ratio test
-      lrt <- anova(model_reduced, model_full)
-      
+      model_unadj <- tryCatch(
+        lmer(formula_unadj, data = analysis_df, REML = FALSE),
+        error = function(e) NULL
+      )
+
       # Extract fixed effects
       fixed_effects <- tidy(model_full, effects = "fixed", conf.int = TRUE)
-      
+
       # Calculate effect sizes
       eff_sizes <- tryCatch({
         standardize_parameters(model_full)
       }, error = function(e) NULL)
-      
+
       # Get marginal means
       emm <- tryCatch({
         emmeans(model_full, ~ timepoint * status_3mo)
       }, error = function(e) NULL)
-      
+
+      # Extract size effect coefficient
+      size_effect <- fixed_effects %>%
+        filter(term == "log_n_nodes") %>%
+        pull(estimate)
+
       # Store results
       results$temporal[[metric]] <- list(
         model = model_full,
+        model_unadjusted = model_unadj,
         model_reduced = model_reduced,
         lrt = lrt,
         fixed_effects = fixed_effects,
         effect_sizes = eff_sizes,
         emmeans = emm,
         anova = anova(model_full),
-        summary = summary(model_full)
+        summary = summary(model_full),
+        size_coefficient = size_effect
       )
-      
-      message(sprintf("  - %s: p(interaction) = %.4f", 
-                      metric, lrt$`Pr(>Chisq)`[2]))
-      
+
+      message(sprintf("  - %s: p(interaction) = %.4f, size_effect = %.3f",
+                      metric, lrt$`Pr(>Chisq)`[2],
+                      ifelse(length(size_effect) > 0, size_effect, NA)))
+
     }, error = function(e) {
       message(sprintf("  - %s: Model failed - %s", metric, e$message))
       results$temporal[[metric]] <- list(error = e$message)
@@ -1758,6 +1894,417 @@ test_size_normalization <- function(unified_df) {
 
 
 ################################################################################
+# STEP 07: PREDICTIVE MODELING
+# NOTE: This function was moved outside of step06 to fix a scope issue
+################################################################################
+
+step07_predictive_modeling <- function(cfg, unified_df) {
+
+  log_message("═══════════════════════════════════════════════════════")
+  log_message("PREDICTIVE MODELING")
+  log_message("═══════════════════════════════════════════════════════")
+
+  # Load required packages
+  suppressPackageStartupMessages({
+    require(caret)
+    require(randomForest)
+    require(pROC)
+  })
+
+  # Create output directory
+  pred_dir <- file.path(cfg$paths$summary_dir, "PredictiveModels")
+  dir.create(pred_dir, recursive = TRUE, showWarnings = FALSE)
+
+  # Initialize results
+  results <- list()
+
+  # ==========================================================================
+  # DATA PREPARATION
+  # ==========================================================================
+
+  log_message("[1/5] Preparing data...")
+
+  # Filter to complete cases with valid outcome
+  model_df <- unified_df %>%
+    dplyr::filter(!is.na(status_3mo), !is.na(sample_id)) %>%
+    dplyr::mutate(
+      status_3mo = factor(status_3mo, levels = c("Stable", "Borderline", "Reject")),
+      # Binary outcome for ROC analysis
+      is_reject = factor(ifelse(status_3mo == "Reject", "Reject", "NotReject"),
+                         levels = c("NotReject", "Reject"))
+    )
+
+  # Define candidate features
+  network_features <- c(
+    "modularity", "density", "mean_degree", "sd_degree",
+    "global_clust_coef", "mean_local_clust",
+    "giant_comp_frac", "n_components", "n_communities"
+  )
+
+  # Enhanced network features (from updated metrics)
+  enhanced_features <- c(
+    "mean_betweenness", "max_betweenness", "betweenness_centralization",
+    "max_kcore", "mean_kcore", "frac_in_max_core",
+    "avg_path_length", "diameter",
+    "degree_variance", "degree_cv", "degree_entropy",
+    "global_efficiency", "mean_constraint"
+  )
+
+  drtc_features <- c(
+    "CD8_DRTC_fraction", "CD4_DRTC_fraction",
+    "CD8_DRTC_connectivity", "CD4_DRTC_connectivity",
+    "assortativity_drtc", "mix_drtc_drtc"
+  )
+
+  temporal_features <- c(
+    "node_turnover", "node_retention", "edge_jaccard"
+  )
+
+  # Select features that exist in data
+  all_candidate_features <- c(network_features, enhanced_features, drtc_features, temporal_features)
+  available_features <- intersect(all_candidate_features, colnames(model_df))
+
+  log_message(sprintf("  Available features: %d / %d candidates",
+                      length(available_features), length(all_candidate_features)))
+
+  # Remove features with too many NAs (>30%)
+  na_fracs <- sapply(model_df[, available_features], function(x) mean(is.na(x)))
+  valid_features <- names(na_fracs)[na_fracs < 0.30]
+
+  log_message(sprintf("  Features after NA filter: %d", length(valid_features)))
+
+  if(length(valid_features) < 3) {
+    log_message("ERROR: Insufficient features for modeling")
+    return(list(error = "Insufficient features"))
+  }
+
+  # Prepare final modeling dataset
+  model_data <- model_df %>%
+    dplyr::select(sample_id, status_3mo, is_reject, timepoint, tissue,
+                  dplyr::all_of(valid_features)) %>%
+    tidyr::drop_na(dplyr::all_of(valid_features))
+
+  log_message(sprintf("  Final dataset: %d samples, %d features",
+                      nrow(model_data), length(valid_features)))
+
+  results$n_samples <- nrow(model_data)
+  results$n_features <- length(valid_features)
+  results$features_used <- valid_features
+
+  # ==========================================================================
+  # CROSS-VALIDATION SETUP
+  # ==========================================================================
+
+  log_message("[2/5] Setting up cross-validation...")
+
+  # Leave-one-patient-out cross-validation
+  patients <- unique(model_data$sample_id)
+  n_patients <- length(patients)
+
+  # Create fold indices (group by patient)
+  cv_folds <- caret::groupKFold(model_data$sample_id, k = n_patients)
+
+  # Training control
+  train_control <- caret::trainControl(
+    method = "cv",
+    index = cv_folds,
+    classProbs = TRUE,
+    summaryFunction = caret::multiClassSummary,
+    savePredictions = "final",
+    verboseIter = FALSE
+  )
+
+  # Binary outcome control (for Reject vs. NotReject)
+  train_control_binary <- caret::trainControl(
+    method = "cv",
+    index = cv_folds,
+    classProbs = TRUE,
+    summaryFunction = caret::twoClassSummary,
+    savePredictions = "final",
+    verboseIter = FALSE
+  )
+
+  log_message(sprintf("  Cross-validation: Leave-one-patient-out (%d folds)", n_patients))
+
+  # ==========================================================================
+  # RANDOM FOREST - MULTICLASS
+  # ==========================================================================
+
+  log_message("[3/5] Training Random Forest (3-class)...")
+
+  set.seed(42)
+
+  rf_multiclass <- tryCatch({
+    caret::train(
+      x = model_data[, valid_features],
+      y = model_data$status_3mo,
+      method = "rf",
+      trControl = train_control,
+      tuneGrid = expand.grid(mtry = seq(2, min(6, length(valid_features)), by = 1)),
+      importance = TRUE,
+      ntree = 500
+    )
+  }, error = function(e) {
+    log_message(sprintf("  ERROR: RF multiclass failed - %s", e$message))
+    NULL
+  })
+
+  if(!is.null(rf_multiclass)) {
+    results$rf_multiclass <- list(
+      model = rf_multiclass,
+      best_mtry = rf_multiclass$bestTune$mtry,
+      cv_accuracy = max(rf_multiclass$results$Accuracy),
+      cv_kappa = max(rf_multiclass$results$Kappa)
+    )
+
+    # Confusion matrix from CV predictions
+    cv_preds <- rf_multiclass$pred %>%
+      dplyr::filter(mtry == rf_multiclass$bestTune$mtry)
+
+    results$rf_multiclass$confusion <- caret::confusionMatrix(
+      cv_preds$pred, cv_preds$obs
+    )
+
+    # Variable importance
+    var_imp <- caret::varImp(rf_multiclass)$importance
+    var_imp$feature <- rownames(var_imp)
+    var_imp <- var_imp %>%
+      dplyr::arrange(dplyr::desc(Overall)) %>%
+      dplyr::select(feature, dplyr::everything())
+
+    results$rf_multiclass$importance <- var_imp
+
+    log_message(sprintf("  CV Accuracy: %.3f, Kappa: %.3f",
+                        results$rf_multiclass$cv_accuracy,
+                        results$rf_multiclass$cv_kappa))
+  }
+
+  # ==========================================================================
+  # RANDOM FOREST - BINARY (Reject vs. Not)
+  # ==========================================================================
+
+  log_message("[4/5] Training Random Forest (Binary: Reject vs. Not)...")
+
+  set.seed(42)
+
+  rf_binary <- tryCatch({
+    caret::train(
+      x = model_data[, valid_features],
+      y = model_data$is_reject,
+      method = "rf",
+      trControl = train_control_binary,
+      tuneGrid = expand.grid(mtry = seq(2, min(6, length(valid_features)), by = 1)),
+      metric = "ROC",
+      importance = TRUE,
+      ntree = 500
+    )
+  }, error = function(e) {
+    log_message(sprintf("  ERROR: RF binary failed - %s", e$message))
+    NULL
+  })
+
+  if(!is.null(rf_binary)) {
+    results$rf_binary <- list(
+      model = rf_binary,
+      best_mtry = rf_binary$bestTune$mtry,
+      cv_auc = max(rf_binary$results$ROC),
+      cv_sensitivity = rf_binary$results$Sens[which.max(rf_binary$results$ROC)],
+      cv_specificity = rf_binary$results$Spec[which.max(rf_binary$results$ROC)]
+    )
+
+    # ROC curve from CV predictions
+    cv_preds_binary <- rf_binary$pred %>%
+      dplyr::filter(mtry == rf_binary$bestTune$mtry)
+
+    results$rf_binary$roc <- pROC::roc(
+      response = cv_preds_binary$obs,
+      predictor = cv_preds_binary$Reject,
+      levels = c("NotReject", "Reject"),
+      direction = "<"
+    )
+
+    results$rf_binary$auc <- pROC::auc(results$rf_binary$roc)
+    results$rf_binary$ci <- pROC::ci.auc(results$rf_binary$roc)
+
+    log_message(sprintf("  CV AUC: %.3f (95%% CI: %.3f - %.3f)",
+                        results$rf_binary$auc,
+                        results$rf_binary$ci[1],
+                        results$rf_binary$ci[3]))
+  }
+
+  # ==========================================================================
+  # TIMEPOINT-SPECIFIC MODELS
+  # ==========================================================================
+
+  log_message("[5/5] Training timepoint-specific models...")
+
+  timepoints <- sort(unique(model_data$timepoint))
+  results$timepoint_models <- list()
+
+  for(tp in timepoints) {
+
+    tp_data <- model_data %>% dplyr::filter(timepoint == tp)
+
+    if(nrow(tp_data) < 10 || length(unique(tp_data$status_3mo)) < 2) {
+      log_message(sprintf("  Timepoint %d: Insufficient data, skipping", tp))
+      next
+    }
+
+    # Simplified CV for smaller samples
+    tp_patients <- unique(tp_data$sample_id)
+    if(length(tp_patients) >= 5) {
+      tp_folds <- caret::groupKFold(tp_data$sample_id, k = min(length(tp_patients), 10))
+    } else {
+      tp_folds <- caret::createFolds(tp_data$is_reject, k = 3)
+    }
+
+    tp_control <- caret::trainControl(
+      method = "cv",
+      index = tp_folds,
+      classProbs = TRUE,
+      summaryFunction = caret::twoClassSummary,
+      savePredictions = "final"
+    )
+
+    tp_model <- tryCatch({
+      caret::train(
+        x = tp_data[, valid_features],
+        y = tp_data$is_reject,
+        method = "rf",
+        trControl = tp_control,
+        tuneGrid = data.frame(mtry = max(2, floor(sqrt(length(valid_features))))),
+        metric = "ROC",
+        ntree = 200
+      )
+    }, error = function(e) NULL)
+
+    if(!is.null(tp_model)) {
+      tp_auc <- max(tp_model$results$ROC, na.rm = TRUE)
+      results$timepoint_models[[paste0("tp_", tp)]] <- list(
+        timepoint = tp,
+        n_samples = nrow(tp_data),
+        cv_auc = tp_auc
+      )
+      log_message(sprintf("  Timepoint %d: AUC = %.3f (n=%d)", tp, tp_auc, nrow(tp_data)))
+    }
+  }
+
+  # ==========================================================================
+  # SAVE OUTPUTS
+  # ==========================================================================
+
+  log_message("Saving results...")
+
+  # Save complete results object
+  saveRDS(results, file.path(pred_dir, "predictive_modeling_results.rds"))
+
+  # Save feature importance as CSV
+  if(!is.null(results$rf_multiclass$importance)) {
+    readr::write_csv(results$rf_multiclass$importance,
+                     file.path(pred_dir, "feature_importance.csv"))
+  }
+
+  # Save confusion matrix
+  if(!is.null(results$rf_multiclass$confusion)) {
+    sink(file.path(pred_dir, "confusion_matrix.txt"))
+    print(results$rf_multiclass$confusion)
+    sink()
+  }
+
+  # Create ROC plot
+  if(!is.null(results$rf_binary$roc)) {
+    pdf(file.path(pred_dir, "roc_curve.pdf"), width = 7, height = 7)
+    plot(results$rf_binary$roc,
+         main = sprintf("ROC Curve: Reject vs. Not-Reject\nAUC = %.3f (95%% CI: %.3f - %.3f)",
+                        results$rf_binary$auc,
+                        results$rf_binary$ci[1],
+                        results$rf_binary$ci[3]),
+         col = "#C62828", lwd = 2)
+    abline(a = 0, b = 1, lty = 2, col = "gray50")
+    dev.off()
+  }
+
+  # Create feature importance plot
+  if(!is.null(results$rf_multiclass$importance)) {
+    imp_plot_data <- results$rf_multiclass$importance %>%
+      dplyr::slice_head(n = 15) %>%
+      dplyr::mutate(feature = factor(feature, levels = rev(feature)))
+
+    p <- ggplot2::ggplot(imp_plot_data,
+                         ggplot2::aes(x = feature, y = Overall)) +
+      ggplot2::geom_col(fill = "#2c5282") +
+      ggplot2::coord_flip() +
+      ggplot2::labs(
+        title = "Random Forest Feature Importance",
+        subtitle = sprintf("Top 15 features (CV Accuracy: %.1f%%)",
+                           results$rf_multiclass$cv_accuracy * 100),
+        x = NULL,
+        y = "Mean Decrease in Accuracy"
+      ) +
+      ggplot2::theme_bw(base_size = 11)
+
+    ggplot2::ggsave(file.path(pred_dir, "feature_importance.pdf"),
+                    p, width = 8, height = 6)
+  }
+
+  # Summary report
+  sink(file.path(pred_dir, "modeling_summary.txt"))
+  cat("═══════════════════════════════════════════════════════\n")
+  cat("PREDICTIVE MODELING SUMMARY\n")
+  cat("═══════════════════════════════════════════════════════\n\n")
+  cat(sprintf("Dataset: %d samples, %d features\n", results$n_samples, results$n_features))
+  cat(sprintf("Cross-validation: Leave-one-patient-out (%d patients)\n\n", n_patients))
+
+  cat("MULTICLASS CLASSIFICATION (Stable/Borderline/Reject):\n")
+  if(!is.null(results$rf_multiclass)) {
+    cat(sprintf("  Accuracy: %.3f\n", results$rf_multiclass$cv_accuracy))
+    cat(sprintf("  Kappa: %.3f\n", results$rf_multiclass$cv_kappa))
+  }
+
+  cat("\nBINARY CLASSIFICATION (Reject vs. Not-Reject):\n")
+  if(!is.null(results$rf_binary)) {
+    cat(sprintf("  AUC: %.3f (95%% CI: %.3f - %.3f)\n",
+                results$rf_binary$auc,
+                results$rf_binary$ci[1],
+                results$rf_binary$ci[3]))
+    cat(sprintf("  Sensitivity: %.3f\n", results$rf_binary$cv_sensitivity))
+    cat(sprintf("  Specificity: %.3f\n", results$rf_binary$cv_specificity))
+  }
+
+  cat("\nTIMEPOINT-SPECIFIC MODELS:\n")
+  for(tp_name in names(results$timepoint_models)) {
+    tp_info <- results$timepoint_models[[tp_name]]
+    cat(sprintf("  Month %d: AUC = %.3f (n=%d)\n",
+                tp_info$timepoint, tp_info$cv_auc, tp_info$n_samples))
+  }
+
+  cat("\nTOP 10 FEATURES:\n")
+  if(!is.null(results$rf_multiclass$importance)) {
+    top10 <- head(results$rf_multiclass$importance, 10)
+    for(i in 1:nrow(top10)) {
+      cat(sprintf("  %2d. %s (%.2f)\n", i, top10$feature[i], top10$Overall[i]))
+    }
+  }
+  cat("\n═══════════════════════════════════════════════════════\n")
+  sink()
+
+  log_message("═══════════════════════════════════════════════════════")
+  log_message("PREDICTIVE MODELING COMPLETE")
+  log_message(sprintf("Output directory: %s", pred_dir))
+  log_message("═══════════════════════════════════════════════════════")
+
+  # Return for use in downstream analyses
+  list(
+    rf_performance = results$rf_multiclass$confusion,
+    rf_importance = results$rf_multiclass$importance,
+    auc_reject = results$rf_binary$auc,
+    timepoint_aucs = results$timepoint_models,
+    full_results = results
+  )
+}
+
+
+################################################################################
 # STEP 06: COMPREHENSIVE VISUALIZATIONS
 ################################################################################
 
@@ -1816,416 +2363,7 @@ step06_robust_visualization <- function(
   # Check for special columns
   drtc_cols <- grep("DRTC", colnames(plot_df), value = TRUE)
   hla_available <- "hla_mismatch_num" %in% colnames(plot_df)
-  
-  ################################################################################
-  # STEP 7: PREDICTIVE MODELING
-  ################################################################################
-  
-  step07_predictive_modeling <- function(cfg, unified_df) {
-    
-    log_message("═══════════════════════════════════════════════════════")
-    log_message("PREDICTIVE MODELING")
-    log_message("═══════════════════════════════════════════════════════")
-    
-    # Load required packages
-    suppressPackageStartupMessages({
-      require(caret)
-      require(randomForest)
-      require(pROC)
-    })
-    
-    # Create output directory
-    pred_dir <- file.path(cfg$paths$summary_dir, "PredictiveModels")
-    dir.create(pred_dir, recursive = TRUE, showWarnings = FALSE)
-    
-    # Initialize results
-    results <- list()
-    
-    # ==========================================================================
-    # DATA PREPARATION
-    # ==========================================================================
-    
-    log_message("[1/5] Preparing data...")
-    
-    # Filter to complete cases with valid outcome
-    model_df <- unified_df %>%
-      dplyr::filter(!is.na(status_3mo), !is.na(sample_id)) %>%
-      dplyr::mutate(
-        status_3mo = factor(status_3mo, levels = c("Stable", "Borderline", "Reject")),
-        # Binary outcome for ROC analysis
-        is_reject = factor(ifelse(status_3mo == "Reject", "Reject", "NotReject"),
-                           levels = c("NotReject", "Reject"))
-      )
-    
-    # Define candidate features
-    network_features <- c(
-      "modularity", "density", "mean_degree", "sd_degree",
-      "global_clust_coef", "mean_local_clust",
-      "giant_comp_frac", "n_components", "n_communities"
-    )
-    
-    # Enhanced network features (from updated metrics)
-    enhanced_features <- c(
-      "mean_betweenness", "max_betweenness", "betweenness_centralization",
-      "max_kcore", "mean_kcore", "frac_in_max_core",
-      "avg_path_length", "diameter",
-      "degree_variance", "degree_cv", "degree_entropy",
-      "global_efficiency", "mean_constraint"
-    )
-    
-    drtc_features <- c(
-      "CD8_DRTC_fraction", "CD4_DRTC_fraction",
-      "CD8_DRTC_connectivity", "CD4_DRTC_connectivity",
-      "assortativity_drtc", "mix_drtc_drtc"
-    )
-    
-    temporal_features <- c(
-      "node_turnover", "node_retention", "edge_jaccard"
-    )
-    
-    # Select features that exist in data
-    all_candidate_features <- c(network_features, enhanced_features, drtc_features, temporal_features)
-    available_features <- intersect(all_candidate_features, colnames(model_df))
-    
-    log_message(sprintf("  Available features: %d / %d candidates", 
-                        length(available_features), length(all_candidate_features)))
-    
-    # Remove features with too many NAs (>30%)
-    na_fracs <- sapply(model_df[, available_features], function(x) mean(is.na(x)))
-    valid_features <- names(na_fracs)[na_fracs < 0.30]
-    
-    log_message(sprintf("  Features after NA filter: %d", length(valid_features)))
-    
-    if(length(valid_features) < 3) {
-      log_message("ERROR: Insufficient features for modeling")
-      return(list(error = "Insufficient features"))
-    }
-    
-    # Prepare final modeling dataset
-    model_data <- model_df %>%
-      dplyr::select(sample_id, status_3mo, is_reject, timepoint, tissue, 
-                    dplyr::all_of(valid_features)) %>%
-      tidyr::drop_na(dplyr::all_of(valid_features))
-    
-    log_message(sprintf("  Final dataset: %d samples, %d features", 
-                        nrow(model_data), length(valid_features)))
-    
-    results$n_samples <- nrow(model_data)
-    results$n_features <- length(valid_features)
-    results$features_used <- valid_features
-    
-    # ==========================================================================
-    # CROSS-VALIDATION SETUP
-    # ==========================================================================
-    
-    log_message("[2/5] Setting up cross-validation...")
-    
-    # Leave-one-patient-out cross-validation
-    patients <- unique(model_data$sample_id)
-    n_patients <- length(patients)
-    
-    # Create fold indices (group by patient)
-    cv_folds <- caret::groupKFold(model_data$sample_id, k = n_patients)
-    
-    # Training control
-    train_control <- caret::trainControl(
-      method = "cv",
-      index = cv_folds,
-      classProbs = TRUE,
-      summaryFunction = caret::multiClassSummary,
-      savePredictions = "final",
-      verboseIter = FALSE
-    )
-    
-    # Binary outcome control (for Reject vs. NotReject)
-    train_control_binary <- caret::trainControl(
-      method = "cv",
-      index = cv_folds,
-      classProbs = TRUE,
-      summaryFunction = caret::twoClassSummary,
-      savePredictions = "final",
-      verboseIter = FALSE
-    )
-    
-    log_message(sprintf("  Cross-validation: Leave-one-patient-out (%d folds)", n_patients))
-    
-    # ==========================================================================
-    # RANDOM FOREST - MULTICLASS
-    # ==========================================================================
-    
-    log_message("[3/5] Training Random Forest (3-class)...")
-    
-    set.seed(42)
-    
-    rf_multiclass <- tryCatch({
-      caret::train(
-        x = model_data[, valid_features],
-        y = model_data$status_3mo,
-        method = "rf",
-        trControl = train_control,
-        tuneGrid = expand.grid(mtry = seq(2, min(6, length(valid_features)), by = 1)),
-        importance = TRUE,
-        ntree = 500
-      )
-    }, error = function(e) {
-      log_message(sprintf("  ERROR: RF multiclass failed - %s", e$message))
-      NULL
-    })
-    
-    if(!is.null(rf_multiclass)) {
-      results$rf_multiclass <- list(
-        model = rf_multiclass,
-        best_mtry = rf_multiclass$bestTune$mtry,
-        cv_accuracy = max(rf_multiclass$results$Accuracy),
-        cv_kappa = max(rf_multiclass$results$Kappa)
-      )
-      
-      # Confusion matrix from CV predictions
-      cv_preds <- rf_multiclass$pred %>%
-        dplyr::filter(mtry == rf_multiclass$bestTune$mtry)
-      
-      results$rf_multiclass$confusion <- caret::confusionMatrix(
-        cv_preds$pred, cv_preds$obs
-      )
-      
-      # Variable importance
-      var_imp <- caret::varImp(rf_multiclass)$importance
-      var_imp$feature <- rownames(var_imp)
-      var_imp <- var_imp %>%
-        dplyr::arrange(dplyr::desc(Overall)) %>%
-        dplyr::select(feature, dplyr::everything())
-      
-      results$rf_multiclass$importance <- var_imp
-      
-      log_message(sprintf("  CV Accuracy: %.3f, Kappa: %.3f", 
-                          results$rf_multiclass$cv_accuracy,
-                          results$rf_multiclass$cv_kappa))
-    }
-    
-    # ==========================================================================
-    # RANDOM FOREST - BINARY (Reject vs. Not)
-    # ==========================================================================
-    
-    log_message("[4/5] Training Random Forest (Binary: Reject vs. Not)...")
-    
-    set.seed(42)
-    
-    rf_binary <- tryCatch({
-      caret::train(
-        x = model_data[, valid_features],
-        y = model_data$is_reject,
-        method = "rf",
-        trControl = train_control_binary,
-        tuneGrid = expand.grid(mtry = seq(2, min(6, length(valid_features)), by = 1)),
-        metric = "ROC",
-        importance = TRUE,
-        ntree = 500
-      )
-    }, error = function(e) {
-      log_message(sprintf("  ERROR: RF binary failed - %s", e$message))
-      NULL
-    })
-    
-    if(!is.null(rf_binary)) {
-      results$rf_binary <- list(
-        model = rf_binary,
-        best_mtry = rf_binary$bestTune$mtry,
-        cv_auc = max(rf_binary$results$ROC),
-        cv_sensitivity = rf_binary$results$Sens[which.max(rf_binary$results$ROC)],
-        cv_specificity = rf_binary$results$Spec[which.max(rf_binary$results$ROC)]
-      )
-      
-      # ROC curve from CV predictions
-      cv_preds_binary <- rf_binary$pred %>%
-        dplyr::filter(mtry == rf_binary$bestTune$mtry)
-      
-      results$rf_binary$roc <- pROC::roc(
-        response = cv_preds_binary$obs,
-        predictor = cv_preds_binary$Reject,
-        levels = c("NotReject", "Reject"),
-        direction = "<"
-      )
-      
-      results$rf_binary$auc <- pROC::auc(results$rf_binary$roc)
-      results$rf_binary$ci <- pROC::ci.auc(results$rf_binary$roc)
-      
-      log_message(sprintf("  CV AUC: %.3f (95%% CI: %.3f - %.3f)", 
-                          results$rf_binary$auc,
-                          results$rf_binary$ci[1],
-                          results$rf_binary$ci[3]))
-    }
-    
-    # ==========================================================================
-    # TIMEPOINT-SPECIFIC MODELS
-    # ==========================================================================
-    
-    log_message("[5/5] Training timepoint-specific models...")
-    
-    timepoints <- sort(unique(model_data$timepoint))
-    results$timepoint_models <- list()
-    
-    for(tp in timepoints) {
-      
-      tp_data <- model_data %>% dplyr::filter(timepoint == tp)
-      
-      if(nrow(tp_data) < 10 || length(unique(tp_data$status_3mo)) < 2) {
-        log_message(sprintf("  Timepoint %d: Insufficient data, skipping", tp))
-        next
-      }
-      
-      # Simplified CV for smaller samples
-      tp_patients <- unique(tp_data$sample_id)
-      if(length(tp_patients) >= 5) {
-        tp_folds <- caret::groupKFold(tp_data$sample_id, k = min(length(tp_patients), 10))
-      } else {
-        tp_folds <- caret::createFolds(tp_data$is_reject, k = 3)
-      }
-      
-      tp_control <- caret::trainControl(
-        method = "cv",
-        index = tp_folds,
-        classProbs = TRUE,
-        summaryFunction = caret::twoClassSummary,
-        savePredictions = "final"
-      )
-      
-      tp_model <- tryCatch({
-        caret::train(
-          x = tp_data[, valid_features],
-          y = tp_data$is_reject,
-          method = "rf",
-          trControl = tp_control,
-          tuneGrid = data.frame(mtry = max(2, floor(sqrt(length(valid_features))))),
-          metric = "ROC",
-          ntree = 200
-        )
-      }, error = function(e) NULL)
-      
-      if(!is.null(tp_model)) {
-        tp_auc <- max(tp_model$results$ROC, na.rm = TRUE)
-        results$timepoint_models[[paste0("tp_", tp)]] <- list(
-          timepoint = tp,
-          n_samples = nrow(tp_data),
-          cv_auc = tp_auc
-        )
-        log_message(sprintf("  Timepoint %d: AUC = %.3f (n=%d)", tp, tp_auc, nrow(tp_data)))
-      }
-    }
-    
-    # ==========================================================================
-    # SAVE OUTPUTS
-    # ==========================================================================
-    
-    log_message("Saving results...")
-    
-    # Save complete results object
-    saveRDS(results, file.path(pred_dir, "predictive_modeling_results.rds"))
-    
-    # Save feature importance as CSV
-    if(!is.null(results$rf_multiclass$importance)) {
-      readr::write_csv(results$rf_multiclass$importance, 
-                       file.path(pred_dir, "feature_importance.csv"))
-    }
-    
-    # Save confusion matrix
-    if(!is.null(results$rf_multiclass$confusion)) {
-      sink(file.path(pred_dir, "confusion_matrix.txt"))
-      print(results$rf_multiclass$confusion)
-      sink()
-    }
-    
-    # Create ROC plot
-    if(!is.null(results$rf_binary$roc)) {
-      pdf(file.path(pred_dir, "roc_curve.pdf"), width = 7, height = 7)
-      plot(results$rf_binary$roc, 
-           main = sprintf("ROC Curve: Reject vs. Not-Reject\nAUC = %.3f (95%% CI: %.3f - %.3f)",
-                          results$rf_binary$auc,
-                          results$rf_binary$ci[1],
-                          results$rf_binary$ci[3]),
-           col = "#C62828", lwd = 2)
-      abline(a = 0, b = 1, lty = 2, col = "gray50")
-      dev.off()
-    }
-    
-    # Create feature importance plot
-    if(!is.null(results$rf_multiclass$importance)) {
-      imp_plot_data <- results$rf_multiclass$importance %>%
-        dplyr::slice_head(n = 15) %>%
-        dplyr::mutate(feature = factor(feature, levels = rev(feature)))
-      
-      p <- ggplot2::ggplot(imp_plot_data, 
-                           ggplot2::aes(x = feature, y = Overall)) +
-        ggplot2::geom_col(fill = "#2c5282") +
-        ggplot2::coord_flip() +
-        ggplot2::labs(
-          title = "Random Forest Feature Importance",
-          subtitle = sprintf("Top 15 features (CV Accuracy: %.1f%%)", 
-                             results$rf_multiclass$cv_accuracy * 100),
-          x = NULL,
-          y = "Mean Decrease in Accuracy"
-        ) +
-        ggplot2::theme_bw(base_size = 11)
-      
-      ggplot2::ggsave(file.path(pred_dir, "feature_importance.pdf"), 
-                      p, width = 8, height = 6)
-    }
-    
-    # Summary report
-    sink(file.path(pred_dir, "modeling_summary.txt"))
-    cat("═══════════════════════════════════════════════════════\n")
-    cat("PREDICTIVE MODELING SUMMARY\n")
-    cat("═══════════════════════════════════════════════════════\n\n")
-    cat(sprintf("Dataset: %d samples, %d features\n", results$n_samples, results$n_features))
-    cat(sprintf("Cross-validation: Leave-one-patient-out (%d patients)\n\n", n_patients))
-    
-    cat("MULTICLASS CLASSIFICATION (Stable/Borderline/Reject):\n")
-    if(!is.null(results$rf_multiclass)) {
-      cat(sprintf("  Accuracy: %.3f\n", results$rf_multiclass$cv_accuracy))
-      cat(sprintf("  Kappa: %.3f\n", results$rf_multiclass$cv_kappa))
-    }
-    
-    cat("\nBINARY CLASSIFICATION (Reject vs. Not-Reject):\n")
-    if(!is.null(results$rf_binary)) {
-      cat(sprintf("  AUC: %.3f (95%% CI: %.3f - %.3f)\n", 
-                  results$rf_binary$auc,
-                  results$rf_binary$ci[1],
-                  results$rf_binary$ci[3]))
-      cat(sprintf("  Sensitivity: %.3f\n", results$rf_binary$cv_sensitivity))
-      cat(sprintf("  Specificity: %.3f\n", results$rf_binary$cv_specificity))
-    }
-    
-    cat("\nTIMEPOINT-SPECIFIC MODELS:\n")
-    for(tp_name in names(results$timepoint_models)) {
-      tp_info <- results$timepoint_models[[tp_name]]
-      cat(sprintf("  Month %d: AUC = %.3f (n=%d)\n", 
-                  tp_info$timepoint, tp_info$cv_auc, tp_info$n_samples))
-    }
-    
-    cat("\nTOP 10 FEATURES:\n")
-    if(!is.null(results$rf_multiclass$importance)) {
-      top10 <- head(results$rf_multiclass$importance, 10)
-      for(i in 1:nrow(top10)) {
-        cat(sprintf("  %2d. %s (%.2f)\n", i, top10$feature[i], top10$Overall[i]))
-      }
-    }
-    cat("\n═══════════════════════════════════════════════════════\n")
-    sink()
-    
-    log_message("═══════════════════════════════════════════════════════")
-    log_message("PREDICTIVE MODELING COMPLETE")
-    log_message(sprintf("Output directory: %s", pred_dir))
-    log_message("═══════════════════════════════════════════════════════")
-    
-    # Return for use in downstream analyses
-    list(
-      rf_performance = results$rf_multiclass$confusion,
-      rf_importance = results$rf_multiclass$importance,
-      auc_reject = results$rf_binary$auc,
-      timepoint_aucs = results$timepoint_models,
-      full_results = results
-    )
-  }
-  
+
   message("Creating robust visualizations...")
   message(sprintf("Available: %d metrics, %d DRTC columns, HLA: %s",
                   length(available_metrics), length(drtc_cols), hla_available))

@@ -9,7 +9,18 @@
 # Source all analysis scripts
 source("R/00_streamlined_import.R")      # Import & preprocessing
 source("R/01_optimized_pipeline.R")      # Network analysis + enhancements
-source("R/02_hla_specific_analysis.R") # HLA-specific tests (optional)
+source("R/02_hla_specific_analysis.R")   # HLA-specific tests
+source("R/04_clinical_monitoring.R")     # Clinical monitoring analyses
+source("R/05_biological_analyses.R")     # Biological analyses
+source("R/06_network_visualization.R")   # Publication network figures
+source("R/07_size_diagnostic_figures.R") # Size normalization diagnostics
+
+# Source utility functions
+for(util_file in c("parallel_utils.R", "size_normalization.R",
+                    "network_helpers.R", "statistical_helpers.R")) {
+  util_path <- file.path("R/utils", util_file)
+  if(file.exists(util_path)) source(util_path)
+}
 
 suppressPackageStartupMessages({
   library(tidyverse)
@@ -169,7 +180,7 @@ run_complete_analysis <- function(config_path = "config/config.yml",
   
   # ========== STEP 8: HLA-Specific Analysis ==========
   if(steps_to_run == "all" || "hla" %in% steps_to_run) {
-    log_message("\n[STEP 8/8] Running HLA-specific analysis...")
+    log_message("\n[STEP 8/11] Running HLA-specific analysis...")
     results$hla_analysis <- tryCatch({
       run_hla_specific_analysis(cfg, results$unified_df)
     }, error = function(e) {
@@ -177,10 +188,60 @@ run_complete_analysis <- function(config_path = "config/config.yml",
       NULL
     })
   }
-  
-  # ========== Generate Final Report ==========
+
+  # ========== STEP 9: Clinical Monitoring Analysis ==========
+  if(steps_to_run == "all" || "clinical" %in% steps_to_run) {
+    log_message("\n[STEP 9/11] Running clinical monitoring analysis...")
+    results$clinical_monitoring <- tryCatch({
+      run_clinical_monitoring_analysis(
+        results$unified_df,
+        results$tissue_overlap,
+        cfg
+      )
+    }, error = function(e) {
+      log_message(sprintf("  Clinical monitoring analysis skipped: %s", e$message))
+      NULL
+    })
+  }
+
+  # ========== STEP 10: Biological Analyses ==========
+  if(steps_to_run == "all" || "biology" %in% steps_to_run) {
+    log_message("\n[STEP 10/11] Running biological analyses...")
+
+    # Load node metrics if available
+    node_metrics_path <- file.path(cfg$paths$processed_dir, "Metrics", "node_level_metrics.rds")
+    node_metrics <- if(file.exists(node_metrics_path)) {
+      readRDS(node_metrics_path)
+    } else {
+      NULL
+    }
+
+    # Load HLA data if available
+    hla_data <- tryCatch({
+      if(!is.null(cfg$paths$supplemental_xlsx) && file.exists(cfg$paths$supplemental_xlsx)) {
+        readxl::read_xlsx(cfg$paths$supplemental_xlsx)
+      } else {
+        NULL
+      }
+    }, error = function(e) NULL)
+
+    results$biological <- tryCatch({
+      run_biological_analyses(
+        node_metrics = node_metrics,
+        unified_df = results$unified_df,
+        hla_data = hla_data,
+        repertoire_diversity = NULL,
+        cfg = cfg
+      )
+    }, error = function(e) {
+      log_message(sprintf("  Biological analyses skipped: %s", e$message))
+      NULL
+    })
+  }
+
+  # ========== STEP 11: Generate Final Report ==========
   if(steps_to_run == "all" || "report" %in% steps_to_run) {
-    log_message("\n[FINAL] Generating comprehensive summary report...")
+    log_message("\n[STEP 11/11] Generating comprehensive summary report...")
     tryCatch({
       generate_final_report(cfg, results)
     }, error = function(e) {
@@ -203,12 +264,19 @@ run_complete_analysis <- function(config_path = "config/config.yml",
 
 #' Run specific analysis steps
 #' @param config_path Path to config.yml
-#' @param steps Vector of step names: "import", "qc", "networks", "quantify", 
-#'              "unify", "overlap", "statistics", "sensitivity", "visualize", 
-#'              "predict", "hla", "report"
-run_selected_steps <- function(config_path = "config/config.yml", 
+#' @param steps Vector of step names: "import", "qc", "networks", "quantify",
+#'              "unify", "overlap", "statistics", "sensitivity", "visualize",
+#'              "predict", "hla", "clinical", "biology", "report"
+run_selected_steps <- function(config_path = "config/config.yml",
                                steps = c("statistics", "visualize")) {
   run_complete_analysis(config_path, steps_to_run = steps)
+}
+
+#' Run new clinical and biological analyses only
+#' @param config_path Path to config.yml
+run_extended_analyses <- function(config_path = "config/config.yml") {
+  run_complete_analysis(config_path,
+                        steps_to_run = c("clinical", "biology", "report"))
 }
 
 #' Quick analysis - skip network building, just run stats and viz
@@ -264,13 +332,39 @@ print_analysis_summary <- function(cfg, results) {
   if(!is.null(results$sensitivity)) {
     cat("\n✓ Sensitivity Analysis: Complete\n")
   }
-  
+
+  if(!is.null(results$clinical_monitoring)) {
+    cat("\n✓ Clinical Monitoring Analysis:\n")
+    if(!is.null(results$clinical_monitoring$pretx_risk)) {
+      cat(sprintf("    Pre-Tx Risk Model AUC: %.3f\n",
+                  results$clinical_monitoring$pretx_risk$auc))
+    }
+    if(!is.null(results$clinical_monitoring$early_warning_model)) {
+      cat(sprintf("    Early Warning Model AUC: %.3f\n",
+                  results$clinical_monitoring$early_warning_model$auc))
+    }
+  }
+
+  if(!is.null(results$biological)) {
+    cat("\n✓ Biological Analyses:\n")
+    if(!is.null(results$biological$public_tcrs)) {
+      cat(sprintf("    Public TCRs identified: %d\n",
+                  results$biological$public_tcrs$summary$total_public))
+    }
+    if(!is.null(results$biological$vgene$vgene_outcome_tests)) {
+      n_sig <- sum(results$biological$vgene$vgene_outcome_tests$p_adjusted < 0.1)
+      cat(sprintf("    V-genes associated with outcome: %d\n", n_sig))
+    }
+  }
+
   cat("\n═══════════════════════════════════════════════════════════\n")
   cat("OUTPUT LOCATIONS:\n")
   cat(sprintf("  Networks: %s\n", file.path(cfg$paths$processed_dir, "Networks/Stratified/")))
   cat(sprintf("  Metrics: %s\n", file.path(cfg$paths$processed_dir, "Metrics/Stratified/")))
   cat(sprintf("  Statistics: %s\n", file.path(cfg$paths$summary_dir, "StatisticalTests/")))
   cat(sprintf("  Predictions: %s\n", file.path(cfg$paths$summary_dir, "PredictiveModels/")))
+  cat(sprintf("  Clinical Monitoring: %s\n", file.path(cfg$paths$summary_dir, "ClinicalMonitoring/")))
+  cat(sprintf("  Biological Analyses: %s\n", file.path(cfg$paths$summary_dir, "BiologicalAnalyses/")))
   cat(sprintf("  Visualizations: %s\n", cfg$paths$viz_dir))
   cat("═══════════════════════════════════════════════════════════\n\n")
 }
