@@ -1,0 +1,288 @@
+# ==============================================================================
+# PIPELINE STEP 02: NETWORK CONSTRUCTION
+# ==============================================================================
+#
+# This module handles:
+# - Building patient-timepoint-tissue stratified TCR networks
+# - Extracting and storing DRTC (Donor-Reactive T Cell) clone labels
+# - Annotating networks with DRTC status
+#
+# Depends on: R/core/utils.R, immApex package
+# Inputs: Processed repertoires, metadata
+# Outputs: Network objects (.rds files in Networks/Stratified/)
+#
+# ==============================================================================
+
+# ==============================================================================
+# MAIN NETWORK BUILDING FUNCTION
+# ==============================================================================
+
+#' Build stratified TCR networks for all patient-timepoint-tissue combinations
+#'
+#' Creates sequence similarity networks using edit distance with V-gene filtering.
+#' Networks are stratified by patient, timepoint, and tissue type.
+#'
+#' @param cfg Configuration list from load_config()
+#' @param import_results Results from run_import()
+#' @param force Rebuild networks even if they exist
+#' @return List with drtc_clones (for downstream use)
+#' @export
+run_networks <- function(cfg, import_results, force = FALSE) {
+  log_message("STEP 02: NETWORK CONSTRUCTION")
+  log_message("═══════════════════════════════════════════════════════")
+
+  meta <- import_results$metadata$meta
+  drtc_meta <- import_results$metadata$drtc_meta
+  repertoire_list <- import_results$repertoire_list
+
+  # Create output directories
+  network_dir <- file.path(cfg$paths$processed_dir, "Networks", "Stratified")
+  drtc_dir <- file.path(cfg$paths$processed_dir, "DRTC", "Clones")
+  dir.create(network_dir, recursive = TRUE, showWarnings = FALSE)
+  dir.create(drtc_dir, recursive = TRUE, showWarnings = FALSE)
+
+  # Step 1: Extract DRTC clone lists
+  log_message("[1/2] Extracting DRTC clone lists...")
+  drtc_clones <- extract_drtc_clones(drtc_meta, repertoire_list, drtc_dir)
+  log_message(sprintf("  Extracted DRTC clones for %d patients", length(drtc_clones)))
+
+  # Step 2: Build networks for each combination
+  log_message("[2/2] Building stratified networks...")
+
+  patient_ids <- unique(meta$sample_id)
+  timepoints <- cfg$filters$time_keep
+  tissues <- c("PBMC", "Kidney")
+
+  n_total <- length(patient_ids) * length(timepoints) * length(tissues)
+  n_built <- 0
+  n_skipped <- 0
+
+  for (patient in patient_ids) {
+    patient_meta <- meta %>% filter(sample_id == patient)
+
+    for (tp in timepoints) {
+      for (tissue in tissues) {
+        # Get metadata for this combination
+        subset_meta <- patient_meta %>%
+          filter(timepoint == tp, tissue == !!tissue)
+
+        if (nrow(subset_meta) == 0) next
+
+        # Output file name
+        network_file <- file.path(
+          network_dir,
+          sprintf("%s_tp%02d_%s_Network.rds", patient, tp, tissue)
+        )
+
+        # Skip if exists and not forcing
+        if (!force && file.exists(network_file)) {
+          n_skipped <- n_skipped + 1
+          next
+        }
+
+        # Build network
+        network <- build_single_network(
+          cfg = cfg,
+          subset_meta = subset_meta,
+          repertoire_list = repertoire_list,
+          drtc_clones = drtc_clones,
+          patient = patient
+        )
+
+        if (!is.null(network)) {
+          saveRDS(network, network_file)
+          n_built <- n_built + 1
+        }
+      }
+    }
+  }
+
+  log_message(sprintf("Network building complete: %d built, %d skipped (already exist)",
+                      n_built, n_skipped))
+
+  list(drtc_clones = drtc_clones)
+}
+
+# ==============================================================================
+# HELPER FUNCTIONS
+# ==============================================================================
+
+#' Extract DRTC clone lists from DRTC samples
+#' @param drtc_meta DRTC sample metadata
+#' @param repertoire_list All repertoires
+#' @param drtc_dir Output directory for DRTC files
+#' @return Named list of DRTC clones by patient and type
+extract_drtc_clones <- function(drtc_meta, repertoire_list, drtc_dir) {
+  drtc_clones <- list()
+
+  if (is.null(drtc_meta) || nrow(drtc_meta) == 0) {
+    return(drtc_clones)
+  }
+
+  # Ensure cell_subset column exists
+  if (!"cell_subset" %in% names(drtc_meta)) {
+    drtc_meta$cell_subset <- NA_character_
+  }
+
+  for (i in seq_len(nrow(drtc_meta))) {
+    drtc_file <- drtc_meta$file_name[i]
+    drtc_sample <- drtc_meta$sample_id[i]
+    drtc_type <- drtc_meta$cell_subset[i]
+
+    if (is.na(drtc_type)) {
+      # Infer from filename
+      drtc_type <- case_when(
+        grepl("CD8|cd8", drtc_file) ~ "CD8",
+        grepl("CD4|cd4", drtc_file) ~ "CD4",
+        TRUE ~ "Unknown"
+      )
+    }
+
+    if (drtc_file %in% names(repertoire_list)) {
+      drtc_rep <- repertoire_list[[drtc_file]]
+
+      # Store both V gene and amino acid for precise matching
+      if (!drtc_sample %in% names(drtc_clones)) {
+        drtc_clones[[drtc_sample]] <- list()
+      }
+
+      drtc_clones[[drtc_sample]][[drtc_type]] <- drtc_rep %>%
+        select(any_of(c("v", "amino_acid"))) %>%
+        distinct() %>%
+        arrange(v, amino_acid)
+
+      # Save DRTC clone list
+      saveRDS(
+        drtc_rep,
+        file.path(drtc_dir, paste0(drtc_sample, "_", drtc_type, ".rds"))
+      )
+    }
+  }
+
+  drtc_clones
+}
+
+#' Build a single network for one patient-timepoint-tissue combination
+#' @param cfg Configuration
+#' @param subset_meta Metadata for this combination
+#' @param repertoire_list All repertoires
+#' @param drtc_clones DRTC clone lists
+#' @param patient Patient ID
+#' @return Network object or NULL
+build_single_network <- function(cfg, subset_meta, repertoire_list, drtc_clones, patient) {
+
+  # Gather repertoires for this combination
+  file_names <- subset_meta$file_name
+  subset_reps <- repertoire_list[intersect(file_names, names(repertoire_list))]
+
+  if (length(subset_reps) == 0) {
+    return(NULL)
+  }
+
+  # Combine repertoires
+  combined_rep <- bind_rows(subset_reps, .id = "source_file") %>%
+    distinct(amino_acid, v, .keep_all = TRUE)
+
+  if (nrow(combined_rep) < cfg$network$min_network_nodes) {
+    return(NULL)
+  }
+
+  # Build network using immApex
+  tryCatch({
+    network_edges <- immApex::buildNetwork(
+      input.data = combined_rep,
+      seq_col = "amino_acid",
+      v_col = "v",
+      filter.v = cfg$network$filter_v_gene,
+      normalize = cfg$network$distance_normalization,
+      ids = combined_rep$amino_acid,
+      threshold = cfg$network$similarity_threshold
+    )
+
+    if (is.null(network_edges) || nrow(network_edges) == 0) {
+      return(NULL)
+    }
+
+    # Create node metadata
+    node_meta <- combined_rep %>%
+      distinct(amino_acid, v)
+
+    # Package network with DRTC labels
+    drtc_labels <- NULL
+    if (patient %in% names(drtc_clones)) {
+      drtc_labels <- list()
+      if ("CD8" %in% names(drtc_clones[[patient]])) {
+        drtc_labels$CD8_DRTC <- drtc_clones[[patient]]$CD8
+      }
+      if ("CD4" %in% names(drtc_clones[[patient]])) {
+        drtc_labels$CD4_DRTC <- drtc_clones[[patient]]$CD4
+      }
+    }
+
+    list(
+      edges = network_edges,
+      node_meta = node_meta,
+      drtc_labels = drtc_labels,
+      metadata = subset_meta
+    )
+
+  }, error = function(e) {
+    log_warning(sprintf("Network building failed for %s: %s", patient, e$message))
+    NULL
+  })
+}
+
+#' Get network file path for a specific combination
+#' @param cfg Configuration
+#' @param patient Patient ID
+#' @param timepoint Timepoint
+#' @param tissue Tissue type
+#' @return File path
+get_network_path <- function(cfg, patient, timepoint, tissue) {
+  file.path(
+    cfg$paths$processed_dir, "Networks", "Stratified",
+    sprintf("%s_tp%02d_%s_Network.rds", patient, timepoint, tissue)
+  )
+}
+
+#' Load a network from disk
+#' @param cfg Configuration
+#' @param patient Patient ID
+#' @param timepoint Timepoint
+#' @param tissue Tissue type
+#' @return Network object or NULL
+load_network <- function(cfg, patient, timepoint, tissue) {
+  path <- get_network_path(cfg, patient, timepoint, tissue)
+  if (file.exists(path)) {
+    readRDS(path)
+  } else {
+    NULL
+  }
+}
+
+#' List all available networks
+#' @param cfg Configuration
+#' @return Tibble with network info
+list_networks <- function(cfg) {
+  network_dir <- file.path(cfg$paths$processed_dir, "Networks", "Stratified")
+
+  if (!dir.exists(network_dir)) {
+    return(tibble(
+      file_name = character(),
+      patient = character(),
+      timepoint = numeric(),
+      tissue = character()
+    ))
+  }
+
+  files <- list.files(network_dir, pattern = "\\.rds$")
+
+  tibble(file_name = files) %>%
+    mutate(
+      parsed = str_match(file_name, "(.+)_tp(\\d+)_(\\w+)_Network\\.rds"),
+      patient = parsed[, 2],
+      timepoint = as.numeric(parsed[, 3]),
+      tissue = parsed[, 4]
+    ) %>%
+    select(-parsed)
+}
