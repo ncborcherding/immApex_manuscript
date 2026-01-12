@@ -1,0 +1,1098 @@
+# ==============================================================================
+# TCR NETWORK ANALYSIS - CONSOLIDATED UTILITIES
+# ==============================================================================
+#
+# Single source for ALL shared utility functions across the pipeline.
+# This file consolidates functions previously scattered across multiple files.
+#
+# Sections:
+#   1. Package Loading
+#   2. Logging & Messaging
+#   3. Configuration Management
+#   4. Safe Model Wrappers
+#   5. Effect Size Calculations
+#   6. Network Helper Functions
+#   7. Size Normalization
+#   8. Statistical Helpers
+#   9. Visualization Helpers
+#
+# ==============================================================================
+
+# ==============================================================================
+# 1. PACKAGE LOADING
+# ==============================================================================
+
+#' Load all required packages with suppressed startup messages
+#' @return NULL (invisible)
+load_required_packages <- function() {
+  suppressPackageStartupMessages({
+    # Core packages
+    library(tidyverse)
+    library(igraph)
+    library(lme4)
+    library(yaml)
+    library(readxl)
+    library(dplyr)
+    library(stringr)
+
+    # Machine learning
+    library(caret)
+    library(glmnet)
+    library(pROC)
+
+    # Visualization
+    library(ggplot2)
+    library(ggpubr)
+    library(corrplot)
+
+    # Network analysis
+    library(immApex)
+
+    # Parallel processing
+    library(future)
+    library(future.apply)
+  })
+
+  invisible(NULL)
+}
+
+# ==============================================================================
+# 2. LOGGING & MESSAGING
+# ==============================================================================
+
+#' Log a message with timestamp
+#'
+#' Single canonical definition for logging. Used throughout the pipeline
+#' to provide consistent, timestamped output.
+#'
+#' @param msg Message to log
+#' @param level Log level ("INFO", "WARNING", "ERROR")
+#' @return NULL (invisible)
+#' @export
+log_message <- function(msg, level = "INFO") {
+  timestamp <- format(Sys.time(), "%Y-%m-%d %H:%M:%S")
+  cat(sprintf("[%s] %s: %s\n", timestamp, level, msg))
+  invisible(NULL)
+}
+
+#' Log a warning message
+#' @param msg Warning message
+#' @return NULL (invisible)
+log_warning <- function(msg) {
+  log_message(msg, level = "WARNING")
+}
+
+#' Log an error message
+#' @param msg Error message
+#' @return NULL (invisible)
+log_error <- function(msg) {
+  log_message(msg, level = "ERROR")
+}
+
+#' Log a progress message (compact format)
+#' @param current Current item number
+#' @param total Total items
+#' @param item_name Name of current item
+#' @return NULL (invisible)
+log_progress <- function(current, total, item_name = "") {
+  pct <- round(100 * current / total, 1)
+  if (item_name != "") {
+    cat(sprintf("\r  [%d/%d] (%0.1f%%) %s", current, total, pct, item_name))
+  } else {
+    cat(sprintf("\r  [%d/%d] (%0.1f%%)", current, total, pct))
+  }
+  if (current == total) cat("\n")
+  invisible(NULL)
+}
+
+# ==============================================================================
+# 3. CONFIGURATION MANAGEMENT
+# ==============================================================================
+
+#' Load configuration from YAML file
+#' @param config_path Path to config.yml
+#' @return List with configuration parameters
+load_config <- function(config_path = "config/config.yml") {
+  if (!file.exists(config_path)) {
+    stop(sprintf("Configuration file not found: %s", config_path))
+  }
+
+  cfg <- yaml::read_yaml(config_path)
+
+  # Ensure required sections exist
+  required_sections <- c("paths", "filters", "network", "factors")
+  missing <- setdiff(required_sections, names(cfg))
+  if (length(missing) > 0) {
+    stop(sprintf("Missing required config sections: %s",
+                 paste(missing, collapse = ", ")))
+  }
+
+  cfg
+}
+
+#' Create output directories from config
+#' @param cfg Configuration list
+#' @return NULL (invisible)
+create_output_dirs <- function(cfg) {
+  dirs <- c(
+    cfg$paths$processed_dir,
+    cfg$paths$viz_dir,
+    cfg$paths$summary_dir,
+    file.path(cfg$paths$processed_dir, "Networks", "Stratified"),
+    file.path(cfg$paths$processed_dir, "Metrics", "Stratified"),
+    file.path(cfg$paths$processed_dir, "DRTC", "Clones"),
+    file.path(cfg$paths$processed_dir, "Processed"),
+    file.path(cfg$paths$summary_dir, "StatisticalTests"),
+    file.path(cfg$paths$summary_dir, "PredictiveModels"),
+    file.path(cfg$paths$summary_dir, "HLA_Analysis"),
+    file.path(cfg$paths$summary_dir, "ClinicalMonitoring"),
+    file.path(cfg$paths$summary_dir, "BiologicalAnalyses"),
+    file.path(cfg$paths$viz_dir, "main"),
+    file.path(cfg$paths$viz_dir, "supplementary"),
+    file.path(cfg$paths$viz_dir, "diagnostics")
+  )
+
+  for (d in dirs) {
+    dir.create(d, recursive = TRUE, showWarnings = FALSE)
+  }
+
+  invisible(NULL)
+}
+
+# ==============================================================================
+# 4. SAFE MODEL WRAPPERS
+# ==============================================================================
+
+#' Safely fit a mixed-effects model
+#'
+#' Wrapper around lme4::lmer with error handling. Returns NULL on failure
+#' instead of stopping execution.
+#'
+#' @param formula Model formula
+#' @param data Data frame
+#' @param REML Use REML estimation (default: TRUE)
+#' @return lmerMod object or NULL on failure
+safe_lmer <- function(formula, data, REML = TRUE) {
+  tryCatch({
+    lme4::lmer(formula, data = data, REML = REML,
+               control = lme4::lmerControl(optimizer = "bobyqa"))
+  }, error = function(e) {
+    warning(sprintf("lmer failed: %s", e$message))
+    NULL
+  })
+}
+
+#' Safely run ANOVA on model
+#' @param model Model object
+#' @param type Type of ANOVA (1, 2, or 3)
+#' @return ANOVA table or NULL
+safe_anova <- function(model, type = 2) {
+  if (is.null(model)) return(NULL)
+
+  tryCatch({
+    car::Anova(model, type = type)
+  }, error = function(e) {
+    tryCatch({
+      stats::anova(model)
+    }, error = function(e2) {
+      warning(sprintf("ANOVA failed: %s", e2$message))
+      NULL
+    })
+  })
+}
+
+#' Safely run emmeans contrasts
+#' @param model Model object
+#' @param specs Variable specification
+#' @param ... Additional arguments to emmeans
+#' @return emmeans object or NULL
+safe_emmeans <- function(model, specs, ...) {
+  if (is.null(model)) return(NULL)
+
+  tryCatch({
+    emmeans::emmeans(model, specs = specs, ...)
+  }, error = function(e) {
+    warning(sprintf("emmeans failed: %s", e$message))
+    NULL
+  })
+}
+
+#' Safely run Kruskal-Wallis test
+#' @param formula Formula (y ~ group)
+#' @param data Data frame
+#' @return Test result or NULL
+safe_kruskal <- function(formula, data) {
+  tryCatch({
+    kruskal.test(formula, data = data)
+  }, error = function(e) {
+    warning(sprintf("Kruskal-Wallis failed: %s", e$message))
+    NULL
+  })
+}
+
+#' Safely run Wilcoxon test
+#' @param x First group values
+#' @param y Second group values
+#' @param paired Paired test
+#' @return Test result or NULL
+safe_wilcox <- function(x, y, paired = FALSE) {
+  tryCatch({
+    wilcox.test(x, y, paired = paired, exact = FALSE)
+  }, error = function(e) {
+    warning(sprintf("Wilcoxon test failed: %s", e$message))
+    NULL
+  })
+}
+
+# ==============================================================================
+# 5. EFFECT SIZE CALCULATIONS
+# ==============================================================================
+
+#' Calculate Cohen's d effect size
+#' @param x Numeric vector for group 1
+#' @param y Numeric vector for group 2
+#' @return Cohen's d value
+cohens_d <- function(x, y) {
+  x <- x[!is.na(x)]
+  y <- y[!is.na(y)]
+
+  nx <- length(x)
+  ny <- length(y)
+
+  if (nx < 2 || ny < 2) return(NA_real_)
+
+  mx <- mean(x)
+  my <- mean(y)
+  sx <- sd(x)
+  sy <- sd(y)
+
+  # Pooled standard deviation
+  sp <- sqrt(((nx - 1) * sx^2 + (ny - 1) * sy^2) / (nx + ny - 2))
+
+  if (sp == 0) return(NA_real_)
+
+  (mx - my) / sp
+}
+
+#' Calculate Cliff's delta effect size
+#' @param x First numeric vector
+#' @param y Second numeric vector
+#' @return List with delta estimate
+cliff_delta <- function(x, y) {
+  x <- x[!is.na(x)]
+  y <- y[!is.na(y)]
+
+  nx <- length(x)
+  ny <- length(y)
+
+  if (nx == 0 || ny == 0) return(list(estimate = NA_real_))
+
+  mat <- outer(x, y, FUN = function(a, b) sign(a - b))
+  delta <- sum(mat) / (nx * ny)
+
+  list(estimate = delta)
+}
+
+#' Interpret effect size (Cohen's d)
+#' @param d Cohen's d value
+#' @return Character interpretation
+interpret_cohens_d <- function(d) {
+  d <- abs(d)
+  case_when(
+    is.na(d) ~ "unknown",
+    d < 0.2 ~ "negligible",
+    d < 0.5 ~ "small",
+    d < 0.8 ~ "medium",
+    TRUE ~ "large"
+  )
+}
+
+# ==============================================================================
+# 6. NETWORK HELPER FUNCTIONS
+# ==============================================================================
+
+#' Safe density calculation for graphs
+#' @param g igraph object
+#' @return Edge density or 0 if graph is too small
+safe_density <- function(g) {
+  if (igraph::vcount(g) > 1) igraph::edge_density(g) else 0
+}
+
+#' Calculate fraction of nodes in giant component
+#' @param g igraph object
+#' @return Fraction of nodes in largest component
+giant_component_fraction <- function(g) {
+  if (igraph::vcount(g) == 0) return(0)
+  comp <- igraph::components(g)
+  max(comp$csize) / igraph::vcount(g)
+}
+
+#' Compute assortativity for binary node attribute
+#' @param g igraph object
+#' @param node_flag Named vector of binary node attributes
+#' @return Assortativity coefficient or NA
+compute_assortativity <- function(g, node_flag) {
+  if (igraph::vcount(g) == 0 || is.null(node_flag) || length(node_flag) == 0) {
+    return(NA_real_)
+  }
+
+  vertex_names <- igraph::V(g)$name
+  if (!is.null(names(node_flag))) {
+    node_types <- node_flag[vertex_names]
+  } else if (length(node_flag) == igraph::vcount(g)) {
+    node_types <- node_flag
+  } else {
+    return(NA_real_)
+  }
+
+  node_types_int <- as.integer(node_types)
+  node_types_int[is.na(node_types_int)] <- 0L
+
+  if (all(node_types_int == 0) || all(node_types_int == 1)) {
+    return(NA_real_)
+  }
+
+  tryCatch({
+    igraph::assortativity_nominal(g, types = node_types_int, directed = FALSE)
+  }, error = function(e) NA_real_)
+}
+
+#' Create mixing matrix for node types
+#' @param g igraph object
+#' @param node_types Named vector of node type labels
+#' @return Tibble with edge type counts and fractions
+mixing_matrix_df <- function(g, node_types) {
+  if (igraph::vcount(g) == 0 || igraph::ecount(g) == 0) {
+    return(tibble::tibble(from = character(), to = character(),
+                          count = integer(), frac = numeric()))
+  }
+
+  vertex_names <- igraph::V(g)$name
+  if (!is.null(names(node_types))) {
+    types <- node_types[vertex_names]
+  } else if (length(node_types) == igraph::vcount(g)) {
+    types <- node_types
+    names(types) <- vertex_names
+  } else {
+    return(tibble::tibble(from = character(), to = character(),
+                          count = integer(), frac = numeric()))
+  }
+
+  el <- igraph::as_edgelist(g, names = TRUE)
+  from_types <- types[el[, 1]]
+  to_types <- types[el[, 2]]
+
+  edge_type_pairs <- data.frame(
+    from = pmin(from_types, to_types),
+    to = pmax(from_types, to_types),
+    stringsAsFactors = FALSE
+  )
+
+  mixing <- edge_type_pairs %>%
+    dplyr::count(from, to, name = "count") %>%
+    dplyr::mutate(frac = count / sum(count))
+
+  all_types <- unique(c(from_types, to_types))
+  all_types <- all_types[!is.na(all_types)]
+
+  if (length(all_types) > 0) {
+    all_combos <- expand.grid(from = all_types, to = all_types,
+                              stringsAsFactors = FALSE) %>%
+      dplyr::filter(from <= to) %>%
+      tibble::as_tibble()
+    mixing <- all_combos %>%
+      dplyr::left_join(mixing, by = c("from", "to")) %>%
+      dplyr::mutate(
+        count = tidyr::replace_na(count, 0L),
+        frac = tidyr::replace_na(frac, 0)
+      )
+  }
+
+  mixing
+}
+
+#' Extract nodes from various network object formats
+#' @param network_obj Network object
+#' @return Character vector of unique node names
+extract_network_nodes <- function(network_obj) {
+  if (is.null(network_obj)) return(character(0))
+
+  edges <- NULL
+
+  if (is.data.frame(network_obj)) {
+    edges <- network_obj
+  } else if (inherits(network_obj, "igraph")) {
+    return(igraph::V(network_obj)$name)
+  } else if (is.list(network_obj)) {
+    if ("edges" %in% names(network_obj)) {
+      edges <- network_obj$edges
+    } else if ("edge_list" %in% names(network_obj)) {
+      edges <- network_obj$edge_list
+    }
+  }
+
+  if (is.null(edges) || nrow(edges) == 0) return(character(0))
+
+  from_col <- NULL
+  to_col <- NULL
+
+  if ("from" %in% colnames(edges) && "to" %in% colnames(edges)) {
+    from_col <- "from"
+    to_col <- "to"
+  } else if ("source" %in% colnames(edges) && "target" %in% colnames(edges)) {
+    from_col <- "source"
+    to_col <- "target"
+  } else if ("V1" %in% colnames(edges) && "V2" %in% colnames(edges)) {
+    from_col <- "V1"
+    to_col <- "V2"
+  } else if (ncol(edges) >= 2) {
+    from_col <- colnames(edges)[1]
+    to_col <- colnames(edges)[2]
+  }
+
+  if (is.null(from_col) || is.null(to_col)) return(character(0))
+
+  unique(c(edges[[from_col]], edges[[to_col]]))
+}
+
+#' Bootstrap graph metrics with confidence intervals
+#' @param g igraph object
+#' @param B Number of bootstrap iterations
+#' @param seed Random seed
+#' @return Tibble with metric estimates and CIs
+bootstrap_graph_metrics <- function(g, B = 200, seed = 1) {
+  set.seed(seed)
+  if (igraph::vcount(g) == 0) {
+    return(tibble::tibble(metric = character(), mean = numeric(),
+                          lwr = numeric(), upr = numeric()))
+  }
+
+  vnames <- igraph::V(g)$name
+  Tm <- replicate(B, {
+    keep <- unique(sample(vnames, length(vnames), replace = TRUE))
+    gs <- igraph::induced_subgraph(g, vids = keep)
+    c(
+      density = safe_density(gs),
+      mean_degree = if (igraph::vcount(gs) > 0) mean(igraph::degree(gs)) else 0,
+      global_clust = if (igraph::vcount(gs) > 2) igraph::transitivity(gs, type = "global") else 0,
+      giant_comp_frac = giant_component_fraction(gs),
+      n_components = igraph::components(gs)$no
+    )
+  })
+
+  df <- tibble::as_tibble(t(Tm))
+  dplyr::summarise_all(df, ~stats::quantile(., probs = c(0.5, 0.025, 0.975), na.rm = TRUE)) |>
+    tidyr::pivot_longer(dplyr::everything(), names_to = c("metric", ".stat"), names_sep = "_") |>
+    tidyr::pivot_wider(names_from = ".stat", values_from = value) |>
+    dplyr::rename(mean = `50%`, lwr = `2.5%`, upr = `97.5%`)
+}
+
+# ==============================================================================
+# 7. SIZE NORMALIZATION
+# ==============================================================================
+
+#' Add size-normalized and residualized network metrics
+#'
+#' Creates additional columns for each metric:
+#' 1. log_n_nodes - log-transformed network size
+#' 2. {metric}_resid - residuals after regressing out size effects
+#' 3. {metric}_scaled - z-scored within size bins
+#'
+#' @param df Data frame with network metrics
+#' @param metrics Vector of metric column names to normalize
+#' @param size_col Column name for network size (default: "n_nodes")
+#' @param n_bins Number of size bins for stratified normalization
+#' @return Data frame with additional normalized columns
+add_size_normalized_metrics <- function(
+    df,
+    metrics = c("modularity", "mean_degree", "global_clustering",
+                "n_communities", "giant_comp_frac"),
+    size_col = "n_nodes",
+    n_bins = 5
+) {
+
+  if (!size_col %in% colnames(df)) {
+    warning(sprintf("Size column '%s' not found", size_col))
+    return(df)
+  }
+
+  # Add log-transformed size
+  df <- df %>%
+    mutate(
+      log_n_nodes = log10(.data[[size_col]] + 1),
+      log_n_edges = if ("n_edges" %in% colnames(.)) log10(n_edges + 1) else NA_real_
+    )
+
+  # Create size quantile bins
+  df <- df %>%
+    mutate(
+      size_bin = ntile(.data[[size_col]], n_bins),
+      size_category = case_when(
+        .data[[size_col]] < 500 ~ "small (<500)",
+        .data[[size_col]] < 2000 ~ "medium (500-2k)",
+        .data[[size_col]] < 10000 ~ "large (2k-10k)",
+        TRUE ~ "very_large (>10k)"
+      ),
+      size_category = factor(size_category,
+                             levels = c("small (<500)", "medium (500-2k)",
+                                        "large (2k-10k)", "very_large (>10k)"))
+    )
+
+  # For each metric, create residualized version
+  available_metrics <- intersect(metrics, colnames(df))
+
+  for (metric in available_metrics) {
+    if (sum(!is.na(df[[metric]])) < 10) next
+
+    resid_col <- paste0(metric, "_resid")
+    tryCatch({
+      model <- lm(
+        as.formula(paste(metric, "~ log_n_nodes")),
+        data = df,
+        na.action = na.exclude
+      )
+      df[[resid_col]] <- residuals(model)
+      r2 <- summary(model)$r.squared
+      attr(df, paste0(metric, "_size_r2")) <- r2
+    }, error = function(e) {
+      warning(sprintf("Could not residualize %s: %s", metric, e$message))
+      df[[resid_col]] <<- NA_real_
+    })
+
+    scaled_col <- paste0(metric, "_scaled_by_size")
+    df <- df %>%
+      group_by(size_bin) %>%
+      mutate(!!scaled_col := scale(.data[[metric]])[, 1]) %>%
+      ungroup()
+  }
+
+  df
+}
+
+#' Calculate size-correlation diagnostics for all metrics
+#' @param df Data frame with network metrics
+#' @param metrics Metrics to check
+#' @param size_col Size column name
+#' @return Tibble with correlation statistics for each metric
+diagnose_size_correlations <- function(
+    df,
+    metrics = c("modularity", "density", "mean_degree", "global_clustering",
+                "n_communities", "giant_comp_frac", "betweenness_mean"),
+    size_col = "n_nodes"
+) {
+
+  available <- intersect(metrics, colnames(df))
+
+  if (!"log_n_nodes" %in% colnames(df)) {
+    df$log_n_nodes <- log10(df[[size_col]] + 1)
+  }
+
+  purrr::map_dfr(available, function(metric) {
+    vals <- df[[metric]]
+    sizes <- df[[size_col]]
+    log_sizes <- df$log_n_nodes
+
+    cor_raw <- cor.test(vals, sizes, method = "spearman", use = "complete.obs")
+    cor_log <- cor.test(vals, log_sizes, method = "pearson", use = "complete.obs")
+
+    model <- lm(vals ~ log_sizes, na.action = na.exclude)
+    r2 <- summary(model)$r.squared
+
+    tibble(
+      metric = metric,
+      cor_spearman = cor_raw$estimate,
+      cor_spearman_p = cor_raw$p.value,
+      cor_pearson_log = cor_log$estimate,
+      cor_pearson_log_p = cor_log$p.value,
+      r_squared = r2,
+      variance_explained_pct = r2 * 100,
+      interpretation = case_when(
+        r2 > 0.5 ~ "CRITICAL: >50% variance from size - must normalize",
+        r2 > 0.25 ~ "HIGH: 25-50% variance from size - should normalize",
+        r2 > 0.1 ~ "MODERATE: 10-25% variance from size - consider normalizing",
+        TRUE ~ "LOW: <10% variance from size - likely robust"
+      )
+    )
+  })
+}
+
+#' Test whether group differences survive size adjustment
+#' @param df Data frame
+#' @param metric Metric to test
+#' @param group_var Grouping variable
+#' @param size_col Size column
+#' @param include_random Include random effect for sample_id
+#' @return List with model comparison results
+test_size_adjusted_association <- function(
+    df,
+    metric,
+    group_var = "status_3mo",
+    size_col = "n_nodes",
+    include_random = TRUE
+) {
+
+  analysis_df <- df %>%
+    filter(!is.na(.data[[metric]]), !is.na(.data[[group_var]]),
+           !is.na(.data[[size_col]])) %>%
+    mutate(log_size = log10(.data[[size_col]] + 1))
+
+  if (nrow(analysis_df) < 20) {
+    return(list(error = "Insufficient data"))
+  }
+
+  results <- list()
+
+  # Model 1: Unadjusted
+  if (include_random && "sample_id" %in% colnames(analysis_df)) {
+    formula_unadj <- as.formula(paste(metric, "~", group_var, "+ (1|sample_id)"))
+    model_unadj <- tryCatch(
+      lme4::lmer(formula_unadj, data = analysis_df, REML = FALSE),
+      error = function(e) {
+        lm(as.formula(paste(metric, "~", group_var)), data = analysis_df)
+      }
+    )
+  } else {
+    formula_unadj <- as.formula(paste(metric, "~", group_var))
+    model_unadj <- lm(formula_unadj, data = analysis_df)
+  }
+
+  # Model 2: Size-adjusted
+  if (include_random && "sample_id" %in% colnames(analysis_df)) {
+    formula_adj <- as.formula(paste(metric, "~", group_var, "+ log_size + (1|sample_id)"))
+    model_adj <- tryCatch(
+      lme4::lmer(formula_adj, data = analysis_df, REML = FALSE),
+      error = function(e) {
+        lm(as.formula(paste(metric, "~", group_var, "+ log_size")), data = analysis_df)
+      }
+    )
+  } else {
+    formula_adj <- as.formula(paste(metric, "~", group_var, "+ log_size"))
+    model_adj <- lm(formula_adj, data = analysis_df)
+  }
+
+  # Extract p-values
+  get_group_p <- function(model) {
+    tryCatch({
+      if (inherits(model, "lmerMod")) {
+        anova_result <- car::Anova(model, type = 2)
+        anova_result[group_var, "Pr(>Chisq)"]
+      } else {
+        anova_result <- anova(model)
+        anova_result[group_var, "Pr(>F)"]
+      }
+    }, error = function(e) NA_real_)
+  }
+
+  p_unadj <- get_group_p(model_unadj)
+  p_adj <- get_group_p(model_adj)
+
+  results$summary <- tibble(
+    metric = metric,
+    group_var = group_var,
+    n_obs = nrow(analysis_df),
+    p_unadjusted = p_unadj,
+    p_size_adjusted = p_adj,
+    conclusion = case_when(
+      is.na(p_unadj) | is.na(p_adj) ~ "Could not test",
+      p_unadj < 0.05 & p_adj < 0.05 ~ "ROBUST: Effect survives size adjustment",
+      p_unadj < 0.05 & p_adj >= 0.05 ~ "CONFOUNDED: Effect explained by size",
+      p_unadj >= 0.05 & p_adj < 0.05 ~ "MASKED: Effect revealed after adjustment",
+      TRUE ~ "NO EFFECT: Not significant either way"
+    )
+  )
+
+  results$model_unadjusted <- model_unadj
+  results$model_adjusted <- model_adj
+
+  results
+}
+
+# ==============================================================================
+# 8. STATISTICAL HELPERS
+# ==============================================================================
+
+#' Run multiple comparison correction
+#' @param p_values Vector of p-values
+#' @param method Correction method (default: "BH")
+#' @return Vector of adjusted p-values
+adjust_p_values <- function(p_values, method = "BH") {
+  p.adjust(p_values, method = method)
+}
+
+#' Calculate Jaccard similarity between two sets
+#' @param set1 Character vector
+#' @param set2 Character vector
+#' @return Jaccard similarity coefficient
+jaccard_similarity <- function(set1, set2) {
+  intersection <- length(intersect(set1, set2))
+  union_size <- length(union(set1, set2))
+
+  if (union_size == 0) return(NA_real_)
+  intersection / union_size
+}
+
+#' Calculate Sorensen-Dice coefficient between two sets
+#' @param set1 Character vector
+#' @param set2 Character vector
+#' @return Sorensen-Dice coefficient
+sorensen_dice <- function(set1, set2) {
+  intersection <- length(intersect(set1, set2))
+  total <- length(set1) + length(set2)
+
+  if (total == 0) return(NA_real_)
+  2 * intersection / total
+}
+
+#' Run Wilcoxon test with effect size
+#' @param x Values for group 1
+#' @param y Values for group 2
+#' @param paired Whether test is paired
+#' @return List with test results and effect size
+wilcox_with_effect <- function(x, y, paired = FALSE) {
+  test_result <- wilcox.test(x, y, paired = paired, exact = FALSE)
+
+  nx <- length(x)
+  ny <- length(y)
+  U <- test_result$statistic
+  r <- 1 - (2 * U) / (nx * ny)
+
+  list(
+    statistic = test_result$statistic,
+    p_value = test_result$p.value,
+    effect_size = r,
+    effect_interpretation = case_when(
+      abs(r) < 0.1 ~ "negligible",
+      abs(r) < 0.3 ~ "small",
+      abs(r) < 0.5 ~ "medium",
+      TRUE ~ "large"
+    )
+  )
+}
+
+#' Generate summary statistics for a numeric variable by group
+#' @param df Data frame
+#' @param var_name Variable name
+#' @param group_var Grouping variable name
+#' @return Tibble with summary statistics
+summarize_by_group <- function(df, var_name, group_var) {
+  df %>%
+    dplyr::group_by(.data[[group_var]]) %>%
+    dplyr::summarise(
+      n = sum(!is.na(.data[[var_name]])),
+      mean = mean(.data[[var_name]], na.rm = TRUE),
+      sd = sd(.data[[var_name]], na.rm = TRUE),
+      median = median(.data[[var_name]], na.rm = TRUE),
+      q25 = quantile(.data[[var_name]], 0.25, na.rm = TRUE),
+      q75 = quantile(.data[[var_name]], 0.75, na.rm = TRUE),
+      min = min(.data[[var_name]], na.rm = TRUE),
+      max = max(.data[[var_name]], na.rm = TRUE),
+      .groups = "drop"
+    )
+}
+
+#' Calculate pairwise comparisons with adjusted p-values
+#' @param df Data frame
+#' @param y_var Response variable name
+#' @param group_var Grouping variable name
+#' @param comparisons List of pairwise comparisons
+#' @param method Statistical test method
+#' @param p_adjust_method P-value adjustment method
+#' @return Data frame with comparison results
+calculate_adjusted_pairwise <- function(df, y_var, group_var,
+                                        comparisons = NULL,
+                                        method = "wilcox.test",
+                                        p_adjust_method = "BH") {
+
+  groups <- unique(df[[group_var]])
+  groups <- groups[!is.na(groups)]
+
+  if (is.null(comparisons)) {
+    comparisons <- combn(groups, 2, simplify = FALSE)
+  }
+
+  results <- purrr::map_dfr(comparisons, function(pair) {
+    x <- df[[y_var]][df[[group_var]] == pair[1]]
+    y <- df[[y_var]][df[[group_var]] == pair[2]]
+
+    x <- x[!is.na(x)]
+    y <- y[!is.na(y)]
+
+    if (length(x) < 2 || length(y) < 2) {
+      return(tibble::tibble(
+        group1 = pair[1],
+        group2 = pair[2],
+        n1 = length(x),
+        n2 = length(y),
+        p_value = NA_real_
+      ))
+    }
+
+    test_result <- tryCatch({
+      if (method == "wilcox.test") {
+        wilcox.test(x, y, exact = FALSE)
+      } else if (method == "t.test") {
+        t.test(x, y)
+      } else {
+        wilcox.test(x, y, exact = FALSE)
+      }
+    }, error = function(e) NULL)
+
+    tibble::tibble(
+      group1 = as.character(pair[1]),
+      group2 = as.character(pair[2]),
+      n1 = length(x),
+      n2 = length(y),
+      p_value = if (!is.null(test_result)) test_result$p.value else NA_real_,
+      effect_size = cohens_d(x, y)
+    )
+  })
+
+  results$p_adjusted <- p.adjust(results$p_value, method = p_adjust_method)
+
+  results$label <- case_when(
+    is.na(results$p_adjusted) ~ "NA",
+    results$p_adjusted < 0.001 ~ "***",
+    results$p_adjusted < 0.01 ~ "**",
+    results$p_adjusted < 0.05 ~ "*",
+    results$p_adjusted < 0.1 ~ ".",
+    TRUE ~ "ns"
+  )
+
+  results
+}
+
+#' Bootstrap confidence interval for a statistic
+#' @param data Numeric vector
+#' @param stat_fn Function to calculate statistic
+#' @param n_boot Number of bootstrap iterations
+#' @param conf_level Confidence level
+#' @param seed Random seed
+#' @return List with estimate, lower, and upper
+bootstrap_ci <- function(data, stat_fn = mean, n_boot = 1000,
+                         conf_level = 0.95, seed = NULL) {
+  if (!is.null(seed)) set.seed(seed)
+
+  data <- data[!is.na(data)]
+  if (length(data) == 0) return(list(estimate = NA, lower = NA, upper = NA))
+
+  boot_stats <- replicate(n_boot, {
+    boot_sample <- sample(data, length(data), replace = TRUE)
+    stat_fn(boot_sample)
+  })
+
+  alpha <- 1 - conf_level
+  list(
+    estimate = stat_fn(data),
+    lower = quantile(boot_stats, alpha / 2, na.rm = TRUE),
+    upper = quantile(boot_stats, 1 - alpha / 2, na.rm = TRUE)
+  )
+}
+
+#' Correlation test p-value matrix
+#' @param mat Numeric matrix
+#' @param conf.level Confidence level
+#' @return List with p-value matrix
+cor.mtest <- function(mat, conf.level = 0.95) {
+  mat <- as.matrix(mat)
+  n <- ncol(mat)
+  p.mat <- matrix(NA, n, n)
+  diag(p.mat) <- 0
+  for (i in 1:(n - 1)) {
+    for (j in (i + 1):n) {
+      tmp <- cor.test(mat[, i], mat[, j], method = "spearman")
+      p.mat[i, j] <- p.mat[j, i] <- tmp$p.value
+    }
+  }
+  colnames(p.mat) <- rownames(p.mat) <- colnames(mat)
+  list(p = p.mat)
+}
+
+# ==============================================================================
+# 9. VISUALIZATION HELPERS
+# ==============================================================================
+
+# Color palettes for consistent styling
+OUTCOME_COLORS <- c("Stable" = "#2E7D32", "Borderline" = "#FFA726", "Reject" = "#C62828")
+TISSUE_COLORS <- c("PBMC" = "#1F77B4", "Kidney" = "#FF7F0E")
+HLA_MM_COLORS <- c("0" = "#2ECC71", "1-2" = "#F1C40F", "3-4" = "#E67E22", "5-6" = "#E74C3C")
+
+#' Custom ggplot2 theme for TCR analysis
+#' @param base_size Base font size
+#' @return ggplot2 theme
+theme_tcr <- function(base_size = 11) {
+  ggplot2::theme_bw(base_size = base_size) +
+    ggplot2::theme(
+      panel.grid.minor = ggplot2::element_blank(),
+      strip.background = ggplot2::element_rect(fill = "grey95"),
+      legend.position = "bottom",
+      plot.title = ggplot2::element_text(face = "bold", hjust = 0.5)
+    )
+}
+
+#' Save a plot with safe defaults
+#' @param path Output file path
+#' @param p ggplot object
+#' @param width Plot width in inches
+#' @param height Plot height in inches
+save_plot <- function(path, p, width = 10, height = 6) {
+  dir.create(dirname(path), recursive = TRUE, showWarnings = FALSE)
+  ggplot2::ggsave(path, p, width = width, height = height, limitsize = FALSE)
+}
+
+#' Check if data frame has required columns
+#' @param df Data frame
+#' @param cols Vector of column names
+#' @return Logical
+has_required_cols <- function(df, cols) {
+  all(cols %in% colnames(df))
+}
+
+#' Create violin plot with jittered points
+#' @param df Data frame
+#' @param x_var X-axis variable
+#' @param y_var Y-axis variable
+#' @param fill_var Fill variable (optional)
+#' @param title_txt Plot title
+#' @param x_lab X-axis label
+#' @param y_lab Y-axis label
+#' @return ggplot object
+plot_violin_with_points <- function(df, x_var, y_var, fill_var = NULL,
+                                    title_txt = "", x_lab = "", y_lab = "") {
+  p <- ggplot2::ggplot(df, ggplot2::aes(x = .data[[x_var]], y = .data[[y_var]]))
+
+  if (!is.null(fill_var)) {
+    p <- p + ggplot2::aes(fill = .data[[fill_var]])
+  }
+
+  p <- p +
+    ggplot2::geom_violin(alpha = 0.7, trim = FALSE) +
+    ggplot2::geom_jitter(width = 0.15, alpha = 0.4, size = 1) +
+    ggplot2::stat_summary(fun = median, geom = "crossbar",
+                          width = 0.3, color = "black", linewidth = 0.5) +
+    ggplot2::labs(title = title_txt, x = x_lab, y = y_lab) +
+    theme_tcr()
+
+  p
+}
+
+#' Create trajectory plot for temporal data
+#' @param df Data frame with timepoint and metric columns
+#' @param y_var Metric variable name
+#' @param group_var Grouping variable
+#' @param color_var Color variable
+#' @param title_txt Plot title
+#' @param y_lab Y-axis label
+#' @return ggplot object
+plot_trajectories <- function(df, y_var, group_var = "sample_id",
+                              color_var = "status_3mo", title_txt = "", y_lab = "") {
+  p <- ggplot2::ggplot(df, ggplot2::aes(
+    x = timepoint, y = .data[[y_var]],
+    group = .data[[group_var]], color = .data[[color_var]]
+  )) +
+    ggplot2::geom_line(alpha = 0.4) +
+    ggplot2::geom_point(alpha = 0.6, size = 1.5) +
+    ggplot2::stat_summary(
+      ggplot2::aes(group = .data[[color_var]]),
+      fun = mean, geom = "line",
+      linewidth = 1.5, alpha = 0.9
+    ) +
+    ggplot2::labs(title = title_txt, x = "Timepoint (months)", y = y_lab) +
+    ggplot2::scale_color_manual(values = OUTCOME_COLORS) +
+    theme_tcr()
+
+  p
+}
+
+#' Create ROC curve plot
+#' @param roc_obj pROC roc object
+#' @param title_txt Plot title
+#' @param ci Show confidence interval
+#' @return ggplot object
+plot_roc_curve <- function(roc_obj, title_txt = "ROC Curve", ci = TRUE) {
+  auc_val <- round(pROC::auc(roc_obj), 3)
+
+  df <- data.frame(
+    specificity = roc_obj$specificities,
+    sensitivity = roc_obj$sensitivities
+  )
+
+  p <- ggplot2::ggplot(df, ggplot2::aes(x = 1 - specificity, y = sensitivity)) +
+    ggplot2::geom_line(color = "#440154", linewidth = 1.2) +
+    ggplot2::geom_abline(slope = 1, intercept = 0,
+                         linetype = "dashed", color = "grey50") +
+    ggplot2::annotate("text", x = 0.7, y = 0.3,
+                      label = paste0("AUC = ", auc_val),
+                      size = 5, fontface = "bold") +
+    ggplot2::labs(
+      title = title_txt,
+      x = "1 - Specificity (False Positive Rate)",
+      y = "Sensitivity (True Positive Rate)"
+    ) +
+    ggplot2::coord_equal() +
+    theme_tcr()
+
+  if (ci && requireNamespace("pROC", quietly = TRUE)) {
+    tryCatch({
+      ci_obj <- pROC::ci.se(roc_obj, specificities = seq(0, 1, by = 0.05))
+      ci_df <- data.frame(
+        specificity = as.numeric(rownames(ci_obj)),
+        lower = ci_obj[, 1],
+        upper = ci_obj[, 3]
+      )
+      p <- p + ggplot2::geom_ribbon(
+        data = ci_df,
+        ggplot2::aes(x = 1 - specificity, y = NULL, ymin = lower, ymax = upper),
+        alpha = 0.2, fill = "#440154"
+      )
+    }, error = function(e) NULL)
+  }
+
+  p
+}
+
+#' Create feature importance bar plot
+#' @param importance_df Data frame with feature and importance columns
+#' @param top_n Number of top features to show
+#' @param title_txt Plot title
+#' @return ggplot object
+plot_feature_importance <- function(importance_df, top_n = 15,
+                                    title_txt = "Feature Importance") {
+  if ("MeanDecreaseGini" %in% colnames(importance_df)) {
+    importance_df$importance <- importance_df$MeanDecreaseGini
+  } else if (!"importance" %in% colnames(importance_df)) {
+    importance_df$importance <- importance_df[[2]]
+  }
+
+  if (!"feature" %in% colnames(importance_df)) {
+    importance_df$feature <- rownames(importance_df)
+  }
+
+  top_features <- importance_df %>%
+    dplyr::arrange(dplyr::desc(importance)) %>%
+    dplyr::slice_head(n = top_n)
+
+  p <- ggplot2::ggplot(
+    top_features,
+    ggplot2::aes(x = stats::reorder(feature, importance), y = importance)
+  ) +
+    ggplot2::geom_col(fill = "#21908C", alpha = 0.8) +
+    ggplot2::coord_flip() +
+    ggplot2::labs(title = title_txt, x = "Feature", y = "Importance") +
+    theme_tcr()
+
+  p
+}
+
+# ==============================================================================
+# EXPORTS
+# ==============================================================================
+# All functions in this file are available when sourced.
+# Key functions for external use:
+#   - log_message(), log_warning(), log_error()
+#   - load_config(), create_output_dirs()
+#   - safe_lmer(), safe_anova(), safe_emmeans()
+#   - cohens_d(), cliff_delta()
+#   - add_size_normalized_metrics(), diagnose_size_correlations()
+#   - calculate_adjusted_pairwise()
+#   - theme_tcr(), save_plot(), plot_* functions
+#   - OUTCOME_COLORS, TISSUE_COLORS, HLA_MM_COLORS
