@@ -121,7 +121,7 @@ discover_repertoire_files <- function(cfg) {
 #' @return List with meta and drtc_meta tibbles
 process_metadata <- function(cfg, all_files) {
   # Parse metadata from filenames
-  file_meta <- parse_filename_metadata(all_files)
+  file_meta <- parse_filename_metadata(cfg, all_files)
 
   # Load HLA data if available
   hla_data <- NULL
@@ -161,7 +161,7 @@ process_metadata <- function(cfg, all_files) {
 #' Parse metadata from filename patterns
 #' @param file_paths Vector of file paths
 #' @return Tibble with parsed metadata
-parse_filename_metadata <- function(file_paths) {
+parse_filename_metadata <- function(cfg,file_paths) {
   
   manuscript_meta <- read.delim(cfg$paths$sample_overview)
   
@@ -286,38 +286,81 @@ process_repertoire_files <- function(cfg, all_files, processed_dir) {
 #' @return Tibble with processed repertoire
 read_repertoire_file <- function(file_path, cfg) {
   # Read TSV
-  rep_data <- readr::read_tsv(file_path, show_col_types = FALSE)
-
-  # Standardize column names
-  names(rep_data) <- tolower(names(rep_data))
-
-  # Map to standard column names
-  col_mapping <- c(
-    amino_acid = "aminoacid|cdr3_aa|cdr3aa|cdr3_amino",
-    v = "v_gene|vgene|v_call|trbv",
-    j = "j_gene|jgene|j_call|trbj",
-    reads = "read_count|reads|count|copy",
-    frequency = "frequency|freq|proportion"
-  )
-
-  for (std_name in names(col_mapping)) {
-    pattern <- col_mapping[std_name]
-    matching_col <- grep(pattern, names(rep_data), ignore.case = TRUE, value = TRUE)[1]
-    if (!is.na(matching_col) && matching_col != std_name) {
-      rep_data <- rep_data %>% rename(!!std_name := !!matching_col)
+  rep_data <- readr::read_tsv(file_path, show_col_types = FALSE, skip = 22) 
+    
+    
+    rep_data <- janitor::clean_names(rep_data) 
+  
+  if(!"amino_acid" %in% colnames(rep_data)) {
+    # Try to find CDR3 amino acid column with various names
+    cdr3_cols <- c("aminoacid", "cdr3_aa", "cdr3_amino_acid", "junction_aa", "cdr3aa")
+    for(col in cdr3_cols) {
+      if(col %in% colnames(rep_data)) {
+        rep_data <- rep_data %>% rename(amino_acid = !!sym(col))
+        break
+      }
     }
   }
-
-  # Filter to valid CDR3 sequences
-  if ("amino_acid" %in% names(rep_data)) {
-    rep_data <- rep_data %>%
-      filter(
-        !is.na(amino_acid),
-        nchar(amino_acid) >= 8,
-        nchar(amino_acid) <= 25,
-        !grepl("\\*|_", amino_acid)
-      )
+  
+  # Add count if missing
+  if(!"count" %in% colnames(rep_data)) {
+    rep_data$count <- 1
   }
+  
+  rep_data <- rep_data %>%
+    mutate(
+      v = if_else(is.na(v_gene_name), v_gene_name_ties, v_gene_name),
+      j = if_else(is.na(j_gene_name), j_gene_name_ties, j_gene_name)
+    )
+  
+  
+  rep_data <- rep_data %>%
+    filter(
+      !is.na(amino_acid),
+      amino_acid != "",
+      nchar(amino_acid) >= 5,
+      nchar(amino_acid) <= 25,
+      !str_detect(amino_acid, "\\*|_|X"),
+      count >= 1
+    ) %>%
+    mutate(
+      # Standardize V gene
+      v = str_trim(v),
+      v = case_when(
+        str_detect(v, "^TRBV") ~ v,
+        str_detect(v, "^TRB") ~ v,
+        str_detect(v, "^BV") ~ str_replace(v, "^BV", "TRBV"),
+        str_detect(v, "^V") ~ str_replace(v, "^V", "TRBV"),
+        TRUE ~ paste0("TRBV", v)
+      ),
+      v = str_extract(v, "TRBV[0-9\\-]+"),
+      
+      # Clean J gene if present
+      j = if("j" %in% colnames(.)) {
+        j_clean <- str_trim(j)
+        j_clean <- case_when(
+          str_detect(j_clean, "^TRBJ") ~ j_clean,
+          str_detect(j_clean, "^TRB") ~ j_clean,
+          str_detect(j_clean, "^BJ") ~ str_replace(j_clean, "^BJ", "TRBJ"),
+          str_detect(j_clean, "^J") ~ str_replace(j_clean, "^J", "TRBJ"),
+          TRUE ~ paste0("TRBJ", j_clean)
+        )
+        str_extract(j_clean, "TRBJ[0-9\\-]+")
+      } else {
+        NA_character_
+      }
+    ) %>%
+    group_by(amino_acid, v) %>%
+    summarise(
+      count = sum(count, na.rm = TRUE),
+      j = if("j" %in% colnames(.)) first(na.omit(j)) else NA_character_,
+      .groups = "drop"
+    ) %>%
+    mutate(
+      frequency = count / sum(count),
+      cdr3_length = nchar(amino_acid)
+    ) %>%
+    arrange(desc(count))
 
   rep_data
 }
