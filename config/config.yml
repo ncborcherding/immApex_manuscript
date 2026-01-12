@@ -173,6 +173,36 @@ hla:
   loci: ["A", "B", "C", "DR", "DQ"]
 
 # ------------------------------------------------------------------------------
+# SIZE NORMALIZATION
+# Critical for controlling repertoire size confounding
+# ------------------------------------------------------------------------------
+size_normalization:
+  # Enable size normalization throughout pipeline
+  enabled: TRUE
+
+  # Column containing network size
+  size_column: "n_nodes"
+
+  # Apply log transformation to size
+  log_transform: TRUE
+
+  # Always include log_n_nodes as covariate in statistical models
+  always_include_covariate: TRUE
+
+  # Number of size bins for stratified analyses
+  n_size_bins: 5
+
+  # Metrics to normalize for size
+  metrics_to_normalize:
+    - modularity
+    - mean_degree
+    - global_clustering
+    - n_communities
+    - giant_comp_frac
+    - betweenness_mean
+    - degree_entropy
+
+# ------------------------------------------------------------------------------
 # ADVANCED METRICS
 # Add these metrics to the standard network quantification
 # ------------------------------------------------------------------------------
