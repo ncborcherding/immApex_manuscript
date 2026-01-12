@@ -31,39 +31,36 @@ project/
 │       ├── Sanders_IA_2024_sample_overview.tsv
 │       └── HLA_TCR_Meta.xlsx           # Serological HLA typing data
 ├── R/
-│   ├── 00_streamlined_import.R         # Data import and cleaning
-│   ├── 01_optimized_pipeline.R         # Core network analysis
-│   ├── 02_hla_specific_analysis.R      # HLA allele-specific tests
-│   ├── 03_master_execution.R           # Main execution script
-│   ├── 04_clinical_monitoring.R        # Clinical monitoring analyses
-│   ├── 05_biological_analyses.R        # Biological analyses
-│   ├── 06_network_visualization.R      # Publication network figures
-│   ├── 07_size_diagnostic_figures.R    # Size normalization diagnostics
-│   └── utils/
-│       ├── network_helpers.R           # Network computation utilities
-│       ├── parallel_utils.R            # Parallel processing utilities
-│       ├── plot_helpers.R              # Visualization utilities
-│       ├── size_normalization.R        # Repertoire size adjustment
-│       └── statistical_helpers.R       # Statistical analysis utilities
-├── scripts/
-│   └── run_pipeline.R                  # User-facing execution script
+│   ├── main.R                          # Main orchestration script (entry point)
+│   ├── core/
+│   │   └── utils.R                     # ALL shared utilities (consolidated)
+│   ├── pipeline/
+│   │   ├── 01_import.R                 # Data import and preprocessing
+│   │   ├── 02_networks.R               # Network construction
+│   │   ├── 03_quantify.R               # Metric calculation (30+ features)
+│   │   ├── 04_unify.R                  # Unified dataframe + tissue overlap
+│   │   ├── 05_statistics.R             # Statistical tests + sensitivity
+│   │   ├── 06_predictions.R            # ML predictions (EPV-limited)
+│   │   └── 07_visualizations.R         # Comprehensive visualizations
+│   └── analyses/
+│       ├── hla_analysis.R              # HLA-specific (size-adjusted)
+│       ├── clinical_monitoring.R       # Clinical monitoring (CV-validated)
+│       └── biological_analysis.R       # Biological analyses (size-adjusted)
 ├── tests/
 │   └── testthat/
 │       └── test_core_functions.R       # Unit tests
 └── output/
-    ├── Objects/
-    │   ├── Networks/Stratified/        # Patient-timepoint-tissue networks
-    │   ├── Metrics/Stratified/         # Network metrics
-    │   ├── DRTC/Clones/                # DRTC clone lists
-    │   └── Processed/                  # Cleaned repertoires
-    ├── Summaries/
-    │   ├── unified_graph_metrics.csv   # Main analysis dataframe
+    ├── data/                           # Processed data objects
+    ├── results/                        # Analysis outputs
     │   ├── StatisticalTests/           # All comparison results
-    │   ├── PredictiveModels/           # Random Forest & GLM
+    │   ├── PredictiveModels/           # Elastic net & GLM
     │   ├── HLA_Analysis/               # HLA-specific results
-    │   ├── ClinicalMonitoring/         # Clinical monitoring results
+    │   ├── ClinicalMonitoring/         # Clinical monitoring summaries
     │   └── BiologicalAnalyses/         # Biological analysis results
-    └── Visuals/                        # All plots (PDFs)
+    └── figures/                        # Visualizations (PDFs)
+        ├── main/                       # Main manuscript figures
+        ├── supplementary/              # Supplementary figures
+        └── diagnostics/                # QC/diagnostic plots
 ```
 
 ## Quick Start
@@ -72,105 +69,128 @@ project/
 # Set working directory to project root
 setwd("~/path/to/project")
 
-# Source and run the complete analysis
-source("R/03_master_execution.R")
-results <- run_complete_analysis("config/config.yml")
+# Source the main orchestration script
+source("R/main.R")
 
-# Or run specific steps
-results <- run_selected_steps(
-  "config/config.yml",
-  steps = c("statistics", "visualize", "clinical", "biology")
-)
+# Run the complete pipeline
+results <- run_pipeline("config/config.yml")
 
-# Run only the new clinical and biological analyses
+# Run specific steps
+results <- run_pipeline("config/config.yml",
+                        steps = c("import", "statistics", "visualizations"))
+
+# Run only extended analyses (HLA, clinical, biological)
 results <- run_extended_analyses("config/config.yml")
+
+# Quick analysis workflow
+results <- run_quick_analysis("config/config.yml")
+
+# List available steps
+list_steps()
 ```
 
-## Analysis Steps
-
-The pipeline runs the following steps:
+## Pipeline Steps
 
 | Step | Name | Description |
 |------|------|-------------|
 | 1 | `import` | Import and preprocess TCR repertoire files |
 | 2 | `networks` | Build stratified networks (per patient-timepoint-tissue) |
 | 3 | `quantify` | Calculate network metrics (30+ features) |
-| 4 | `unify` | Create unified analysis dataframe |
-| 4b | `overlap` | Analyze PBMC-Kidney clone overlap |
-| 5 | `statistics` | Run statistical comparisons |
-| 5b | `sensitivity` | Bootstrap stability testing |
-| 6 | `visualize` | Generate comprehensive visualizations |
-| 7 | `predict` | Train predictive models (Random Forest, LOOCV) |
-| 8 | `hla` | HLA allele-specific analysis |
-| 9 | `clinical` | Clinical monitoring analyses |
-| 10 | `biology` | Biological analyses |
-| 11 | `report` | Generate summary report |
+| 4 | `unify` | Create unified dataframe + tissue overlap analysis |
+| 5 | `statistics` | Run statistical comparisons + sensitivity analysis |
+| 6 | `predictions` | Train predictive models (elastic net, CV-validated) |
+| 7 | `visualizations` | Generate comprehensive visualizations |
+| 8 | `hla` | HLA allele-specific analysis (size-adjusted) |
+| 9 | `clinical` | Clinical monitoring analyses (EPV-limited) |
+| 10 | `biology` | Biological analyses (size-adjusted) |
 
-## Clinical Monitoring Analyses (New)
+## Key Features
 
-Located in `R/04_clinical_monitoring.R`:
+### Size Normalization (Critical)
 
-### 1. Trajectory-Based Early Warning System
-- Calculates patient-specific trajectory slopes for network metrics
-- Identifies patients with concerning patterns (declining modularity, expanding DRTCs)
-- Builds predictive model for early rejection detection
+TCR repertoires span several orders of magnitude. **All statistical tests include `log(n_nodes)` as a covariate** to prevent confounding by network size.
 
-### 2. Pre-Transplant Risk Stratification
-- Uses pre-transplant (timepoint 0) network features
-- Builds Random Forest classifier with LOOCV
-- Assigns risk categories (Low/Medium/High)
+```r
+# All models use this form:
+metric ~ predictor + log_n_nodes + covariates + (1|sample_id)
+```
 
-### 3. Tissue-Specific Divergence Analysis
-- Tracks PBMC-Kidney overlap divergence from baseline
-- Identifies patients with high kidney-specific burden
-- Tests association with rejection
+Size-adjusted analyses are applied to:
+- HLA allele associations
+- Biological analyses (V-gene, CDR3 length)
+- Clinical outcome comparisons
 
-### 4. DRTC Network Dynamics Scoring
-- Tracks CD8/CD4 DRTC expansion over time
-- Calculates DRTC dynamics risk score
-- Tests association with clinical outcomes
+### ML Safeguards (Implemented)
 
-### 5. Personalized Monitoring Thresholds
-- Calculates patient-specific reference ranges
-- Flags deviations >2 SD from personal baseline
-- Creates personalized alert system
+- **Events Per Variable (EPV)** rule limits features to `min_events / 5`
+- **Elastic net regularization** (more appropriate than RF for small n)
+- **Cross-validation predictions** used for AUC (not training predictions)
+- **Brier score** reported for calibration assessment
+- **Calibration plots** generated for all predictive models
 
-## Biological Analyses (New)
+### Consolidated Utilities
 
-Located in `R/05_biological_analyses.R`:
+All shared functions are in a single file (`R/core/utils.R`):
+- `log_message()` - Timestamped logging
+- `safe_lmer()`, `safe_anova()`, `safe_emmeans()` - Safe model wrappers
+- `cohens_d()`, `cliff_delta()` - Effect size calculations
+- `add_size_normalized_metrics()` - Size adjustment
+- `theme_tcr()` - Consistent ggplot theme
+- `OUTCOME_COLORS`, `TISSUE_COLORS` - Standard palettes
 
-### 1. HLA-TCR Convergence Analysis
-- Tests if specific HLA alleles drive convergent CDR3 motif selection
-- Position-specific amino acid frequency analysis
-- Chi-square tests for enrichment
+## Clinical Monitoring Analyses
 
-### 2. V-Gene Restriction Analysis
-- V-gene usage patterns and diversity metrics
-- V-gene associations with clinical outcomes
-- DRTC-specific V-gene enrichment
+Located in `R/analyses/clinical_monitoring.R`:
 
-### 3. CDR3 Length Distribution
-- Length statistics by outcome group
-- DRTC vs non-DRTC length comparison
-- Association with rejection
+1. **Trajectory-Based Early Warning**
+   - Patient-specific trajectory slopes
+   - Concerning patterns detection
+   - Regularized predictive model with patient-grouped CV
 
-### 4. DRTC Clustering Analysis
-- DRTC distribution across network communities
-- Hypergeometric test for community enrichment
-- V-gene homogeneity within DRTC clusters
+2. **Pre-Transplant Risk Stratification**
+   - EPV-based feature selection
+   - Elastic net with repeated 5-fold CV
+   - Reports CV-AUC and Brier score
+   - Risk categories (Low/Medium/High)
 
-### 5. Public TCR Identification
-- TCRs shared across 3+ patients
-- HLA association of public TCRs
-- Public DRTC characterization
+3. **Tissue-Specific Divergence**
+   - PBMC-Kidney overlap divergence tracking
+   - High kidney-specific burden identification
 
-### 6. Network vs Diversity Comparison
-- Correlation between network metrics and traditional diversity measures
-- Incremental predictive value of network features
+4. **DRTC Network Dynamics**
+   - CD8/CD4 DRTC expansion tracking
+   - DRTC dynamics risk score
+
+5. **Personalized Monitoring**
+   - Patient-specific reference ranges
+   - Deviation alerting (>2 SD)
+
+## Biological Analyses
+
+Located in `R/analyses/biological_analysis.R`:
+
+1. **HLA-TCR Convergence** - Position-specific CDR3 motif analysis
+2. **V-Gene Restriction** - Usage patterns, outcome associations
+3. **CDR3 Length Distribution** - Length statistics, DRTC comparison
+4. **DRTC Clustering** - Community enrichment, V-gene homogeneity
+5. **Public TCRs** - Shared TCRs across patients
+6. **Network vs Diversity** - Incremental predictive value
+
+## Statistical Testing
+
+| Comparison Type | Test | Multiple Testing |
+|----------------|------|------------------|
+| Group differences (3 groups) | Kruskal-Wallis | N/A |
+| Pairwise comparisons | Wilcoxon rank-sum | Benjamini-Hochberg |
+| Temporal dynamics | Mixed-effects (lme4) | LRT for interactions |
+| Correlations | Spearman's rho | BH-adjusted |
+| Tissue effects | Paired Wilcoxon / LME | N/A |
+
+Effect sizes: Cohen's d, Cliff's delta, R²
 
 ## Configuration
 
-The `config/config.yml` file controls all analysis parameters:
+`config/config.yml`:
 
 ```yaml
 paths:
@@ -182,71 +202,37 @@ filters:
   min_clones: 100
 
 network:
-  similarity_threshold: 0.3      # Edit distance threshold
-  filter_v_gene: TRUE            # Only connect same V-gene clones
+  similarity_threshold: 0.3
+  filter_v_gene: TRUE
+
+size_normalization:
+  enabled: TRUE
+  size_column: "n_nodes"
+  log_transform: TRUE
+  always_include_covariate: TRUE
 
 factors:
   status_levels: ["Stable", "Borderline", "Reject"]
   hla_mismatch_levels: ["0", "1-2", "3-4", "5-6"]
 ```
 
-## Repertoire Size Normalization
+## Network Metrics
 
-**Critical consideration**: TCR repertoires in this dataset span several orders of magnitude (hundreds to hundreds of thousands of clones). Many network metrics correlate with network size, which can confound comparisons.
-
-### How Size is Handled
-
-1. **All statistical models include `log(n_nodes)` as a covariate**
-   ```r
-   metric ~ timepoint * status_3mo + tissue + log_n_nodes + (1|sample_id)
-   ```
-
-2. **Size diagnostic tools** in `R/utils/size_normalization.R`:
-   ```r
-   # Check which metrics are affected by size
-   diagnose_size_correlations(unified_df)
-
-   # Add residualized (size-adjusted) metrics
-   df_norm <- add_size_normalized_metrics(unified_df)
-
-   # Test if findings survive size adjustment
-   run_comprehensive_size_analysis(unified_df, "status_3mo")
-   ```
-
-3. **Diagnostic figures** in `R/07_size_diagnostic_figures.R`:
-   ```r
-   # Generate all size diagnostic figures
-   generate_size_diagnostic_figures(
-     unified_df,
-     output_dir = "output/Visuals/SizeDiagnostics"
-   )
-   ```
-
-### Key Outputs
-
-- `Fig_size_diagnostic_summary.pdf` - Overview of size relationships
-- `Fig_raw_vs_adjusted_comparison.pdf` - Before/after size adjustment
-- `Fig_size_diagnostic_{metric}.pdf` - Per-metric detailed analysis
-- `size_correlation_diagnostics.csv` - R² values for each metric
-- `size_adjusted_associations.csv` - P-values before/after adjustment
-
-## Network Metrics Computed
-
-### Basic Metrics
+### Basic
 - Node count, edge count, density
-- Modularity (Louvain community detection)
+- Modularity (Louvain)
 - Global clustering coefficient
 - Giant component fraction
 
-### Advanced Metrics
+### Advanced
 - Betweenness centralization
 - K-core decomposition
 - Average path length, diameter
 - Degree distribution entropy
 - Global efficiency
 
-### DRTC-Specific Metrics
-- CD8/CD4 DRTC fraction in network
+### DRTC-Specific
+- CD8/CD4 DRTC fraction
 - DRTC connectivity (mean degree)
 - DRTC community enrichment
 - DRTC homophily
@@ -254,7 +240,7 @@ factors:
 ## Dependencies
 
 ```r
-# Core packages
+# Core
 library(tidyverse)
 library(igraph)
 library(lme4)
@@ -263,15 +249,16 @@ library(readxl)
 
 # Machine learning
 library(caret)
-library(randomForest)
+library(glmnet)
 library(pROC)
 
 # Visualization
 library(ggplot2)
 library(ComplexHeatmap)
 library(ggpubr)
+library(patchwork)
 
-# Network analysis (custom)
+# Network analysis
 library(immApex)  # TCR network building
 
 # Parallel processing
@@ -294,12 +281,11 @@ library(future.apply)
 - `public_tcrs.csv` - Shared TCRs across patients
 - `vgene_diversity.csv` - V-gene usage patterns
 - `drtc_clustering_summary.csv` - DRTC cluster analysis
-- `biological_analysis_report.txt` - Summary report
 
 ### Predictive Models
-- `feature_importance.csv` - Variable importance rankings
-- `roc_curve.pdf` - ROC curve visualization
-- `confusion_matrix.txt` - Model performance
+- `feature_importance.csv` - Variable importance
+- `roc_curve.pdf` - ROC visualization
+- Calibration plots for all models
 
 ## References
 
