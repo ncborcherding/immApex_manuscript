@@ -53,20 +53,37 @@ factors:
 # ------------------------------------------------------------------------------
 network:
   # Edit distance threshold (normalized by sequence length)
-  # Higher values = more edges (more connections between sequences)
-  similarity_threshold: 0.3
-  
+  # Lower values = stricter matching, fewer edges
+  # 0.3 means sequences within 30% normalized edit distance are connected
+  distance_threshold: 0.3
+
   # V-gene filtering: only connect clones with identical V-gene
   filter_v_gene: TRUE
-  
+
   # Normalization method: "length" or "none"
   distance_normalization: "length"
-  
+
   # Community detection resolution (higher = more communities)
   community_resolution: 1.0
-  
+
   # Minimum network size to analyze
   min_network_nodes: 10
+
+# ------------------------------------------------------------------------------
+# QUANTIFICATION PARAMETERS
+# ------------------------------------------------------------------------------
+quantification:
+  # Skip expensive O(V*E) or O(V^2) metrics for large networks
+  # Affects: betweenness, constraint, global_efficiency, path metrics
+  skip_expensive: TRUE
+
+  # Node count thresholds for expensive metrics
+  # Networks larger than these will skip the corresponding metrics
+  max_nodes_for_efficiency: 500
+  max_nodes_for_paths: 5000
+
+  # Use edge weights (similarity = 1 - distance) in applicable metrics
+  use_edge_weights: TRUE
 
 # ------------------------------------------------------------------------------
 # STATISTICAL ANALYSIS PARAMETERS

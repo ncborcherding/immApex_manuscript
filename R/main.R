@@ -31,9 +31,14 @@ main_dir <- if (exists("ofile") && !is.null(ofile)) {
   "R"
 }
 
+setwd(substring(main_dir, 1, nchar(main_dir)-2))
+
 # Source core utilities
 cat("Loading core utilities...\n")
 source(file.path(main_dir, "core", "utils.R"))
+
+# Loading the required packages
+load_required_packages()
 
 # ==============================================================================
 # SOURCE ALL PIPELINE MODULES

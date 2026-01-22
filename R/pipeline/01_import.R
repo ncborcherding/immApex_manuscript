@@ -286,10 +286,10 @@ process_repertoire_files <- function(cfg, all_files, processed_dir) {
 #' @return Tibble with processed repertoire
 read_repertoire_file <- function(file_path, cfg) {
   # Read TSV
-  rep_data <- readr::read_tsv(file_path, show_col_types = FALSE, skip = 22) 
+  rep_data <- suppressWarnings(readr::read_tsv(file_path, show_col_types = FALSE, skip = 22))
     
     
-    rep_data <- janitor::clean_names(rep_data) 
+  rep_data <- janitor::clean_names(rep_data) 
   
   if(!"amino_acid" %in% colnames(rep_data)) {
     # Try to find CDR3 amino acid column with various names
@@ -311,6 +311,28 @@ read_repertoire_file <- function(file_path, cfg) {
     mutate(
       v = if_else(is.na(v_gene_name), v_gene_name_ties, v_gene_name),
       j = if_else(is.na(j_gene_name), j_gene_name_ties, j_gene_name)
+    ) %>%
+    mutate(
+      v = str_split(v, ",") %>%
+        lapply(function(genes) {
+          base_genes <- str_replace_all(genes, "TCRBV", "TRBV")
+          base_genes <- str_extract(base_genes, "TRBV[0-9]{2}")
+          base_genes <- str_replace(base_genes, "TRBV0([1-9])", "TRBV\\1")
+          paste(unique(base_genes), collapse = ",")
+        }) %>%
+        unlist(),
+      j = str_split(j, ",") %>%
+        lapply(function(genes) {
+          base_genes <- str_replace_all(genes, "TCRBJ", "TRBJ")
+          base_genes <- str_extract(base_genes, "TRBJ[0-9]{2}")
+          base_genes <- str_replace(base_genes, "TRBJ0([1-9])", "TRBJ\\1")
+          paste(unique(base_genes), collapse = ",")
+        }) %>%
+        unlist()
+    ) %>%
+    mutate(
+      v = str_remove(v, ",.*"),
+      j = str_remove(j, ",.*")
     )
   
   
@@ -334,7 +356,7 @@ read_repertoire_file <- function(file_path, cfg) {
         TRUE ~ paste0("TRBV", v)
       ),
       v = str_extract(v, "TRBV[0-9\\-]+"),
-      
+
       # Clean J gene if present
       j = if("j" %in% colnames(.)) {
         j_clean <- str_trim(j)

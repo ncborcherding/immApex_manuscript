@@ -54,7 +54,7 @@ run_unify <- function(cfg, import_results) {
 #' @return Unified tibble with all metrics
 build_unified_dataframe <- function(cfg, import_results) {
 
-  metrics_dir <- file.path(cfg$paths$processed_dir, "Metrics", "Stratified")
+  metrics_dir <- file.path(cfg$paths$processed_dir, "Metrics")
   metric_files <- list.files(metrics_dir, pattern = "_Metrics\\.rds$", full.names = TRUE)
 
   if (length(metric_files) == 0) {
@@ -161,7 +161,7 @@ build_unified_dataframe <- function(cfg, import_results) {
 #' @return Tibble with overlap statistics
 analyze_tissue_overlap <- function(cfg, unified_df) {
 
-  network_dir <- file.path(cfg$paths$processed_dir, "Networks", "Stratified")
+  network_dir <- file.path(cfg$paths$processed_dir, "Networks")
   output_dir <- file.path(cfg$paths$summary_dir, "TissueOverlap")
   dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
 

@@ -9,7 +9,7 @@
 #
 # Depends on: R/core/utils.R, immApex package
 # Inputs: Processed repertoires, metadata
-# Outputs: Network objects (.rds files in Networks/Stratified/)
+# Outputs: Network objects (.rds files in Networks/)
 #
 # ==============================================================================
 
@@ -21,13 +21,15 @@
 #'
 #' Creates sequence similarity networks using edit distance with V-gene filtering.
 #' Networks are stratified by patient, timepoint, and tissue type.
+#' Supports parallel processing via future package.
 #'
 #' @param cfg Configuration list from load_config()
 #' @param import_results Results from run_import()
 #' @param force Rebuild networks even if they exist
+#' @param parallel Use parallel processing (requires future plan to be set)
 #' @return List with drtc_clones (for downstream use)
 #' @export
-run_networks <- function(cfg, import_results, force = FALSE) {
+run_networks <- function(cfg, import_results, force = FALSE, parallel = FALSE) {
   log_message("STEP 02: NETWORK CONSTRUCTION")
   log_message("═══════════════════════════════════════════════════════")
 
@@ -36,8 +38,8 @@ run_networks <- function(cfg, import_results, force = FALSE) {
   repertoire_list <- import_results$repertoire_list
 
   # Create output directories
-  network_dir <- file.path(cfg$paths$processed_dir, "Networks", "Stratified")
-  drtc_dir <- file.path(cfg$paths$processed_dir, "DRTC", "Clones")
+  network_dir <- file.path(cfg$paths$processed_dir, "Networks")
+  drtc_dir <- file.path(cfg$paths$processed_dir, "DRTC")
   dir.create(network_dir, recursive = TRUE, showWarnings = FALSE)
   dir.create(drtc_dir, recursive = TRUE, showWarnings = FALSE)
 
@@ -53,46 +55,99 @@ run_networks <- function(cfg, import_results, force = FALSE) {
   timepoints <- cfg$filters$time_keep
   tissues <- c("PBMC", "Kidney")
 
-  n_total <- length(patient_ids) * length(timepoints) * length(tissues)
-  n_built <- 0
-  n_skipped <- 0
+  # Create job list for all combinations
+  jobs <- expand.grid(
+    patient = patient_ids,
+    timepoint = timepoints,
+    tissue = tissues,
+    stringsAsFactors = FALSE
+  )
 
-  for (patient in patient_ids) {
-    patient_meta <- meta %>% filter(sample_id == patient)
+  # Filter to jobs that need processing
+  jobs$network_file <- file.path(
+    network_dir,
+    sprintf("%s_tp%02d_%s_Network.rds", jobs$patient, jobs$timepoint, jobs$tissue)
+  )
+  jobs$exists <- file.exists(jobs$network_file)
 
-    for (tp in timepoints) {
-      for (tissue in tissues) {
-        # Get metadata for this combination
-        subset_meta <- patient_meta %>%
-          filter(timepoint == tp, tissue == !!tissue)
+  if (!force) {
+    jobs_to_run <- jobs[!jobs$exists, ]
+    n_skipped <- sum(jobs$exists)
+  } else {
+    jobs_to_run <- jobs
+    n_skipped <- 0
+  }
 
-        if (nrow(subset_meta) == 0) next
+  log_message(sprintf("  %d networks to build, %d already exist", nrow(jobs_to_run), n_skipped))
 
-        # Output file name
-        network_file <- file.path(
-          network_dir,
-          sprintf("%s_tp%02d_%s_Network.rds", patient, tp, tissue)
-        )
+  if (nrow(jobs_to_run) == 0) {
+    log_message("Network building complete: 0 built, all cached")
+    return(list(drtc_clones = drtc_clones))
+  }
 
-        # Skip if exists and not forcing
-        if (!force && file.exists(network_file)) {
-          n_skipped <- n_skipped + 1
-          next
-        }
+  # Build networks (parallel or sequential)
+  if (parallel && requireNamespace("future.apply", quietly = TRUE)) {
+    log_message("  Using parallel processing...")
 
-        # Build network
+    results <- future.apply::future_lapply(
+      seq_len(nrow(jobs_to_run)),
+      function(i) {
+        job <- jobs_to_run[i, ]
+        patient_meta <- meta[meta$sample_id == job$patient, ]
+        subset_meta <- patient_meta[
+          patient_meta$timepoint == job$timepoint &
+          patient_meta$tissue == job$tissue, ]
+
+        if (nrow(subset_meta) == 0) return(NULL)
+
         network <- build_single_network(
           cfg = cfg,
           subset_meta = subset_meta,
           repertoire_list = repertoire_list,
           drtc_clones = drtc_clones,
-          patient = patient
+          patient = job$patient
         )
 
         if (!is.null(network)) {
-          saveRDS(network, network_file)
-          n_built <- n_built + 1
+          saveRDS(network, job$network_file)
+          return(TRUE)
         }
+        return(FALSE)
+      },
+      future.seed = TRUE
+    )
+
+    n_built <- sum(unlist(results), na.rm = TRUE)
+
+  } else {
+    # Sequential processing
+    n_built <- 0
+
+    for (i in seq_len(nrow(jobs_to_run))) {
+      job <- jobs_to_run[i, ]
+
+      if (i %% 10 == 0 || i == nrow(jobs_to_run)) {
+        log_progress(i, nrow(jobs_to_run),
+                     sprintf("%s_tp%02d_%s", job$patient, job$timepoint, job$tissue))
+      }
+
+      patient_meta <- meta %>% filter(sample_id == job$patient)
+      subset_meta <- patient_meta %>%
+        filter(timepoint == job$timepoint, tissue == job$tissue)
+
+      if (nrow(subset_meta) == 0) next
+
+      network <- build_single_network(
+        cfg = cfg,
+        subset_meta = subset_meta,
+        repertoire_list = repertoire_list,
+        drtc_clones = drtc_clones,
+        patient = job$patient
+      )
+
+      if (!is.null(network)) {
+        saveRDS(network, job$network_file)
+        n_built <- n_built + 1
       }
     }
   }
@@ -196,7 +251,7 @@ build_single_network <- function(cfg, subset_meta, repertoire_list, drtc_clones,
       filter.v = cfg$network$filter_v_gene,
       normalize = cfg$network$distance_normalization,
       ids = combined_rep$amino_acid,
-      threshold = cfg$network$similarity_threshold
+      threshold = cfg$network$distance_threshold
     )
 
     if (is.null(network_edges) || nrow(network_edges) == 0) {
@@ -219,8 +274,16 @@ build_single_network <- function(cfg, subset_meta, repertoire_list, drtc_clones,
       }
     }
 
+    # Pre-compute edge keys for faster temporal comparison
+    edge_keys <- paste(
+      pmin(network_edges$from, network_edges$to),
+      pmax(network_edges$from, network_edges$to),
+      sep = "-"
+    )
+    
     list(
       edges = network_edges,
+      edge_keys = edge_keys,  
       node_meta = node_meta,
       drtc_labels = drtc_labels,
       metadata = subset_meta
@@ -240,7 +303,7 @@ build_single_network <- function(cfg, subset_meta, repertoire_list, drtc_clones,
 #' @return File path
 get_network_path <- function(cfg, patient, timepoint, tissue) {
   file.path(
-    cfg$paths$processed_dir, "Networks", "Stratified",
+    cfg$paths$processed_dir, "Networks",
     sprintf("%s_tp%02d_%s_Network.rds", patient, timepoint, tissue)
   )
 }
@@ -264,7 +327,7 @@ load_network <- function(cfg, patient, timepoint, tissue) {
 #' @param cfg Configuration
 #' @return Tibble with network info
 list_networks <- function(cfg) {
-  network_dir <- file.path(cfg$paths$processed_dir, "Networks", "Stratified")
+  network_dir <- file.path(cfg$paths$processed_dir, "Networks")
 
   if (!dir.exists(network_dir)) {
     return(tibble(

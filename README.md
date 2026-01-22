@@ -202,7 +202,7 @@ filters:
   min_clones: 100
 
 network:
-  similarity_threshold: 0.3
+  distance_threshold: 0.3  # Normalized edit distance threshold
   filter_v_gene: TRUE
 
 size_normalization:
