@@ -246,10 +246,7 @@ run_pipeline <- function(
     log_message("STEP 5: STATISTICAL ANALYSIS")
     log_message("----------------------------")
 
-    # Get unified dataframe
-    unified_df <- get_unified_df(results, cfg)
-
-    results$statistics <- run_statistics(cfg, unified_df, run_sensitivity = TRUE)
+    results$statistics <- run_statistics(cfg, results$unify$unified_df, run_sensitivity = TRUE)
   }
 
   # ==========================================================================

@@ -101,15 +101,25 @@ run_statistics <- function(cfg, unified_df, run_sensitivity = TRUE) {
 #' @param cfg Configuration
 #' @return Prepared analysis dataframe
 prepare_analysis_data <- function(unified_df, cfg) {
-  unified_df %>%
+  df <- unified_df %>%
     filter(!is.na(sample_id), !is.na(tissue), !is.na(timepoint)) %>%
     mutate(
       tissue = factor(tissue),
-      status_3mo = factor(status_3mo, levels = cfg$factors$status_levels),
       timepoint_factor = factor(timepoint),
       log_n_nodes = if (!"log_n_nodes" %in% names(.)) log10(n_nodes + 1) else log_n_nodes,
       log_n_edges = if ("n_edges" %in% names(.)) log10(n_edges + 1) else NA_real_
     )
+
+  # Only convert status_3mo to factor if it exists
+
+  if ("status_3mo" %in% colnames(df)) {
+    df <- df %>%
+      mutate(status_3mo = factor(status_3mo, levels = cfg$factors$status_levels))
+  } else {
+    log_warning("status_3mo column not found in unified dataframe - clinical outcome analyses will be skipped")
+  }
+
+  df
 }
 
 # ==============================================================================
