@@ -196,9 +196,11 @@ parse_filename_metadata <- function(cfg,file_paths) {
         str_detect(tissue, "PBMC|Peripheral|Blood") ~ "PBMC",
         str_detect(tissue, "Kidney|Biopsy|Graft") ~ "Kidney",
         TRUE ~ tissue
-      )
+      ),
+      # Rename status to status_3mo for consistency with downstream pipeline
+      status_3mo = status
     ) %>%
-    dplyr::select(file_name, sample_id, tissue, induction, time_numeric, timepoint)
+    dplyr::select(file_name, sample_id, tissue, induction, time_numeric, timepoint, status_3mo)
 
   return(tags)
 }

@@ -79,24 +79,36 @@ build_unified_dataframe <- function(cfg, import_results) {
   if (!is.null(import_results$metadata$meta)) {
     meta <- import_results$metadata$meta
 
-    if ("status" %in% colnames(meta) && "sample_id" %in% colnames(meta)) {
+    # Check for status_3mo or status column in metadata
+    status_col <- if ("status_3mo" %in% colnames(meta)) "status_3mo" else if ("status" %in% colnames(meta)) "status" else NULL
+
+    if (!is.null(status_col) && "sample_id" %in% colnames(meta)) {
       patient_status <- meta %>%
-        select(sample_id, status) %>%
+        select(sample_id, !!sym(status_col)) %>%
         distinct(sample_id, .keep_all = TRUE) %>%
-        rename(status_corrected = status)
+        rename(status_from_meta = !!sym(status_col))
 
       all_graph_metrics <- all_graph_metrics %>%
         left_join(patient_status, by = "sample_id") %>%
         mutate(
-          status_3mo = coalesce(status_corrected, as.character(status_3mo))
+          # Use metadata status, fall back to existing status_3mo if present
+          status_3mo = if ("status_3mo" %in% names(.)) {
+            coalesce(status_from_meta, as.character(status_3mo))
+          } else {
+            status_from_meta
+          }
         ) %>%
-        select(-status_corrected)
+        select(-status_from_meta)
     }
   }
 
-  # Convert to ordered factor
+  # Convert to ordered factor (only if status_3mo exists)
   status_levels <- cfg$factors$status_levels %||% c("Stable", "Borderline", "Reject")
-  all_graph_metrics$status_3mo <- factor(all_graph_metrics$status_3mo, levels = status_levels)
+  if ("status_3mo" %in% colnames(all_graph_metrics)) {
+    all_graph_metrics$status_3mo <- factor(all_graph_metrics$status_3mo, levels = status_levels)
+  } else {
+    log_warning("status_3mo column not found - clinical status information unavailable")
+  }
 
   # Fix HLA mismatch categories
   if ("hla_mismatch_num" %in% colnames(all_graph_metrics)) {
