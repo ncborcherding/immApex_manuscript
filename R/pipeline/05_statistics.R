@@ -73,7 +73,7 @@ run_statistics <- function(cfg, unified_df, run_sensitivity = TRUE) {
   results$clinical <- run_clinical_analysis(analysis_df, available_metrics)
 
   log_message("[4/6] HLA mismatch analysis...")
-  results$hla <- run_hla_analysis(analysis_df, available_metrics)
+  results$hla <- run_hla_mismatch_tests(analysis_df, available_metrics)
 
   log_message("[5/6] DRTC-specific analysis...")
   results$drtc <- run_drtc_analysis(analysis_df)
@@ -303,11 +303,11 @@ run_clinical_analysis <- function(analysis_df, metrics) {
 # HLA MISMATCH ANALYSIS
 # ==============================================================================
 
-#' Run HLA mismatch analysis
+#' Run HLA mismatch statistical tests (simple version for statistics pipeline)
 #' @param analysis_df Prepared dataframe
 #' @param metrics Metrics to analyze
 #' @return List of HLA analysis results
-run_hla_analysis <- function(analysis_df, metrics) {
+run_hla_mismatch_tests <- function(analysis_df, metrics) {
   results <- list()
 
   if (!"hla_mismatch_cat" %in% names(analysis_df) &&
