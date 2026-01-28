@@ -643,9 +643,13 @@ analyze_hla_mismatch <- function(unified_df, hla_data, cfg) {
   log_message("    Creating HLA mismatch visualizations...")
 
   # Correlation heatmap (using size-adjusted residuals)
-  cor_matrix <- analysis_df %>%
+  # Ensure hla_mismatch is numeric and select only numeric metrics
+  cor_data <- analysis_df %>%
+    dplyr::mutate(hla_mismatch = as.numeric(hla_mismatch)) %>%
     dplyr::select(hla_mismatch, dplyr::all_of(available_metrics)) %>%
-    cor(use = "pairwise.complete.obs", method = "spearman")
+    dplyr::select(where(is.numeric))
+
+  cor_matrix <- cor(cor_data, use = "pairwise.complete.obs", method = "spearman")
 
   pdf(file.path(hla_viz_dir, "hla_mismatch_correlations.pdf"), width = 8, height = 8)
   corrplot::corrplot(cor_matrix, method = "color", type = "upper",
