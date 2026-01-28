@@ -282,7 +282,12 @@ run_pipeline <- function(
       if (file.exists(stats_cache)) readRDS(stats_cache) else NULL
     }
 
+    # Run standard visualizations
     results$visualizations <- run_visualizations(cfg, unified_df, stat_results)
+
+    # Run extended comprehensive visualizations
+    log_message("Running extended visualizations...")
+    results$extended_visualizations <- run_extended_visualizations(cfg, unified_df, stat_results)
   }
 
   # ==========================================================================
@@ -330,13 +335,25 @@ run_pipeline <- function(
     log_message("BIOLOGICAL ANALYSES")
     log_message("-------------------")
 
-    unified_df <- get_unified_df(results, cfg)
+    unified_df <- results$unify$unified_df
 
-    # Get node metrics if available
+    # Get node metrics if available (check multiple possible locations)
     node_metrics <- NULL
-    node_cache <- file.path(cfg$paths$data_dir, "node_metrics.rds")
-    if (file.exists(node_cache)) {
-      node_metrics <- readRDS(node_cache)
+    node_cache_paths <- c(
+      file.path(cfg$paths$processed_dir, "Metrics", "node_level_metrics.rds"),
+      file.path(cfg$paths$data_dir, "node_metrics.rds"),
+      file.path(cfg$paths$data_dir, "node_level_metrics.rds")
+    )
+    for (node_path in node_cache_paths) {
+      if (file.exists(node_path)) {
+        log_message(sprintf("Loading node metrics from: %s", node_path))
+        node_metrics <- readRDS(node_path)
+        break
+      }
+    }
+    if (is.null(node_metrics)) {
+      log_message("WARNING: No node_metrics found. Run 'quantify' step to generate them.")
+      log_message(sprintf("  Searched: %s", paste(node_cache_paths, collapse = ", ")))
     }
 
     # Get HLA data if available
