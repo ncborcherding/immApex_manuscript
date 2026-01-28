@@ -1279,9 +1279,17 @@ run_biological_analysis <- function(
   # Generate summary report
   generate_biological_report(results, output_dir)
 
+  # Generate visualizations
+  log_message("[7/7] Generating biological analysis visualizations...")
+  viz_dir <- file.path(cfg$paths$viz_dir, "BiologicalAnalyses")
+  results$visualization_paths <- generate_biological_visualizations(
+    results, unified_df, node_metrics, viz_dir
+  )
+
   log_message("===============================================================")
   log_message("BIOLOGICAL ANALYSES COMPLETE")
   log_message(sprintf("Output directory: %s", output_dir))
+  log_message(sprintf("Visualization directory: %s", viz_dir))
   log_message("===============================================================")
 
   return(results)
@@ -1399,4 +1407,505 @@ generate_biological_report <- function(results, output_dir) {
   cat("\n===============================================================\n")
 
   sink()
+}
+
+
+# ==============================================================================
+# COMPREHENSIVE BIOLOGICAL ANALYSIS VISUALIZATIONS
+# ==============================================================================
+
+#' Generate comprehensive biological analysis visualizations
+#' @param results Results from run_biological_analysis
+#' @param unified_df Unified dataframe
+#' @param node_metrics Node-level metrics (optional)
+#' @param output_dir Output directory for figures
+#' @return List of figure paths
+generate_biological_visualizations <- function(results, unified_df, node_metrics = NULL, output_dir) {
+
+  log_message("Generating biological analysis visualizations...")
+
+  dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
+  figures <- list()
+
+  # Define outcome colors
+  OUTCOME_COLORS <- c("Stable" = "#27AE60", "Borderline" = "#F39C12", "Reject" = "#E74C3C")
+
+  # ==========================================================================
+  # 1. V-GENE DIVERSITY VISUALIZATIONS
+  # ==========================================================================
+
+  if (!is.null(results$vgene_diversity)) {
+    vgene_df <- results$vgene_diversity
+
+    # V-gene entropy by outcome
+    if ("vgene_entropy" %in% colnames(vgene_df) && "status_3mo" %in% colnames(vgene_df)) {
+      vgene_plot_df <- vgene_df %>% filter(!is.na(status_3mo))
+
+      if (nrow(vgene_plot_df) > 10) {
+        kw_p <- tryCatch(kruskal.test(vgene_entropy ~ status_3mo, vgene_plot_df)$p.value, error = function(e) NA)
+
+        p <- ggplot(vgene_plot_df, aes(x = status_3mo, y = vgene_entropy, fill = status_3mo)) +
+          geom_violin(alpha = 0.7) +
+          geom_boxplot(width = 0.15, fill = "white", outlier.shape = NA) +
+          geom_jitter(width = 0.1, alpha = 0.4, size = 1.5) +
+          scale_fill_manual(values = OUTCOME_COLORS) +
+          facet_wrap(~tissue) +
+          labs(
+            title = "V-Gene Usage Entropy by Clinical Outcome",
+            subtitle = sprintf("Kruskal-Wallis p = %.4f (higher entropy = more diverse V-gene usage)", kw_p),
+            x = "Clinical Outcome",
+            y = "V-Gene Entropy (Shannon)"
+          ) +
+          theme_bw(base_size = 12) +
+          theme(plot.title = element_text(face = "bold"), legend.position = "none")
+
+        ggsave(file.path(output_dir, "vgene_entropy_by_outcome.pdf"), p, width = 10, height = 6)
+        figures$vgene_entropy <- file.path(output_dir, "vgene_entropy_by_outcome.pdf")
+      }
+    }
+
+    # V-gene richness
+    if ("vgene_richness" %in% colnames(vgene_df) && "status_3mo" %in% colnames(vgene_df)) {
+      vgene_plot_df <- vgene_df %>% filter(!is.na(status_3mo))
+
+      if (nrow(vgene_plot_df) > 10) {
+        kw_p <- tryCatch(kruskal.test(vgene_richness ~ status_3mo, vgene_plot_df)$p.value, error = function(e) NA)
+
+        p <- ggplot(vgene_plot_df, aes(x = status_3mo, y = vgene_richness, fill = status_3mo)) +
+          geom_violin(alpha = 0.7) +
+          geom_boxplot(width = 0.15, fill = "white", outlier.shape = NA) +
+          geom_jitter(width = 0.1, alpha = 0.4, size = 1.5) +
+          scale_fill_manual(values = OUTCOME_COLORS) +
+          facet_wrap(~tissue) +
+          labs(
+            title = "V-Gene Richness by Clinical Outcome",
+            subtitle = sprintf("Kruskal-Wallis p = %.4f", kw_p),
+            x = "Clinical Outcome",
+            y = "Number of Unique V-Genes"
+          ) +
+          theme_bw(base_size = 12) +
+          theme(plot.title = element_text(face = "bold"), legend.position = "none")
+
+        ggsave(file.path(output_dir, "vgene_richness_by_outcome.pdf"), p, width = 10, height = 6)
+        figures$vgene_richness <- file.path(output_dir, "vgene_richness_by_outcome.pdf")
+      }
+    }
+
+    # Temporal V-gene entropy
+    if ("vgene_entropy" %in% colnames(vgene_df) && "timepoint" %in% colnames(vgene_df)) {
+      vgene_plot_df <- vgene_df %>% filter(!is.na(status_3mo), !is.na(timepoint))
+
+      if (nrow(vgene_plot_df) > 20) {
+        p <- ggplot(vgene_plot_df, aes(x = timepoint, y = vgene_entropy, color = status_3mo, group = sample_id)) +
+          geom_line(alpha = 0.3) +
+          geom_point(alpha = 0.5, size = 1.5) +
+          stat_summary(aes(group = status_3mo), fun = mean, geom = "line", linewidth = 2) +
+          stat_summary(aes(group = status_3mo, fill = status_3mo), fun.data = mean_se,
+                       geom = "ribbon", alpha = 0.15, color = NA) +
+          scale_color_manual(values = OUTCOME_COLORS) +
+          scale_fill_manual(values = OUTCOME_COLORS) +
+          facet_wrap(~tissue) +
+          labs(
+            title = "V-Gene Entropy Temporal Trajectories",
+            x = "Months Post-Transplant",
+            y = "V-Gene Entropy",
+            color = "Outcome"
+          ) +
+          theme_bw(base_size = 12) +
+          theme(plot.title = element_text(face = "bold"))
+
+        ggsave(file.path(output_dir, "vgene_entropy_temporal.pdf"), p, width = 12, height = 6)
+        figures$vgene_temporal <- file.path(output_dir, "vgene_entropy_temporal.pdf")
+      }
+    }
+  }
+
+  # ==========================================================================
+  # 2. CDR3 LENGTH VISUALIZATIONS
+  # ==========================================================================
+
+  if (!is.null(results$cdr3_length) && !is.null(results$cdr3_length$stats)) {
+    cdr3_df <- results$cdr3_length$stats
+
+    # CDR3 mean length by outcome
+    if ("mean_length" %in% colnames(cdr3_df) && "status_3mo" %in% colnames(cdr3_df)) {
+      cdr3_plot_df <- cdr3_df %>% filter(!is.na(status_3mo))
+
+      if (nrow(cdr3_plot_df) > 10) {
+        kw_p <- tryCatch(kruskal.test(mean_length ~ status_3mo, cdr3_plot_df)$p.value, error = function(e) NA)
+
+        p <- ggplot(cdr3_plot_df, aes(x = status_3mo, y = mean_length, fill = status_3mo)) +
+          geom_violin(alpha = 0.7) +
+          geom_boxplot(width = 0.15, fill = "white", outlier.shape = NA) +
+          geom_jitter(width = 0.1, alpha = 0.4, size = 1.5) +
+          scale_fill_manual(values = OUTCOME_COLORS) +
+          facet_wrap(~tissue) +
+          labs(
+            title = "Mean CDR3 Length by Clinical Outcome",
+            subtitle = sprintf("Kruskal-Wallis p = %.4f", kw_p),
+            x = "Clinical Outcome",
+            y = "Mean CDR3 Length (amino acids)"
+          ) +
+          theme_bw(base_size = 12) +
+          theme(plot.title = element_text(face = "bold"), legend.position = "none")
+
+        ggsave(file.path(output_dir, "cdr3_mean_length_by_outcome.pdf"), p, width = 10, height = 6)
+        figures$cdr3_length <- file.path(output_dir, "cdr3_mean_length_by_outcome.pdf")
+      }
+    }
+
+    # CDR3 length entropy
+    if ("length_entropy" %in% colnames(cdr3_df) && "status_3mo" %in% colnames(cdr3_df)) {
+      cdr3_plot_df <- cdr3_df %>% filter(!is.na(status_3mo))
+
+      if (nrow(cdr3_plot_df) > 10) {
+        kw_p <- tryCatch(kruskal.test(length_entropy ~ status_3mo, cdr3_plot_df)$p.value, error = function(e) NA)
+
+        p <- ggplot(cdr3_plot_df, aes(x = status_3mo, y = length_entropy, fill = status_3mo)) +
+          geom_violin(alpha = 0.7) +
+          geom_boxplot(width = 0.15, fill = "white", outlier.shape = NA) +
+          geom_jitter(width = 0.1, alpha = 0.4, size = 1.5) +
+          scale_fill_manual(values = OUTCOME_COLORS) +
+          facet_wrap(~tissue) +
+          labs(
+            title = "CDR3 Length Entropy by Clinical Outcome",
+            subtitle = sprintf("Kruskal-Wallis p = %.4f (higher = more length diversity)", kw_p),
+            x = "Clinical Outcome",
+            y = "CDR3 Length Entropy"
+          ) +
+          theme_bw(base_size = 12) +
+          theme(plot.title = element_text(face = "bold"), legend.position = "none")
+
+        ggsave(file.path(output_dir, "cdr3_length_entropy_by_outcome.pdf"), p, width = 10, height = 6)
+        figures$cdr3_entropy <- file.path(output_dir, "cdr3_length_entropy_by_outcome.pdf")
+      }
+    }
+  }
+
+  # ==========================================================================
+  # 3. PUBLIC TCR VISUALIZATIONS
+  # ==========================================================================
+
+  if (!is.null(results$public_tcrs) && !is.null(results$public_tcrs$tcr_data)) {
+    public_df <- results$public_tcrs$tcr_data
+
+    # Public TCR sharing distribution
+    if ("n_patients" %in% colnames(public_df)) {
+      sharing_summary <- public_df %>%
+        dplyr::count(n_patients, name = "n_tcrs")
+
+      p <- ggplot(sharing_summary, aes(x = factor(n_patients), y = n_tcrs)) +
+        geom_col(fill = "#3498DB", alpha = 0.8) +
+        labs(
+          title = "Distribution of Public TCR Sharing",
+          subtitle = sprintf("Total public TCRs: %d", nrow(public_df)),
+          x = "Number of Patients Sharing TCR",
+          y = "Number of TCRs"
+        ) +
+        theme_bw(base_size = 12) +
+          theme(plot.title = element_text(face = "bold"))
+
+      ggsave(file.path(output_dir, "public_tcr_sharing_distribution.pdf"), p, width = 8, height = 6)
+      figures$public_sharing <- file.path(output_dir, "public_tcr_sharing_distribution.pdf")
+    }
+
+    # Public TCR by outcome association
+    if (!is.null(results$public_tcrs$outcome_association)) {
+      outcome_df <- results$public_tcrs$outcome_association
+
+      if (nrow(outcome_df) > 0) {
+        p <- ggplot(outcome_df, aes(x = reorder(cdr3_aa, -effect_size), y = effect_size, fill = enriched_in)) +
+          geom_col(alpha = 0.8) +
+          coord_flip() +
+          scale_fill_manual(values = c("Reject" = "#E74C3C", "Stable" = "#27AE60", "Borderline" = "#F39C12")) +
+          labs(
+            title = "Public TCRs: Outcome Associations",
+            subtitle = "Effect size = difference in frequency between outcomes",
+            x = "CDR3 Sequence",
+            y = "Effect Size",
+            fill = "Enriched In"
+          ) +
+          theme_bw(base_size = 12) +
+          theme(
+            plot.title = element_text(face = "bold"),
+            axis.text.y = element_text(size = 8)
+          )
+
+        ggsave(file.path(output_dir, "public_tcr_outcome_associations.pdf"), p, width = 10, height = 8)
+        figures$public_outcome <- file.path(output_dir, "public_tcr_outcome_associations.pdf")
+      }
+    }
+  }
+
+  # ==========================================================================
+  # 4. DRTC CLUSTERING VISUALIZATIONS
+  # ==========================================================================
+
+  if (!is.null(results$drtc_clustering)) {
+    # DRTC enrichment by community
+    if (!is.null(results$drtc_clustering$community_enrichment)) {
+      enrich_df <- results$drtc_clustering$community_enrichment
+
+      if (nrow(enrich_df) > 5 && "enrichment_pval" %in% names(enrich_df) && "drtc_fraction" %in% names(enrich_df)) {
+        # Top enriched communities
+        top_communities <- enrich_df %>%
+          dplyr::arrange(enrichment_pval) %>%
+          head(20)
+
+        p <- ggplot(top_communities, aes(x = reorder(community_id, -log10(enrichment_pval)),
+                                         y = -log10(enrichment_pval), fill = drtc_fraction)) +
+          geom_col(alpha = 0.8) +
+          geom_hline(yintercept = -log10(0.05), linetype = "dashed", color = "red") +
+          scale_fill_gradient2(low = "blue", mid = "white", high = "red", midpoint = 0.5) +
+          coord_flip() +
+          labs(
+            title = "DRTC Enrichment by Community",
+            subtitle = "Red dashed line: p = 0.05",
+            x = "Community ID",
+            y = "-log10(p-value)",
+            fill = "DRTC\nFraction"
+          ) +
+          theme_bw(base_size = 12) +
+          theme(plot.title = element_text(face = "bold"))
+
+        ggsave(file.path(output_dir, "drtc_community_enrichment.pdf"), p, width = 10, height = 8)
+        figures$drtc_enrichment <- file.path(output_dir, "drtc_community_enrichment.pdf")
+      }
+    }
+  }
+
+  # ==========================================================================
+  # 5. NETWORK VS DIVERSITY METRICS
+  # ==========================================================================
+
+  if (!is.null(results$network_vs_diversity)) {
+    # Correlation heatmap between network and diversity metrics
+    if (!is.null(results$network_vs_diversity$correlation_matrix)) {
+      cor_matrix <- results$network_vs_diversity$correlation_matrix
+
+      if (is.matrix(cor_matrix) && nrow(cor_matrix) > 2) {
+        # Convert to long format for ggplot
+        cor_long <- reshape2::melt(cor_matrix)
+        colnames(cor_long) <- c("Metric1", "Metric2", "Correlation")
+
+        p <- ggplot(cor_long, aes(x = Metric1, y = Metric2, fill = Correlation)) +
+          geom_tile(color = "white") +
+          geom_text(aes(label = sprintf("%.2f", Correlation)), size = 3) +
+          scale_fill_gradient2(low = "#3498DB", mid = "white", high = "#E74C3C", midpoint = 0) +
+          labs(
+            title = "Network vs Traditional Diversity Metrics",
+            subtitle = "Spearman correlation coefficients",
+            x = "",
+            y = ""
+          ) +
+          theme_bw(base_size = 12) +
+          theme(
+            plot.title = element_text(face = "bold"),
+            axis.text.x = element_text(angle = 45, hjust = 1)
+          )
+
+        ggsave(file.path(output_dir, "network_diversity_correlation.pdf"), p, width = 10, height = 8)
+        figures$network_diversity_cor <- file.path(output_dir, "network_diversity_correlation.pdf")
+      }
+    }
+
+    # Individual metric comparison (use outcome_prediction_comparison which has metric-level data)
+    if (!is.null(results$network_vs_diversity$outcome_prediction_comparison)) {
+      comp_df <- results$network_vs_diversity$outcome_prediction_comparison
+
+      if (is.data.frame(comp_df) && nrow(comp_df) > 0 &&
+          "metric" %in% colnames(comp_df) && "p_value" %in% colnames(comp_df)) {
+        # Use -log10(p_value) as the measure of predictive strength
+        comp_df <- comp_df %>%
+          dplyr::mutate(neg_log_p = -log10(pmax(p_value, 1e-10)))
+
+        p <- ggplot(comp_df, aes(x = reorder(metric, neg_log_p), y = neg_log_p, fill = metric_type)) +
+          geom_col(alpha = 0.8) +
+          geom_hline(yintercept = -log10(0.05), linetype = "dashed", color = "red") +
+          coord_flip() +
+          scale_fill_manual(values = c("network" = "#3498DB", "diversity" = "#E74C3C")) +
+          labs(
+            title = "Predictive Value: Network vs Diversity Metrics",
+            subtitle = "Statistical significance for outcome prediction (red line: p = 0.05)",
+            x = "Metric",
+            y = "-log10(p-value)",
+            fill = "Metric Type"
+          ) +
+          theme_bw(base_size = 12) +
+          theme(plot.title = element_text(face = "bold"))
+
+        ggsave(file.path(output_dir, "network_diversity_predictive.pdf"), p, width = 10, height = 8)
+        figures$network_diversity_pred <- file.path(output_dir, "network_diversity_predictive.pdf")
+      }
+    }
+
+    # Summary comparison by metric type
+    if (!is.null(results$network_vs_diversity$metric_type_comparison)) {
+      summary_df <- results$network_vs_diversity$metric_type_comparison
+
+      if (is.data.frame(summary_df) && nrow(summary_df) > 0) {
+        p <- ggplot(summary_df, aes(x = metric_type, y = n_significant, fill = metric_type)) +
+          geom_col(alpha = 0.8) +
+          geom_text(aes(label = paste0(n_significant, "/", n_metrics)), vjust = -0.5) +
+          scale_fill_manual(values = c("network" = "#3498DB", "diversity" = "#E74C3C")) +
+          labs(
+            title = "Network vs Diversity: Significant Metrics",
+            subtitle = "Number of metrics significantly associated with outcome",
+            x = "Metric Type",
+            y = "Number of Significant Metrics",
+            fill = "Metric Type"
+          ) +
+          theme_bw(base_size = 12) +
+          theme(
+            plot.title = element_text(face = "bold"),
+            legend.position = "none"
+          )
+
+        ggsave(file.path(output_dir, "network_diversity_summary.pdf"), p, width = 8, height = 6)
+        figures$network_diversity_summary <- file.path(output_dir, "network_diversity_summary.pdf")
+      }
+    }
+  }
+
+  # ==========================================================================
+  # 6. COMBINED BIOLOGICAL SUMMARY FIGURE
+  # ==========================================================================
+
+  summary_plots <- list()
+
+  # V-gene entropy if available
+  if (!is.null(results$vgene_diversity) && "vgene_entropy" %in% colnames(results$vgene_diversity)) {
+    vgene_df <- results$vgene_diversity %>% filter(!is.na(status_3mo))
+    if (nrow(vgene_df) > 10) {
+      summary_plots$vgene <- ggplot(vgene_df, aes(x = status_3mo, y = vgene_entropy, fill = status_3mo)) +
+        geom_boxplot(alpha = 0.7) +
+        scale_fill_manual(values = OUTCOME_COLORS) +
+        labs(title = "A. V-Gene Entropy", x = "", y = "Entropy") +
+        theme_bw(base_size = 10) +
+        theme(legend.position = "none")
+    }
+  }
+
+  # CDR3 length if available
+  if (!is.null(results$cdr3_length$stats) && "mean_length" %in% colnames(results$cdr3_length$stats)) {
+    cdr3_df <- results$cdr3_length$stats %>% filter(!is.na(status_3mo))
+    if (nrow(cdr3_df) > 10) {
+      summary_plots$cdr3 <- ggplot(cdr3_df, aes(x = status_3mo, y = mean_length, fill = status_3mo)) +
+        geom_boxplot(alpha = 0.7) +
+        scale_fill_manual(values = OUTCOME_COLORS) +
+        labs(title = "B. Mean CDR3 Length", x = "", y = "Length (aa)") +
+        theme_bw(base_size = 10) +
+        theme(legend.position = "none")
+    }
+  }
+
+  # Public TCR count if available
+  if (!is.null(results$public_tcrs$tcr_data) && "n_patients" %in% colnames(results$public_tcrs$tcr_data)) {
+    sharing_df <- results$public_tcrs$tcr_data %>%
+      dplyr::count(n_patients)
+    summary_plots$public <- ggplot(sharing_df, aes(x = factor(n_patients), y = n)) +
+      geom_col(fill = "#3498DB", alpha = 0.8) +
+      labs(title = "C. Public TCR Sharing", x = "Patients", y = "N TCRs") +
+      theme_bw(base_size = 10)
+  }
+
+  # Network vs diversity comparison if available
+  if (!is.null(results$network_vs_diversity$outcome_prediction_comparison) &&
+      "p_value" %in% colnames(results$network_vs_diversity$outcome_prediction_comparison)) {
+    comp_df <- results$network_vs_diversity$outcome_prediction_comparison %>%
+      dplyr::mutate(neg_log_p = -log10(pmax(p_value, 1e-10)))
+
+    summary_plots$network_div <- ggplot(comp_df, aes(x = reorder(metric, neg_log_p),
+                                                      y = neg_log_p, fill = metric_type)) +
+      geom_col(alpha = 0.8) +
+      geom_hline(yintercept = -log10(0.05), linetype = "dashed", color = "red") +
+      coord_flip() +
+      scale_fill_manual(values = c("network" = "#3498DB", "diversity" = "#E74C3C")) +
+      labs(title = "D. Metric Predictive Value", x = "", y = "-log10(p)", fill = "Type") +
+      theme_bw(base_size = 10) +
+      theme(legend.position = "bottom")
+  }
+
+  if (length(summary_plots) >= 2) {
+    combined <- patchwork::wrap_plots(summary_plots, ncol = 2) +
+      patchwork::plot_annotation(
+        title = "Biological Analysis Summary",
+        subtitle = "V-gene diversity, CDR3 length, public TCRs, and network vs diversity comparison"
+      )
+
+    ggsave(file.path(output_dir, "biological_analysis_summary.pdf"), combined, width = 12, height = 10)
+    figures$summary <- file.path(output_dir, "biological_analysis_summary.pdf")
+  }
+
+  # ==========================================================================
+  # 7. STATISTICAL SUMMARY TABLE
+  # ==========================================================================
+
+  # Create a summary of all statistical tests performed
+  stats_summary <- tibble::tibble()
+
+  # V-gene stats
+  if (!is.null(results$vgene_diversity) && "vgene_entropy" %in% colnames(results$vgene_diversity)) {
+    vgene_df <- results$vgene_diversity %>% dplyr::filter(!is.na(status_3mo))
+    if (nrow(vgene_df) > 10) {
+      kw <- tryCatch(kruskal.test(vgene_entropy ~ status_3mo, vgene_df), error = function(e) NULL)
+      if (!is.null(kw)) {
+        stats_summary <- dplyr::bind_rows(stats_summary, tibble::tibble(
+          Analysis = "V-gene Entropy", Test = "Kruskal-Wallis",
+          p_value = kw$p.value, Significant = kw$p.value < 0.05
+        ))
+      }
+    }
+  }
+
+  # CDR3 stats
+  if (!is.null(results$cdr3_length$stats) && "mean_length" %in% colnames(results$cdr3_length$stats)) {
+    cdr3_df <- results$cdr3_length$stats %>% dplyr::filter(!is.na(status_3mo))
+    if (nrow(cdr3_df) > 10) {
+      kw <- tryCatch(kruskal.test(mean_length ~ status_3mo, cdr3_df), error = function(e) NULL)
+      if (!is.null(kw)) {
+        stats_summary <- dplyr::bind_rows(stats_summary, tibble::tibble(
+          Analysis = "CDR3 Mean Length", Test = "Kruskal-Wallis",
+          p_value = kw$p.value, Significant = kw$p.value < 0.05
+        ))
+      }
+    }
+  }
+
+  # Network vs diversity incremental value
+  if (!is.null(results$network_vs_diversity$incremental_value)) {
+    stats_summary <- dplyr::bind_rows(stats_summary, tibble::tibble(
+      Analysis = "Network adds value over diversity", Test = "Likelihood Ratio",
+      p_value = results$network_vs_diversity$incremental_value$lrt_p_value,
+      Significant = results$network_vs_diversity$incremental_value$lrt_p_value < 0.05
+    ))
+  }
+
+  if (nrow(stats_summary) > 0) {
+    readr::write_csv(stats_summary, file.path(output_dir, "biological_stats_summary.csv"))
+
+    # Visual summary
+    p <- ggplot(stats_summary, aes(x = reorder(Analysis, -log10(p_value)),
+                                    y = -log10(p_value), fill = Significant)) +
+      geom_col(alpha = 0.8) +
+      geom_hline(yintercept = -log10(0.05), linetype = "dashed", color = "red") +
+      coord_flip() +
+      scale_fill_manual(values = c("TRUE" = "#27AE60", "FALSE" = "#95A5A6")) +
+      labs(
+        title = "Biological Analysis Statistical Summary",
+        subtitle = "Red line: p = 0.05 significance threshold",
+        x = "",
+        y = "-log10(p-value)",
+        fill = "Significant"
+      ) +
+      theme_bw(base_size = 12) +
+      theme(plot.title = element_text(face = "bold"))
+
+    ggsave(file.path(output_dir, "biological_stats_summary.pdf"), p, width = 10, height = 6)
+    figures$stats_summary <- file.path(output_dir, "biological_stats_summary.pdf")
+  }
+
+  log_message(sprintf("  Generated %d biological analysis visualizations", length(figures)))
+
+  figures
 }
