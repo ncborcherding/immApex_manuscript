@@ -25,13 +25,22 @@ cat("================================================================\n")
 # Get the directory where main.R is located
 main_dir <- if (exists("ofile") && !is.null(ofile)) {
   dirname(ofile)
-} else if (rstudioapi::isAvailable()) {
+} else if (rstudioapi::isAvailable() && !is.null(rstudioapi::getSourceEditorContext()$path)) {
   dirname(rstudioapi::getSourceEditorContext()$path)
 } else {
   "R"
 }
 
-setwd(substring(main_dir, 1, nchar(main_dir)-2))
+# Set working directory to project root (parent of R directory)
+# Only change if not already in correct location
+project_root <- if (main_dir == "R") {
+  getwd()  # Assume already in project root
+} else {
+  dirname(main_dir)  # Go up one level from R/
+}
+if (dir.exists(project_root) && dir.exists(file.path(project_root, "R"))) {
+  setwd(project_root)
+}
 
 # Source core utilities
 cat("Loading core utilities...\n")
@@ -53,23 +62,6 @@ pipeline_files <- list.files(
 )
 
 for (f in sort(pipeline_files)) {
-  cat(sprintf("  Sourcing: %s\n", basename(f)))
-  source(f)
-}
-
-# ==============================================================================
-# SOURCE ALL ANALYSIS MODULES
-# ==============================================================================
-
-cat("Loading analysis modules...\n")
-
-analysis_files <- list.files(
-  file.path(main_dir, "analyses"),
-  pattern = "\\.R$",
-  full.names = TRUE
-)
-
-for (f in sort(analysis_files)) {
   cat(sprintf("  Sourcing: %s\n", basename(f)))
   source(f)
 }
@@ -132,10 +124,7 @@ run_pipeline <- function(
     "unify",        # 04: Unified dataframe
     "statistics",   # 05: Statistical tests
     "predictions",  # 06: ML predictions
-    "visualizations", # 07: Visualizations
-    "hla",          # HLA-specific analysis
-    "clinical",     # Clinical monitoring
-    "biology"       # Biological analyses
+    "visualizations" # 07: Visualizations
   )
 
   # Determine which steps to run
@@ -246,7 +235,9 @@ run_pipeline <- function(
     log_message("STEP 5: STATISTICAL ANALYSIS")
     log_message("----------------------------")
 
-    results$statistics <- run_statistics(cfg, results$unify$unified_df, run_sensitivity = TRUE)
+    unified_df <- get_unified_df(results, cfg)
+
+    results$statistics <- run_statistics(cfg, unified_df, run_sensitivity = TRUE)
   }
 
   # ==========================================================================
@@ -261,6 +252,12 @@ run_pipeline <- function(
     unified_df <- get_unified_df(results, cfg)
 
     results$predictions <- run_predictions(cfg, unified_df)
+
+    # Run robustness analysis for generalizability
+    log_message("")
+    log_message("STEP 6b: ROBUSTNESS ANALYSIS")
+    log_message("----------------------------")
+    results$robustness <- run_robustness_analysis(cfg, unified_df)
   }
 
   # ==========================================================================
@@ -278,96 +275,24 @@ run_pipeline <- function(
     stat_results <- if (!is.null(results$statistics)) {
       results$statistics
     } else {
-      stats_cache <- file.path(cfg$paths$summary_dir, "statistical_results.rds")
-      if (file.exists(stats_cache)) readRDS(stats_cache) else NULL
+      # Try possible cache locations
+      stats_cache <- file.path(cfg$paths$summary_dir, "StatisticalTests", "all_statistical_tests.rds")
+      if (file.exists(stats_cache)) {
+        readRDS(stats_cache)
+      } else NULL
     }
 
-    # Run standard visualizations
-    results$visualizations <- run_visualizations(cfg, unified_df, stat_results)
-
-    # Run extended comprehensive visualizations
-    log_message("Running extended visualizations...")
-    results$extended_visualizations <- run_extended_visualizations(cfg, unified_df, stat_results)
-  }
-
-  # ==========================================================================
-  # HLA-SPECIFIC ANALYSIS
-  # ==========================================================================
-
-  if ("hla" %in% run_steps) {
-    log_message("")
-    log_message("HLA-SPECIFIC ANALYSIS")
-    log_message("---------------------")
-
-    unified_df <- get_unified_df(results, cfg)
-
-    results$hla <- run_hla_analysis(cfg, unified_df)
-  }
-
-  # ==========================================================================
-  # CLINICAL MONITORING
-  # ==========================================================================
-
-  if ("clinical" %in% run_steps) {
-    log_message("")
-    log_message("CLINICAL MONITORING")
-    log_message("-------------------")
-
-    unified_df <- get_unified_df(results, cfg)
-
-    # Get overlap results if available
-    overlap_results <- if (!is.null(results$unify$overlap_results)) {
-      results$unify$overlap_results
+    # Get prediction results if available
+    prediction_results <- if (!is.null(results$predictions)) {
+      results$predictions
     } else {
-      overlap_cache <- file.path(cfg$paths$summary_dir, "tissue_overlap.csv")
-      if (file.exists(overlap_cache)) readr::read_csv(overlap_cache, show_col_types = FALSE) else NULL
+      pred_cache <- file.path(cfg$paths$summary_dir, "PredictiveModels", "prediction_results.rds")
+      if (file.exists(pred_cache)) readRDS(pred_cache) else NULL
     }
 
-    results$clinical <- run_clinical_monitoring(unified_df, overlap_results, cfg)
-  }
+    # Run standard visualizations (with prediction results)
+    results$visualizations <- run_visualizations(cfg, unified_df, stat_results, prediction_results)
 
-  # ==========================================================================
-  # BIOLOGICAL ANALYSES
-  # ==========================================================================
-
-  if ("biology" %in% run_steps) {
-    log_message("")
-    log_message("BIOLOGICAL ANALYSES")
-    log_message("-------------------")
-
-    unified_df <- results$unify$unified_df
-
-    # Get node metrics if available (check multiple possible locations)
-    node_metrics <- NULL
-    node_cache_paths <- c(
-      file.path(cfg$paths$processed_dir, "Metrics", "node_level_metrics.rds"),
-      file.path(cfg$paths$data_dir, "node_metrics.rds"),
-      file.path(cfg$paths$data_dir, "node_level_metrics.rds")
-    )
-    for (node_path in node_cache_paths) {
-      if (file.exists(node_path)) {
-        log_message(sprintf("Loading node metrics from: %s", node_path))
-        node_metrics <- readRDS(node_path)
-        break
-      }
-    }
-    if (is.null(node_metrics)) {
-      log_message("WARNING: No node_metrics found. Run 'quantify' step to generate them.")
-      log_message(sprintf("  Searched: %s", paste(node_cache_paths, collapse = ", ")))
-    }
-
-    # Get HLA data if available
-    hla_data <- tryCatch({
-      readxl::read_excel(cfg$paths$supplemental_xlsx) %>%
-        janitor::clean_names()
-    }, error = function(e) NULL)
-
-    results$biology <- run_biological_analysis(
-      node_metrics = node_metrics,
-      unified_df = unified_df,
-      hla_data = hla_data,
-      cfg = cfg
-    )
   }
 
   # ==========================================================================
@@ -429,14 +354,6 @@ get_unified_df <- function(results, cfg) {
 # CONVENIENCE FUNCTIONS
 # ==============================================================================
 
-#' Run only extended analyses (HLA, clinical, biological)
-#' @param config_path Path to configuration file
-#' @return Analysis results
-run_extended_analyses <- function(config_path = "config/config.yml") {
-  run_pipeline(config_path, steps = c("hla", "clinical", "biology"))
-}
-
-
 #' Run quick analysis (import + statistics + visualizations)
 #' @param config_path Path to configuration file
 #' @return Analysis results
@@ -465,14 +382,10 @@ list_steps <- function() {
   cat("  statistics    - Run statistical comparisons + sensitivity analysis\n")
   cat("  predictions   - Train predictive models (elastic net, CV-validated)\n")
   cat("  visualizations - Generate comprehensive visualizations\n")
-  cat("  hla           - HLA allele-specific analysis (size-adjusted)\n")
-  cat("  clinical      - Clinical monitoring analyses (EPV-limited, CV-validated)\n")
-  cat("  biology       - Biological analyses (V-gene, CDR3, public TCRs)\n")
   cat("\n")
   cat("Usage examples:\n")
   cat("  run_pipeline('config/config.yml')                      # All steps\n")
   cat("  run_pipeline('config/config.yml', steps = c('import', 'statistics'))\n")
-  cat("  run_extended_analyses('config/config.yml')             # HLA + clinical + biology\n")
   cat("  run_quick_analysis('config/config.yml')                # Quick workflow\n")
   cat("\n")
 }
@@ -486,6 +399,5 @@ cat("\n")
 cat("Pipeline ready. Available commands:\n")
 cat("  run_pipeline()           - Run the complete analysis pipeline\n")
 cat("  run_quick_analysis()     - Quick analysis (import -> stats -> viz)\n")
-cat("  run_extended_analyses()  - Extended analyses (HLA, clinical, biology)\n")
 cat("  list_steps()             - Show available pipeline steps\n")
 cat("\n")
