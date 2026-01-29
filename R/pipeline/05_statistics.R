@@ -18,6 +18,9 @@
 #
 # ==============================================================================
 
+# Set global seed for reproducibility in bootstrap/permutation tests
+STATISTICS_SEED <- 42
+
 # ==============================================================================
 # MAIN STATISTICS FUNCTION
 # ==============================================================================
@@ -43,9 +46,52 @@ run_statistics <- function(cfg, unified_df, run_sensitivity = TRUE) {
   # Prepare data
   analysis_df <- prepare_analysis_data(unified_df, cfg)
 
-  # Define metrics to analyze
-  network_metrics <- c("modularity", "density", "mean_degree",
-                       "global_clust_coef", "giant_comp_frac", "n_communities")
+  # Define metrics to analyze - COMPREHENSIVE LIST
+  # Core topology
+  core_metrics <- c("modularity", "density", "mean_degree", "giant_comp_frac",
+                    "n_nodes", "n_edges", "log_n_nodes", "log_n_edges")
+
+  # Degree distribution
+  degree_metrics <- c("sd_degree", "degree_variance", "degree_cv", "degree_entropy")
+
+  # Strength/weight
+  strength_metrics <- c("mean_strength", "sd_strength", "mean_edge_weight",
+                        "strength_variance", "strength_cv")
+
+  # Clustering
+  clustering_metrics <- c("global_clust_coef", "mean_local_clust", "mean_local_clust_weighted")
+
+  # Component/community
+  component_metrics <- c("n_components", "n_communities", "max_kcore",
+                         "mean_kcore", "frac_in_max_core")
+
+  # Path/distance
+  path_metrics <- c("avg_path_length", "diameter")
+
+  # DRTC
+  drtc_metrics <- c("CD8_DRTC_fraction", "CD8_DRTC_connectivity",
+                    "CD4_DRTC_fraction", "CD4_DRTC_connectivity",
+                    "mix_drtc_drtc", "mix_drtc_nond", "DRTC_assortativity")
+
+  # Temporal
+  temporal_metrics <- c("node_turnover", "node_retention", "edge_jaccard")
+
+  # Size-adjusted
+  resid_metrics <- c("modularity_resid", "mean_degree_resid", "n_communities_resid",
+                     "giant_comp_frac_resid", "degree_entropy_resid",
+                     "global_clust_coef_resid", "mean_local_clust_resid",
+                     "mean_betweenness_resid", "density_resid")
+
+  # Size-scaled
+  scaled_metrics <- c("modularity_scaled_by_size", "mean_degree_scaled_by_size",
+                      "n_communities_scaled_by_size", "giant_comp_frac_scaled_by_size",
+                      "degree_entropy_scaled_by_size")
+
+  # Combine all
+  network_metrics <- unique(c(core_metrics, degree_metrics, strength_metrics, clustering_metrics,
+                              component_metrics, path_metrics, drtc_metrics, temporal_metrics,
+                              resid_metrics, scaled_metrics))
+
   available_metrics <- intersect(network_metrics, colnames(analysis_df))
 
   log_message(sprintf("Analyzing %d network metrics", length(available_metrics)))
@@ -452,7 +498,7 @@ run_sensitivity_analysis <- function(cfg, unified_df, metrics, output_dir) {
 #' @param n_boot Number of bootstrap iterations
 #' @return Bootstrap results
 bootstrap_metric_stability <- function(df, metric, group_var, n_boot = 500) {
-  set.seed(42)
+  set.seed(STATISTICS_SEED)
 
   p_values <- replicate(n_boot, {
     boot_df <- df %>% sample_frac(1, replace = TRUE)
@@ -642,6 +688,13 @@ generate_statistics_report <- function(results, output_dir) {
                                 metric, results$clinical[[metric]]$p_value))
     }
   }
+
+  # Add session info for reproducibility
+  report_lines <- c(report_lines, "",
+                    "SESSION INFORMATION",
+                    "-------------------",
+                    "For reproducibility:",
+                    capture.output(sessionInfo()))
 
   # Write report
   writeLines(report_lines, file.path(output_dir, "statistics_report.txt"))
