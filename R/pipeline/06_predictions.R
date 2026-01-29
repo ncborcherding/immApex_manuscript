@@ -632,28 +632,39 @@ generate_prediction_plots <- function(roc_obj, predictions, y_true, output_dir,
 calculate_feature_importance <- function(model_results, output_dir) {
   coefs <- model_results$coefficients
 
-  if (nrow(coefs) == 0) {
-    return(tibble(feature = character(), importance = numeric()))
+  # Handle NULL or empty coefficients
+  if (is.null(coefs) || !is.data.frame(coefs) || nrow(coefs) == 0) {
+    log_message("  No non-zero coefficients found - skipping feature importance plot")
+    return(tibble::tibble(feature = character(), importance = numeric()))
   }
 
   importance_df <- coefs %>%
-    mutate(
+    dplyr::mutate(
       importance = abs(coefficient),
       direction = ifelse(coefficient > 0, "Higher = More Risk", "Higher = Less Risk")
     ) %>%
-    arrange(desc(importance))
+    dplyr::arrange(dplyr::desc(importance))
 
-  # Save
-  write_csv(importance_df, file.path(output_dir, "feature_importance.csv"))
+  # Save CSV
+  readr::write_csv(importance_df, file.path(output_dir, "feature_importance.csv"))
+  log_message(sprintf("  Saved feature importance for %d features", nrow(importance_df)))
 
-  # Plot
-  importance_plot <- plot_feature_importance(
-    importance_df %>% rename(MeanDecreaseGini = importance),
-    top_n = 15,
-    title_txt = "Feature Coefficients (Elastic Net)"
-  )
+  # Plot - only if we have features to plot
+  if (nrow(importance_df) > 0) {
+    tryCatch({
+      importance_plot <- plot_feature_importance(
+        importance_df %>% dplyr::rename(MeanDecreaseGini = importance),
+        top_n = min(15, nrow(importance_df)),
+        title_txt = "Feature Coefficients (Elastic Net)"
+      )
 
-  save_plot(file.path(output_dir, "feature_importance.pdf"), importance_plot)
+      plot_path <- file.path(output_dir, "feature_importance.pdf")
+      save_plot(plot_path, importance_plot, width = 8, height = 6)
+      log_message(sprintf("  Saved feature importance plot: %s", basename(plot_path)))
+    }, error = function(e) {
+      log_warning(sprintf("Could not create feature importance plot: %s", e$message))
+    })
+  }
 
   importance_df
 }

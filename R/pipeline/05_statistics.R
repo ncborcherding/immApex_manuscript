@@ -303,7 +303,13 @@ run_tissue_analysis <- function(analysis_df, metrics) {
 # CLINICAL OUTCOME ANALYSIS
 # ==============================================================================
 
-#' Run clinical outcome analysis
+#' Run clinical outcome analysis with proper repeated measures handling
+#'
+#' IMPORTANT: This analysis properly accounts for the repeated measures structure
+#' of the data (multiple timepoints and tissues per patient) using mixed-effects
+#' models. Simple Kruskal-Wallis tests are included for reference but the primary
+#' inference should be based on the mixed-effects model results.
+#'
 #' @param analysis_df Prepared dataframe
 #' @param metrics Metrics to analyze
 #' @return List of clinical analysis results
@@ -312,30 +318,157 @@ run_clinical_analysis <- function(analysis_df, metrics) {
 
   for (metric in metrics) {
     tryCatch({
-      # Kruskal-Wallis test
+      result <- list()
+
+      # ===========================================================================
+      # PRIMARY ANALYSIS: Mixed-effects model (accounts for repeated measures)
+      # ===========================================================================
+      # This is the statistically appropriate approach for longitudinal data
+      # Random intercept for patient accounts for within-patient correlation
+
+      formula_str <- paste0(metric, " ~ status_3mo + tissue + timepoint + ",
+                            "log_n_nodes + (1|sample_id)")
+      mixed_model <- safe_lmer(as.formula(formula_str), analysis_df)
+
+      if (!is.null(mixed_model)) {
+        # Type III ANOVA for outcome effect
+        anova_result <- safe_anova(mixed_model, type = 3)
+        result$mixed_model <- mixed_model
+        result$mixed_anova <- anova_result
+
+        # Extract outcome p-value from ANOVA
+        # Note: car::Anova on lmer uses "Pr(>Chisq)" column
+        if (!is.null(anova_result) && "status_3mo" %in% rownames(anova_result)) {
+          # Check which p-value column exists
+          p_col <- if ("Pr(>Chisq)" %in% colnames(anova_result)) {
+            "Pr(>Chisq)"
+          } else if ("Pr(>F)" %in% colnames(anova_result)) {
+            "Pr(>F)"
+          } else {
+            NA
+          }
+          result$mixed_p_value <- if (!is.na(p_col)) anova_result["status_3mo", p_col] else NA
+        } else {
+          result$mixed_p_value <- NA
+        }
+
+        # Pairwise contrasts using emmeans if available
+        if (requireNamespace("emmeans", quietly = TRUE)) {
+          emm <- tryCatch({
+            emmeans::emmeans(mixed_model, pairwise ~ status_3mo)
+          }, error = function(e) NULL)
+
+          if (!is.null(emm)) {
+            result$emmeans_contrasts <- as.data.frame(emm$contrasts)
+          }
+        }
+      }
+
+      # ===========================================================================
+      # TISSUE-STRATIFIED ANALYSIS: Separate models per tissue
+      # ===========================================================================
+      result$tissue_stratified <- list()
+
+      for (tissue_type in c("PBMC", "Kidney")) {
+        tissue_df <- analysis_df %>% dplyr::filter(tissue == tissue_type)
+
+        if (nrow(tissue_df) >= 20 && length(unique(tissue_df$sample_id)) >= 10) {
+          formula_tissue <- paste0(metric, " ~ status_3mo + timepoint + ",
+                                   "log_n_nodes + (1|sample_id)")
+          tissue_model <- safe_lmer(as.formula(formula_tissue), tissue_df)
+
+          if (!is.null(tissue_model)) {
+            tissue_anova <- safe_anova(tissue_model, type = 3)
+            tissue_p <- NA
+            if (!is.null(tissue_anova) && "status_3mo" %in% rownames(tissue_anova)) {
+              p_col <- if ("Pr(>Chisq)" %in% colnames(tissue_anova)) "Pr(>Chisq)" else if ("Pr(>F)" %in% colnames(tissue_anova)) "Pr(>F)" else NA
+              tissue_p <- if (!is.na(p_col)) tissue_anova["status_3mo", p_col] else NA
+            }
+
+            result$tissue_stratified[[tissue_type]] <- list(
+              model = tissue_model,
+              anova = tissue_anova,
+              p_value = tissue_p,
+              n_samples = nrow(tissue_df),
+              n_patients = length(unique(tissue_df$sample_id))
+            )
+          }
+        }
+      }
+
+      # ===========================================================================
+      # BASELINE-ONLY SENSITIVITY ANALYSIS: One observation per patient
+      # ===========================================================================
+      # This avoids repeated measures entirely by using only baseline data
+      baseline_df <- analysis_df %>%
+        dplyr::filter(timepoint == 0) %>%
+        dplyr::group_by(sample_id) %>%
+        dplyr::slice(1) %>%
+        dplyr::ungroup()
+
+      if (nrow(baseline_df) >= 15) {
+        kw_baseline <- safe_kruskal(
+          as.formula(paste(metric, "~ status_3mo")),
+          baseline_df
+        )
+        result$baseline_kw <- kw_baseline
+        result$baseline_p_value <- if (!is.null(kw_baseline)) kw_baseline$p.value else NA
+      }
+
+      # ===========================================================================
+      # PATIENT-LEVEL SUMMARY SENSITIVITY: Average per patient across timepoints
+      # ===========================================================================
+      patient_summary <- analysis_df %>%
+        dplyr::group_by(sample_id, status_3mo) %>%
+        dplyr::summarise(
+          mean_metric = mean(.data[[metric]], na.rm = TRUE),
+          .groups = "drop"
+        ) %>%
+        dplyr::filter(!is.na(mean_metric))
+
+      if (nrow(patient_summary) >= 15) {
+        kw_patient <- safe_kruskal(
+          mean_metric ~ status_3mo,
+          patient_summary
+        )
+        result$patient_summary_kw <- kw_patient
+        result$patient_summary_p_value <- if (!is.null(kw_patient)) kw_patient$p.value else NA
+      }
+
+      # ===========================================================================
+      # REFERENCE: Simple Kruskal-Wallis (pooled, for comparison only)
+      # ===========================================================================
+      # NOTE: This does NOT account for repeated measures and is included only
+
+      # for comparison/legacy purposes. Do not use for primary inference.
       kw_test <- safe_kruskal(
         as.formula(paste(metric, "~ status_3mo")),
         analysis_df
       )
+      result$kruskal_wallis_pooled <- kw_test
+      result$pooled_p_value <- if (!is.null(kw_test)) kw_test$p.value else NA
 
-      # Pairwise comparisons with BH correction
+      # Pairwise comparisons (on pooled data, for reference)
       pairwise <- calculate_adjusted_pairwise(
         analysis_df, metric, "status_3mo",
         method = "wilcox.test", p_adjust_method = "BH"
       )
+      result$pairwise_pooled <- pairwise
 
       # Group summaries
       group_stats <- summarize_by_group(analysis_df, metric, "status_3mo")
+      result$group_stats <- group_stats
 
-      results[[metric]] <- list(
-        kruskal_wallis = kw_test,
-        p_value = if (!is.null(kw_test)) kw_test$p.value else NA,
-        pairwise = pairwise,
-        group_stats = group_stats
-      )
+      # Use mixed model p-value as primary result
+      result$p_value <- result$mixed_p_value %||% result$pooled_p_value
 
-      log_message(sprintf("  %s: Kruskal p = %.4f",
-                          metric, results[[metric]]$p_value %||% NA))
+      results[[metric]] <- result
+
+      # Log both mixed and pooled p-values for transparency
+      log_message(sprintf("  %s: Mixed-model p = %.4f (Pooled KW p = %.4f)",
+                          metric,
+                          result$mixed_p_value %||% NA,
+                          result$pooled_p_value %||% NA))
 
     }, error = function(e) {
       results[[metric]] <- list(error = e$message)
@@ -349,7 +482,12 @@ run_clinical_analysis <- function(analysis_df, metrics) {
 # HLA MISMATCH ANALYSIS
 # ==============================================================================
 
-#' Run HLA mismatch statistical tests (simple version for statistics pipeline)
+#' Run HLA mismatch statistical tests with tissue stratification
+#'
+#' HLA effects may differ between peripheral blood (systemic immune response)
+#' and kidney tissue (local allograft response). This function tests both
+#' pooled effects and tissue-stratified effects.
+#'
 #' @param analysis_df Prepared dataframe
 #' @param metrics Metrics to analyze
 #' @return List of HLA analysis results
@@ -366,7 +504,11 @@ run_hla_mismatch_tests <- function(analysis_df, metrics) {
     tryCatch({
       result <- list()
 
-      # Categorical analysis
+      # ===========================================================================
+      # POOLED ANALYSIS: Overall HLA effect
+      # ===========================================================================
+
+      # Categorical analysis (pooled)
       if ("hla_mismatch_cat" %in% names(analysis_df)) {
         kw_test <- safe_kruskal(
           as.formula(paste(metric, "~ hla_mismatch_cat")),
@@ -375,20 +517,106 @@ run_hla_mismatch_tests <- function(analysis_df, metrics) {
         result$categorical_p <- if (!is.null(kw_test)) kw_test$p.value else NA
       }
 
-      # Continuous analysis with size adjustment
+      # Continuous analysis with proper random effects (pooled)
       if ("hla_mismatch_num" %in% names(analysis_df)) {
-        formula_str <- paste0(metric, " ~ hla_mismatch_num + log_n_nodes + ",
-                              "timepoint + tissue + status_3mo + (1|sample_id)")
-        model <- safe_lmer(as.formula(formula_str), analysis_df)
+        formula_pooled <- paste0(metric, " ~ hla_mismatch_num + log_n_nodes + ",
+                                 "timepoint + tissue + status_3mo + (1|sample_id)")
+        model_pooled <- safe_lmer(as.formula(formula_pooled), analysis_df)
 
-        if (!is.null(model)) {
-          anova_result <- safe_anova(model)
-          result$continuous_anova <- anova_result
-          result$continuous_model_summary <- summary(model)$coefficients
+        if (!is.null(model_pooled)) {
+          anova_pooled <- safe_anova(model_pooled)
+          result$pooled_anova <- anova_pooled
+          result$pooled_model_summary <- summary(model_pooled)$coefficients
+
+          # Extract HLA p-value
+          if (!is.null(anova_pooled) && "hla_mismatch_num" %in% rownames(anova_pooled)) {
+            result$pooled_hla_p <- anova_pooled["hla_mismatch_num", "Pr(>F)"]
+          }
+        }
+      }
+
+      # ===========================================================================
+      # TISSUE x HLA INTERACTION: Does HLA effect differ by tissue?
+      # ===========================================================================
+
+      if ("hla_mismatch_num" %in% names(analysis_df)) {
+        formula_interaction <- paste0(metric, " ~ hla_mismatch_num * tissue + ",
+                                      "log_n_nodes + timepoint + status_3mo + (1|sample_id)")
+        model_interaction <- safe_lmer(as.formula(formula_interaction), analysis_df)
+
+        if (!is.null(model_interaction)) {
+          anova_interaction <- safe_anova(model_interaction)
+          result$interaction_anova <- anova_interaction
+
+          # Check for significant interaction
+          if (!is.null(anova_interaction) && "hla_mismatch_num:tissue" %in% rownames(anova_interaction)) {
+            result$interaction_p <- anova_interaction["hla_mismatch_num:tissue", "Pr(>F)"]
+          }
+        }
+      }
+
+      # ===========================================================================
+      # TISSUE-STRATIFIED ANALYSIS: Separate models for PBMC and Kidney
+      # ===========================================================================
+
+      result$tissue_stratified <- list()
+
+      for (tissue_type in c("PBMC", "Kidney")) {
+        tissue_df <- analysis_df %>% dplyr::filter(tissue == tissue_type)
+
+        if (nrow(tissue_df) >= 20 && length(unique(tissue_df$sample_id)) >= 10) {
+
+          # Categorical analysis per tissue
+          if ("hla_mismatch_cat" %in% names(tissue_df)) {
+            kw_tissue <- safe_kruskal(
+              as.formula(paste(metric, "~ hla_mismatch_cat")),
+              tissue_df
+            )
+            tissue_cat_p <- if (!is.null(kw_tissue)) kw_tissue$p.value else NA
+          } else {
+            tissue_cat_p <- NA
+          }
+
+          # Continuous analysis per tissue
+          if ("hla_mismatch_num" %in% names(tissue_df)) {
+            formula_tissue <- paste0(metric, " ~ hla_mismatch_num + log_n_nodes + ",
+                                     "timepoint + status_3mo + (1|sample_id)")
+            model_tissue <- safe_lmer(as.formula(formula_tissue), tissue_df)
+
+            if (!is.null(model_tissue)) {
+              anova_tissue <- safe_anova(model_tissue)
+              tissue_hla_p <- if (!is.null(anova_tissue) && "hla_mismatch_num" %in% rownames(anova_tissue)) {
+                anova_tissue["hla_mismatch_num", "Pr(>F)"]
+              } else NA
+
+              # Extract HLA coefficient
+              coef_summary <- summary(model_tissue)$coefficients
+              hla_coef <- if ("hla_mismatch_num" %in% rownames(coef_summary)) {
+                coef_summary["hla_mismatch_num", "Estimate"]
+              } else NA
+
+              result$tissue_stratified[[tissue_type]] <- list(
+                categorical_p = tissue_cat_p,
+                continuous_p = tissue_hla_p,
+                hla_coefficient = hla_coef,
+                model = model_tissue,
+                anova = anova_tissue,
+                n_samples = nrow(tissue_df),
+                n_patients = length(unique(tissue_df$sample_id))
+              )
+            }
+          }
         }
       }
 
       results[[metric]] <- result
+
+      # Log results
+      pooled_p <- result$pooled_hla_p %||% result$categorical_p %||% NA
+      pbmc_p <- result$tissue_stratified$PBMC$continuous_p %||% NA
+      kidney_p <- result$tissue_stratified$Kidney$continuous_p %||% NA
+      log_message(sprintf("  %s HLA: Pooled p=%.4f, PBMC p=%.4f, Kidney p=%.4f",
+                          metric, pooled_p, pbmc_p, kidney_p))
 
     }, error = function(e) {
       results[[metric]] <- list(error = e$message)
@@ -454,7 +682,15 @@ run_drtc_analysis <- function(analysis_df) {
 # SENSITIVITY ANALYSIS
 # ==============================================================================
 
-#' Run sensitivity and bootstrap analysis
+#' Run comprehensive sensitivity and robustness analyses
+#'
+#' This function performs multiple sensitivity analyses critical for peer review:
+#' 1. Patient-level bootstrap (resampling at patient level, not observation level)
+#' 2. Size-stratified analysis (to check if findings hold across network sizes)
+#' 3. Leave-one-out cross-validation style robustness
+#' 4. Baseline-only analysis (one observation per patient)
+#' 5. Tissue-stratified sensitivity
+#'
 #' @param cfg Configuration
 #' @param unified_df Unified dataframe
 #' @param metrics Metrics to test
@@ -466,55 +702,137 @@ run_sensitivity_analysis <- function(cfg, unified_df, metrics, output_dir) {
   sens_dir <- file.path(output_dir, "Sensitivity")
   dir.create(sens_dir, recursive = TRUE, showWarnings = FALSE)
 
-  # Bootstrap stability testing
-  log_message("  Running bootstrap stability tests...")
+  # ===========================================================================
+  # 1. PATIENT-LEVEL BOOTSTRAP (CORRECT for repeated measures)
+  # ===========================================================================
+  # Resamples at the patient level to respect repeated measures structure
+
+  log_message("  Running patient-level bootstrap stability tests...")
 
   n_bootstrap <- cfg$statistics$n_bootstrap %||% 500
+  key_metrics <- c("modularity", "density", "mean_degree", "giant_comp_frac",
+                   "n_communities", "global_clust_coef")
+  test_metrics <- intersect(key_metrics, metrics)
 
-  for (metric in metrics[1:min(3, length(metrics))]) {  # Limit to first 3 for speed
+  for (metric in test_metrics) {
     tryCatch({
-      boot_result <- bootstrap_metric_stability(
+      boot_result <- bootstrap_patient_level(
         unified_df, metric, "status_3mo",
         n_boot = n_bootstrap
       )
       results$bootstrap[[metric]] <- boot_result
-    }, error = function(e) NULL)
+      log_message(sprintf("    %s: %.1f%% significant across %d bootstraps",
+                          metric, boot_result$p_significant_rate * 100, n_bootstrap))
+    }, error = function(e) {
+      log_warning(sprintf("Bootstrap failed for %s: %s", metric, e$message))
+    })
   }
 
-  # Size stratified analysis
+  # ===========================================================================
+  # 2. SIZE-STRATIFIED ANALYSIS
+  # ===========================================================================
+
   log_message("  Running size-stratified analysis...")
-  results$size_stratified <- run_size_stratified_analysis(unified_df, metrics)
+  results$size_stratified <- run_size_stratified_analysis(unified_df, test_metrics)
+
+  # ===========================================================================
+  # 3. BASELINE-ONLY ANALYSIS (one observation per patient)
+  # ===========================================================================
+
+  log_message("  Running baseline-only sensitivity analysis...")
+  results$baseline_only <- run_baseline_only_analysis(unified_df, test_metrics)
+
+  # ===========================================================================
+  # 4. TISSUE-STRATIFIED SENSITIVITY
+  # ===========================================================================
+
+  log_message("  Running tissue-stratified sensitivity analysis...")
+  results$tissue_stratified <- run_tissue_stratified_sensitivity(unified_df, test_metrics)
+
+  # ===========================================================================
+  # 5. LEAVE-ONE-PATIENT-OUT ROBUSTNESS
+  # ===========================================================================
+
+  log_message("  Running leave-one-out robustness check...")
+  results$leave_one_out <- run_leave_one_out_analysis(unified_df, test_metrics[1:min(3, length(test_metrics))])
+
+  # ===========================================================================
+  # 6. CONCORDANCE ANALYSIS (within-patient tissue agreement)
+  # ===========================================================================
+
+  log_message("  Running within-patient tissue concordance analysis...")
+  results$tissue_concordance <- run_tissue_concordance_analysis(unified_df, test_metrics)
 
   # Save sensitivity results
   saveRDS(results, file.path(sens_dir, "sensitivity_results.rds"))
 
+  # Create summary table
+  sensitivity_summary <- create_sensitivity_summary(results, test_metrics)
+  readr::write_csv(sensitivity_summary, file.path(sens_dir, "sensitivity_summary.csv"))
+
+  log_message(sprintf("  Completed sensitivity analysis for %d metrics", length(test_metrics)))
+
   results
 }
 
-#' Bootstrap stability test for a metric
+#' Patient-level bootstrap test (correct for repeated measures)
+#'
+#' CRITICAL: Resamples at patient level, not observation level.
+#' Each bootstrap sample draws patients with replacement, then includes
+#' ALL observations from selected patients.
+#'
 #' @param df Data frame
 #' @param metric Metric to test
 #' @param group_var Group variable
 #' @param n_boot Number of bootstrap iterations
 #' @return Bootstrap results
-bootstrap_metric_stability <- function(df, metric, group_var, n_boot = 500) {
+bootstrap_patient_level <- function(df, metric, group_var, n_boot = 500) {
   set.seed(STATISTICS_SEED)
 
+  # Get unique patients
+  patients <- unique(df$sample_id)
+  n_patients <- length(patients)
+
   p_values <- replicate(n_boot, {
-    boot_df <- df %>% sample_frac(1, replace = TRUE)
-    test <- safe_kruskal(as.formula(paste(metric, "~", group_var)), boot_df)
-    if (!is.null(test)) test$p.value else NA
+    # Sample PATIENTS with replacement
+    boot_patients <- sample(patients, n_patients, replace = TRUE)
+
+    # Get all observations for selected patients
+    boot_df <- df %>%
+      dplyr::filter(sample_id %in% boot_patients)
+
+    # For patients selected multiple times, we get their obs multiple times
+    # This is achieved by matching on sample_id
+    boot_indices <- unlist(lapply(boot_patients, function(p) {
+      which(df$sample_id == p)
+    }))
+    boot_df <- df[boot_indices, ]
+
+    # Use mixed model for proper inference
+    tryCatch({
+      formula_str <- paste0(metric, " ~ ", group_var, " + tissue + timepoint + log_n_nodes + (1|sample_id)")
+      model <- lme4::lmer(as.formula(formula_str), data = boot_df, REML = FALSE)
+      anova_result <- car::Anova(model, type = "III")
+
+      if (group_var %in% rownames(anova_result)) {
+        anova_result[group_var, "Pr(>Chisq)"]
+      } else NA
+    }, error = function(e) NA)
   })
 
   list(
     p_values = p_values,
     mean_p = mean(p_values, na.rm = TRUE),
     median_p = median(p_values, na.rm = TRUE),
-    p_significant_rate = mean(p_values < 0.05, na.rm = TRUE)
+    p_significant_rate = mean(p_values < 0.05, na.rm = TRUE),
+    ci_lower = quantile(p_values, 0.025, na.rm = TRUE),
+    ci_upper = quantile(p_values, 0.975, na.rm = TRUE),
+    n_boot = n_boot,
+    n_valid = sum(!is.na(p_values))
   )
 }
 
-#' Run size-stratified analysis
+#' Run size-stratified analysis using mixed-effects models
 #' @param unified_df Unified dataframe
 #' @param metrics Metrics to analyze
 #' @return List of stratified results
@@ -523,23 +841,30 @@ run_size_stratified_analysis <- function(unified_df, metrics) {
 
   # Create size tertiles
   unified_df <- unified_df %>%
-    mutate(size_tertile = ntile(n_nodes, 3))
+    dplyr::mutate(size_tertile = dplyr::ntile(n_nodes, 3))
 
   for (metric in metrics) {
-    strat_results <- map_dfr(1:3, function(t) {
-      subset_df <- unified_df %>% filter(size_tertile == t)
-      test <- safe_kruskal(
-        as.formula(paste(metric, "~ status_3mo")),
-        subset_df
-      )
+    strat_results <- purrr::map_dfr(1:3, function(t) {
+      subset_df <- unified_df %>% dplyr::filter(size_tertile == t)
 
-      tibble(
+      # Use mixed model
+      p_value <- tryCatch({
+        formula_str <- paste0(metric, " ~ status_3mo + tissue + timepoint + (1|sample_id)")
+        model <- lme4::lmer(as.formula(formula_str), data = subset_df, REML = FALSE)
+        anova_result <- car::Anova(model, type = "III")
+        if ("status_3mo" %in% rownames(anova_result)) {
+          anova_result["status_3mo", "Pr(>Chisq)"]
+        } else NA
+      }, error = function(e) NA)
+
+      tibble::tibble(
         tertile = t,
-        n = nrow(subset_df),
+        n_obs = nrow(subset_df),
+        n_patients = length(unique(subset_df$sample_id)),
         size_range = sprintf("%d-%d",
                              min(subset_df$n_nodes, na.rm = TRUE),
                              max(subset_df$n_nodes, na.rm = TRUE)),
-        p_value = if (!is.null(test)) test$p.value else NA
+        p_value = p_value
       )
     })
 
@@ -547,6 +872,221 @@ run_size_stratified_analysis <- function(unified_df, metrics) {
   }
 
   results
+}
+
+#' Run baseline-only analysis (avoids repeated measures entirely)
+#' @param unified_df Unified dataframe
+#' @param metrics Metrics to analyze
+#' @return List of baseline-only results
+run_baseline_only_analysis <- function(unified_df, metrics) {
+  results <- list()
+
+  # Get one observation per patient at baseline
+  baseline_df <- unified_df %>%
+    dplyr::filter(timepoint == 0) %>%
+    dplyr::group_by(sample_id) %>%
+    dplyr::slice(1) %>%
+    dplyr::ungroup()
+
+  n_patients <- nrow(baseline_df)
+
+  for (metric in metrics) {
+    tryCatch({
+      kw_test <- kruskal.test(as.formula(paste(metric, "~ status_3mo")), baseline_df)
+
+      # Effect size
+      reject_vals <- baseline_df[[metric]][baseline_df$status_3mo == "Reject"]
+      stable_vals <- baseline_df[[metric]][baseline_df$status_3mo == "Stable"]
+      effect_d <- cohens_d(reject_vals, stable_vals)
+
+      results[[metric]] <- list(
+        p_value = kw_test$p.value,
+        effect_size = effect_d,
+        n_patients = n_patients,
+        n_per_group = table(baseline_df$status_3mo)
+      )
+    }, error = function(e) {
+      results[[metric]] <- list(error = e$message)
+    })
+  }
+
+  results
+}
+
+#' Run tissue-stratified sensitivity analysis
+#' @param unified_df Unified dataframe
+#' @param metrics Metrics to analyze
+#' @return List of tissue-stratified results
+run_tissue_stratified_sensitivity <- function(unified_df, metrics) {
+  results <- list()
+
+  for (tissue_type in c("PBMC", "Kidney")) {
+    tissue_df <- unified_df %>% dplyr::filter(tissue == tissue_type)
+
+    tissue_results <- list()
+    for (metric in metrics) {
+      tryCatch({
+        # Mixed model within tissue
+        formula_str <- paste0(metric, " ~ status_3mo + timepoint + log_n_nodes + (1|sample_id)")
+        model <- lme4::lmer(as.formula(formula_str), data = tissue_df, REML = FALSE)
+        anova_result <- car::Anova(model, type = "III")
+
+        p_value <- if ("status_3mo" %in% rownames(anova_result)) {
+          anova_result["status_3mo", "Pr(>Chisq)"]
+        } else NA
+
+        tissue_results[[metric]] <- list(
+          p_value = p_value,
+          n_obs = nrow(tissue_df),
+          n_patients = length(unique(tissue_df$sample_id))
+        )
+      }, error = function(e) {
+        tissue_results[[metric]] <- list(error = e$message)
+      })
+    }
+
+    results[[tissue_type]] <- tissue_results
+  }
+
+  results
+}
+
+#' Run leave-one-patient-out robustness analysis
+#' @param unified_df Unified dataframe
+#' @param metrics Metrics to test
+#' @return Leave-one-out results
+run_leave_one_out_analysis <- function(unified_df, metrics) {
+  results <- list()
+
+  patients <- unique(unified_df$sample_id)
+
+  for (metric in metrics) {
+    loo_p_values <- sapply(patients, function(p) {
+      loo_df <- unified_df %>% dplyr::filter(sample_id != p)
+
+      tryCatch({
+        formula_str <- paste0(metric, " ~ status_3mo + tissue + timepoint + log_n_nodes + (1|sample_id)")
+        model <- lme4::lmer(as.formula(formula_str), data = loo_df, REML = FALSE)
+        anova_result <- car::Anova(model, type = "III")
+
+        if ("status_3mo" %in% rownames(anova_result)) {
+          anova_result["status_3mo", "Pr(>Chisq)"]
+        } else NA
+      }, error = function(e) NA)
+    })
+
+    results[[metric]] <- list(
+      p_values = loo_p_values,
+      mean_p = mean(loo_p_values, na.rm = TRUE),
+      range_p = range(loo_p_values, na.rm = TRUE),
+      # Check if any single patient removal changes significance
+      always_significant = all(loo_p_values < 0.05, na.rm = TRUE),
+      never_significant = all(loo_p_values >= 0.05, na.rm = TRUE),
+      n_significant = sum(loo_p_values < 0.05, na.rm = TRUE),
+      n_tested = sum(!is.na(loo_p_values))
+    )
+  }
+
+  results
+}
+
+#' Run within-patient tissue concordance analysis
+#' @param unified_df Unified dataframe
+#' @param metrics Metrics to analyze
+#' @return Tissue concordance results
+run_tissue_concordance_analysis <- function(unified_df, metrics) {
+  results <- list()
+
+  # Get paired observations (same patient, same timepoint, both tissues)
+  paired_df <- unified_df %>%
+    dplyr::select(sample_id, timepoint, tissue, status_3mo, dplyr::all_of(metrics)) %>%
+    tidyr::pivot_wider(
+      id_cols = c(sample_id, timepoint, status_3mo),
+      names_from = tissue,
+      values_from = dplyr::all_of(metrics)
+    )
+
+  for (metric in metrics) {
+    pbmc_col <- paste0(metric, "_PBMC")
+    kidney_col <- paste0(metric, "_Kidney")
+
+    if (all(c(pbmc_col, kidney_col) %in% names(paired_df))) {
+      valid_pairs <- paired_df %>%
+        dplyr::filter(!is.na(.data[[pbmc_col]]), !is.na(.data[[kidney_col]]))
+
+      if (nrow(valid_pairs) >= 10) {
+        # Pearson correlation between tissues
+        cor_test <- cor.test(valid_pairs[[pbmc_col]], valid_pairs[[kidney_col]],
+                             method = "spearman")
+
+        # ICC for tissue agreement
+        icc_result <- tryCatch({
+          long_df <- valid_pairs %>%
+            tidyr::pivot_longer(
+              cols = c(dplyr::all_of(pbmc_col), dplyr::all_of(kidney_col)),
+              names_to = "tissue",
+              values_to = "value"
+            )
+          # Simple ICC approximation using variance components
+          between_var <- var(tapply(long_df$value, long_df$sample_id, mean, na.rm = TRUE), na.rm = TRUE)
+          total_var <- var(long_df$value, na.rm = TRUE)
+          between_var / total_var
+        }, error = function(e) NA)
+
+        results[[metric]] <- list(
+          correlation = cor_test$estimate,
+          cor_p_value = cor_test$p.value,
+          icc = icc_result,
+          n_pairs = nrow(valid_pairs),
+          interpretation = dplyr::case_when(
+            abs(cor_test$estimate) > 0.7 ~ "Strong agreement",
+            abs(cor_test$estimate) > 0.4 ~ "Moderate agreement",
+            abs(cor_test$estimate) > 0.2 ~ "Weak agreement",
+            TRUE ~ "Poor agreement"
+          )
+        )
+      }
+    }
+  }
+
+  results
+}
+
+#' Create sensitivity analysis summary table
+#' @param results Sensitivity results
+#' @param metrics Metrics analyzed
+#' @return Summary tibble
+create_sensitivity_summary <- function(results, metrics) {
+  summary_rows <- list()
+
+  for (metric in metrics) {
+    row <- tibble::tibble(
+      metric = metric,
+      # Bootstrap
+      bootstrap_p = results$bootstrap[[metric]]$median_p %||% NA,
+      bootstrap_sig_rate = results$bootstrap[[metric]]$p_significant_rate %||% NA,
+      # Baseline-only
+      baseline_p = results$baseline_only[[metric]]$p_value %||% NA,
+      baseline_effect = results$baseline_only[[metric]]$effect_size %||% NA,
+      # Size-stratified (check consistency across tertiles)
+      size_t1_p = results$size_stratified[[metric]]$p_value[1] %||% NA,
+      size_t2_p = results$size_stratified[[metric]]$p_value[2] %||% NA,
+      size_t3_p = results$size_stratified[[metric]]$p_value[3] %||% NA,
+      # Tissue-stratified
+      pbmc_p = results$tissue_stratified$PBMC[[metric]]$p_value %||% NA,
+      kidney_p = results$tissue_stratified$Kidney[[metric]]$p_value %||% NA,
+      # Leave-one-out
+      loo_mean_p = results$leave_one_out[[metric]]$mean_p %||% NA,
+      loo_always_sig = results$leave_one_out[[metric]]$always_significant %||% NA,
+      # Tissue concordance
+      tissue_cor = results$tissue_concordance[[metric]]$correlation %||% NA,
+      tissue_agreement = results$tissue_concordance[[metric]]$interpretation %||% NA
+    )
+
+    summary_rows <- c(summary_rows, list(row))
+  }
+
+  dplyr::bind_rows(summary_rows)
 }
 
 # ==============================================================================

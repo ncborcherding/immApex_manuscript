@@ -217,6 +217,30 @@ safe_emmeans <- function(model, specs, ...) {
   })
 }
 
+#' Extract p-value from ANOVA result for a specific term
+#'
+#' Handles different ANOVA result formats (car::Anova returns "Pr(>Chisq)" for
+#' lmer models, "Pr(>F)" for lm models).
+#'
+#' @param anova_result ANOVA result object
+#' @param term Name of the term (e.g., "status_3mo")
+#' @return P-value or NA if not found
+extract_anova_p <- function(anova_result, term) {
+  if (is.null(anova_result) || !term %in% rownames(anova_result)) {
+    return(NA)
+  }
+
+  # Check which p-value column exists
+  p_cols <- c("Pr(>Chisq)", "Pr(>F)", "p.value", "Pr..Chisq.", "Pr..F.")
+  for (p_col in p_cols) {
+    if (p_col %in% colnames(anova_result)) {
+      return(anova_result[term, p_col])
+    }
+  }
+
+  NA
+}
+
 #' Safely run Kruskal-Wallis test
 #' @param formula Formula (y ~ group)
 #' @param data Data frame
@@ -576,8 +600,10 @@ add_size_normalized_metrics <- function(
 #' @return Tibble with correlation statistics for each metric
 diagnose_size_correlations <- function(
     df,
-    metrics = c("modularity", "density", "mean_degree", "global_clustering",
-                "n_communities", "giant_comp_frac", "betweenness_mean"),
+    metrics = c("modularity", "density", "mean_degree", "giant_comp_frac", 
+                "n_communities", "global_clust_coef", "mean_local_clust", 
+                "degree_entropy", "mean_betweenness", "diameter", 
+                "avg_path_length", "max_kcore"),
     size_col = "n_nodes"
 ) {
 
@@ -911,10 +937,238 @@ cor.mtest <- function(mat, conf.level = 0.95) {
 # 9. VISUALIZATION HELPERS
 # ==============================================================================
 
-# Color palettes for consistent styling
-OUTCOME_COLORS <- c("Stable" = "#2E7D32", "Borderline" = "#FFA726", "Reject" = "#C62828")
-TISSUE_COLORS <- c("PBMC" = "#1F77B4", "Kidney" = "#FF7F0E")
-HLA_MM_COLORS <- c("0" = "#2ECC71", "1-2" = "#F1C40F", "3-4" = "#E67E22", "5-6" = "#E74C3C")
+# ==============================================================================
+# CUSTOM GGSIGNIF COMPARISONS (avoiding broken ggpubr stat_compare_means)
+# ==============================================================================
+#
+# IMPORTANT: ggpubr's stat_compare_means p.adjust.method parameter is broken
+# per the package authors. This helper function provides correct BH-adjusted
+# pairwise comparisons using ggsignif instead.
+#
+
+#' Create properly BH-corrected comparison annotations for ggplot
+#'
+#' This function replaces the broken ggpubr::stat_compare_means p.adjust.method
+#' with correctly calculated BH-adjusted p-values using ggsignif.
+#'
+#' @param data Data frame containing the data
+#' @param y_var Name of the y variable (character)
+#' @param group_var Name of the grouping variable (character)
+#' @param comparisons List of comparison pairs, e.g., list(c("A", "B"), c("B", "C"))
+#'   If NULL, all pairwise comparisons are made
+#' @param test Statistical test function (default: wilcox.test)
+#' @param p_adjust_method P-value adjustment method (default: "BH")
+#' @param step_increase Vertical spacing between comparisons (default: 0.1)
+#' @param textsize Size of annotation text (default: 3.5)
+#' @param tip_length Length of bracket tips (default: 0.02)
+#' @param y_position Starting y position for annotations (NULL = auto-calculate)
+#' @return List of ggsignif layers to add to a ggplot
+#' @export
+add_bh_corrected_comparisons <- function(data, y_var, group_var,
+                                          comparisons = NULL,
+                                          test = wilcox.test,
+                                          p_adjust_method = "BH",
+                                          step_increase = 0.1,
+                                          textsize = 3.5,
+                                          tip_length = 0.02,
+                                          y_position = NULL) {
+
+  if (!requireNamespace("ggsignif", quietly = TRUE)) {
+    warning("ggsignif package not available - skipping comparison annotations")
+    return(NULL)
+  }
+
+  # Get groups
+  groups <- unique(data[[group_var]])
+  groups <- groups[!is.na(groups)]
+
+  # Generate all pairwise comparisons if not specified
+  if (is.null(comparisons)) {
+    comparisons <- utils::combn(as.character(groups), 2, simplify = FALSE)
+  }
+
+  # Calculate all raw p-values
+  raw_p_values <- sapply(comparisons, function(pair) {
+    x <- data[[y_var]][data[[group_var]] == pair[1]]
+    y <- data[[y_var]][data[[group_var]] == pair[2]]
+    x <- x[!is.na(x)]
+    y <- y[!is.na(y)]
+
+    if (length(x) < 2 || length(y) < 2) return(NA)
+
+    tryCatch({
+      test(x, y)$p.value
+    }, error = function(e) NA)
+  })
+
+  # Apply BH correction to ALL comparisons together
+  adj_p_values <- p.adjust(raw_p_values, method = p_adjust_method)
+
+  # Create annotation labels
+  labels <- sapply(adj_p_values, function(p) {
+    if (is.na(p)) return("NA")
+    if (p < 0.001) return(sprintf("p=%.2e***", p))
+    if (p < 0.01) return(sprintf("p=%.3f**", p))
+    if (p < 0.05) return(sprintf("p=%.3f*", p))
+    if (p < 0.1) return(sprintf("p=%.3f.", p))
+    return(sprintf("p=%.3f", p))
+  })
+
+  # Calculate y positions if not specified
+  if (is.null(y_position)) {
+    y_range <- range(data[[y_var]], na.rm = TRUE)
+    y_max <- y_range[2]
+    y_span <- diff(y_range)
+    y_position <- y_max + y_span * 0.05
+  }
+
+  # Create ggsignif layers for each comparison
+  signif_layers <- list()
+  for (i in seq_along(comparisons)) {
+    y_pos <- y_position + (i - 1) * step_increase * diff(range(data[[y_var]], na.rm = TRUE))
+
+    signif_layers[[i]] <- ggsignif::geom_signif(
+      comparisons = list(comparisons[[i]]),
+      annotations = labels[i],
+      y_position = y_pos,
+      textsize = textsize,
+      tip_length = tip_length,
+      vjust = 0.2
+    )
+  }
+
+  signif_layers
+}
+
+#' Convenience function to get BH-corrected pairwise p-values
+#'
+#' Returns a data frame with all pairwise comparisons and BH-adjusted p-values.
+#' Use this when you need the p-values for custom formatting.
+#'
+#' @param data Data frame
+#' @param y_var Name of y variable
+#' @param group_var Name of grouping variable
+#' @param test Statistical test function (default: wilcox.test)
+#' @param p_adjust_method Adjustment method (default: "BH")
+#' @return Data frame with comparisons and adjusted p-values
+#' @export
+get_bh_corrected_pvalues <- function(data, y_var, group_var,
+                                      test = wilcox.test,
+                                      p_adjust_method = "BH") {
+
+  groups <- unique(data[[group_var]])
+  groups <- groups[!is.na(groups)]
+  comparisons <- utils::combn(as.character(groups), 2, simplify = FALSE)
+
+  results <- do.call(rbind, lapply(comparisons, function(pair) {
+    x <- data[[y_var]][data[[group_var]] == pair[1]]
+    y <- data[[y_var]][data[[group_var]] == pair[2]]
+    x <- x[!is.na(x)]
+    y <- y[!is.na(y)]
+
+    raw_p <- tryCatch({
+      test(x, y)$p.value
+    }, error = function(e) NA)
+
+    data.frame(
+      group1 = pair[1],
+      group2 = pair[2],
+      n1 = length(x),
+      n2 = length(y),
+      p_raw = raw_p
+    )
+  }))
+
+  # Apply BH correction
+  results$p_adj <- p.adjust(results$p_raw, method = p_adjust_method)
+
+  # Add significance labels
+  results$label <- dplyr::case_when(
+    is.na(results$p_adj) ~ "NA",
+    results$p_adj < 0.001 ~ "***",
+    results$p_adj < 0.01 ~ "**",
+    results$p_adj < 0.05 ~ "*",
+    results$p_adj < 0.1 ~ ".",
+    TRUE ~ "ns"
+  )
+
+  results
+}
+
+# ==============================================================================
+# COLOR PALETTES - Colorblind-friendly discrete and viridis for continuous
+# ==============================================================================
+
+# Discrete categorical palettes - colorblind-friendly (based on Wong, 2011)
+# These colors are distinguishable by people with common forms of color blindness
+
+# Clinical outcome colors - optimized for colorblind accessibility
+# Using blue-orange-vermillion scheme that works for deuteranopia/protanopia
+OUTCOME_COLORS <- c(
+ "Stable" = "#0072B2",      # Blue (safe across all types)
+ "Borderline" = "#E69F00",  # Orange/amber (distinguishable)
+ "Reject" = "#D55E00"       # Vermillion/red-orange (distinguishable from orange)
+)
+
+# Tissue colors - high contrast colorblind-safe pair
+TISSUE_COLORS <- c(
+ "PBMC" = "#0072B2",        # Blue
+ "Kidney" = "#CC79A7"       # Reddish purple (safe alternative to green)
+)
+
+# HLA mismatch colors - sequential colorblind-safe palette
+HLA_MM_COLORS <- c(
+ "0" = "#009E73",           # Bluish green
+ "1-2" = "#F0E442",         # Yellow
+ "3-4" = "#E69F00",         # Orange
+ "5-6" = "#D55E00"          # Vermillion
+)
+
+# Induction therapy colors - colorblind-safe
+INDUCTION_COLORS <- c(
+ "campath" = "#D55E00",     # Vermillion - T-cell depleting
+ "simulect" = "#0072B2",    # Blue - IL-2R antagonist
+ "solumedrol" = "#009E73"   # Bluish green - Corticosteroid only
+)
+
+# Timepoint colors - sequential blue palette
+TIMEPOINT_COLORS <- c(
+ "0" = "#C6DBEF",           # Light blue
+ "3" = "#6BAED6",           # Medium blue
+ "6" = "#2171B5",           # Dark blue
+ "12" = "#08306B"           # Very dark blue
+)
+
+#' Get viridis color scale for continuous variables
+#' @param n Number of colors
+#' @param option Viridis palette option (A-H, default "D" for viridis)
+#' @return Vector of colors
+get_viridis_colors <- function(n = 256, option = "D") {
+ if (requireNamespace("viridisLite", quietly = TRUE)) {
+   viridisLite::viridis(n, option = option)
+ } else {
+   # Fallback to basic gradient if viridis not available
+   colorRampPalette(c("#440154", "#21908C", "#FDE725"))(n)
+ }
+}
+
+#' Scale for continuous variables using viridis
+#' @param ... Additional arguments passed to scale_color_viridis_c
+#' @return ggplot2 scale
+scale_color_viridis_tcr <- function(...) {
+ if (requireNamespace("ggplot2", quietly = TRUE)) {
+   ggplot2::scale_color_viridis_c(option = "D", ...)
+ }
+}
+
+#' Scale for continuous fill using viridis
+#' @param ... Additional arguments passed to scale_fill_viridis_c
+#' @return ggplot2 scale
+scale_fill_viridis_tcr <- function(...) {
+ if (requireNamespace("ggplot2", quietly = TRUE)) {
+   ggplot2::scale_fill_viridis_c(option = "D", ...)
+ }
+}
 
 #' Custom ggplot2 theme for TCR analysis
 #' @param base_size Base font size
