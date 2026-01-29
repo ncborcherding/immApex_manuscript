@@ -1,4 +1,4 @@
-# ==============================================================================
+ # ==============================================================================
 # TCR NETWORK ANALYSIS PIPELINE CONFIGURATION
 # ==============================================================================
 
@@ -125,13 +125,13 @@ modeling:
 visualization:
   # Color schemes
   outcome_colors:
-    Stable: "#2E7D32"      # Green
-    Borderline: "#FFA726"   # Orange
-    Reject: "#C62828"       # Red
+    Stable: "#56B4E9"      
+    Borderline: "#E69F00"   
+    Reject:  "#D55E00"     
   
   tissue_colors:
-    PBMC: "#1F77B4"        # Blue
-    Kidney: "#FF7F0E"       # Orange
+    PBMC: "#E41A1C"      
+    Kidney: "#377EB8"        
   
   # Plot dimensions (inches)
   plot_width: 10
