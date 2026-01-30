@@ -188,13 +188,22 @@ log_message("══════════════════════�
   )
 
   # 13. Size normalization comparison (residualized vs Z-score)
-  log_message("[13/13] Generating size normalization comparison figures...")
+  log_message("[13/14] Generating size normalization comparison figures...")
   size_norm_dir <- file.path(cfg$paths$viz_dir, "size_normalization")
   dir.create(size_norm_dir, recursive = TRUE, showWarnings = FALSE)
   figures$size_normalization <- tryCatch({
     generate_size_normalization_comparison(plot_df, cfg, size_norm_dir)
   }, error = function(e) {
     log_warning(sprintf("Size normalization comparison failed: %s", e$message))
+    list()
+  })
+
+  # 14. Network-Clinical Landscape PCA Biplot
+  log_message("[14/14] Generating Network-Clinical PCA Landscape...")
+  figures$pca_landscape <- tryCatch({
+    generate_network_clinical_pca(plot_df, cfg)
+  }, error = function(e) {
+    log_warning(sprintf("PCA landscape generation failed: %s", e$message))
     list()
   })
 
@@ -4565,6 +4574,280 @@ generate_advanced_hla_figures <- function(hla_results, hla_advanced, hla_contrib
 
 
 # ==============================================================================
+# NETWORK-GWAS VOLCANO PLOT
+# ==============================================================================
+
+#' Generate Network-GWAS Volcano Plot for HLA Allele Effects
+#'
+#' Creates a volcano plot showing the association between specific HLA alleles
+#' and network metrics. Each allele is tested for carrier vs non-carrier
+#' differences in network topology metrics.
+#'
+#' @param unified_df Unified metrics dataframe with HLA typing
+#' @param cfg Configuration list
+#' @param output_dir Output directory
+#' @param min_carrier_count Minimum number of carriers to test an allele
+#' @return List with volcano plot path and allele association results
+#' @export
+generate_network_gwas_volcano <- function(unified_df, cfg, output_dir = NULL,
+                                           min_carrier_count = 5) {
+
+  log_message("Generating Network-GWAS Volcano Plot...")
+
+  if (is.null(output_dir)) {
+    output_dir <- file.path(cfg$paths$viz_dir, "network_gwas")
+  }
+  dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
+
+  results <- list(figures = list(), statistics = list())
+
+  # Identify HLA allele columns (recipient alleles)
+  allele_cols <- grep("^recip[abdr]\\d$", names(unified_df), value = TRUE, ignore.case = TRUE)
+
+  if (length(allele_cols) == 0) {
+    log_warning("  No HLA allele columns found in data")
+    return(results)
+  }
+
+  # Metrics to test (prefer Z-scores if available, fall back to residuals)
+  z_metrics <- grep("^z_", names(unified_df), value = TRUE)
+  resid_metrics <- grep("_resid$", names(unified_df), value = TRUE)
+
+  if (length(z_metrics) > 0) {
+    test_metrics <- z_metrics
+    metric_type <- "Z-score"
+    log_message(sprintf("  Using %d Z-score metrics", length(test_metrics)))
+  } else if (length(resid_metrics) > 0) {
+    test_metrics <- resid_metrics
+    metric_type <- "Residualized"
+    log_message(sprintf("  Using %d residualized metrics", length(test_metrics)))
+  } else {
+    test_metrics <- c("modularity", "density", "mean_degree", "degree_entropy")
+    test_metrics <- intersect(test_metrics, names(unified_df))
+    metric_type <- "Raw"
+    log_message(sprintf("  Using %d raw metrics (no Z-scores or residuals available)", length(test_metrics)))
+  }
+
+  if (length(test_metrics) == 0) {
+    log_warning("  No valid metrics for Network-GWAS")
+    return(results)
+  }
+
+  # Get patient-level data (one row per patient)
+  patient_df <- unified_df %>%
+    dplyr::filter(!is.na(status_3mo)) %>%
+    dplyr::group_by(sample_id) %>%
+    dplyr::summarise(
+      dplyr::across(dplyr::all_of(c(allele_cols, test_metrics)), ~dplyr::first(.x)),
+      status_3mo = dplyr::first(status_3mo),
+      .groups = "drop"
+    )
+
+  log_message(sprintf("  Testing %d patients", nrow(patient_df)))
+
+  # Collect all unique alleles across all loci
+  all_alleles <- list()
+  for (col in allele_cols) {
+    locus <- gsub("^recip([abdr])\\d$", "\\1", col, ignore.case = TRUE) %>% toupper()
+    alleles <- unique(patient_df[[col]])
+    alleles <- alleles[!is.na(alleles)]
+
+    for (allele in alleles) {
+      allele_name <- paste0(locus, allele)
+      if (!allele_name %in% names(all_alleles)) {
+        all_alleles[[allele_name]] <- list(locus = locus, allele = allele, cols = col)
+      } else {
+        all_alleles[[allele_name]]$cols <- c(all_alleles[[allele_name]]$cols, col)
+      }
+    }
+  }
+
+  log_message(sprintf("  Testing %d unique alleles", length(all_alleles)))
+
+  # Test each allele against each metric
+  allele_tests <- purrr::map_dfr(names(all_alleles), function(allele_name) {
+    allele_info <- all_alleles[[allele_name]]
+    locus <- allele_info$locus
+    allele <- allele_info$allele
+
+    # Create carrier/non-carrier status
+    locus_cols <- grep(paste0("^recip", tolower(locus)), allele_cols, value = TRUE, ignore.case = TRUE)
+
+    patient_df$is_carrier <- apply(patient_df[, locus_cols, drop = FALSE], 1, function(row) {
+      any(row == allele, na.rm = TRUE)
+    })
+
+    n_carrier <- sum(patient_df$is_carrier, na.rm = TRUE)
+    n_noncarrier <- sum(!patient_df$is_carrier, na.rm = TRUE)
+
+    # Skip if too few carriers
+    if (n_carrier < min_carrier_count || n_noncarrier < min_carrier_count) {
+      return(NULL)
+    }
+
+    # Test each metric
+    purrr::map_dfr(test_metrics, function(metric) {
+      tryCatch({
+        wt <- wilcox.test(patient_df[[metric]] ~ patient_df$is_carrier)
+
+        carrier_mean <- mean(patient_df[[metric]][patient_df$is_carrier], na.rm = TRUE)
+        noncarrier_mean <- mean(patient_df[[metric]][!patient_df$is_carrier], na.rm = TRUE)
+
+        # Effect size (Cohen's d approximation)
+        pooled_sd <- sd(patient_df[[metric]], na.rm = TRUE)
+        effect_size <- (carrier_mean - noncarrier_mean) / pooled_sd
+
+        tibble::tibble(
+          allele = allele_name,
+          locus = locus,
+          metric = metric,
+          metric_clean = gsub("^z_|_resid$", "", metric),
+          n_carrier = n_carrier,
+          n_noncarrier = n_noncarrier,
+          carrier_mean = carrier_mean,
+          noncarrier_mean = noncarrier_mean,
+          effect_size = effect_size,
+          p_value = wt$p.value
+        )
+      }, error = function(e) NULL)
+    })
+  })
+
+  if (is.null(allele_tests) || nrow(allele_tests) == 0) {
+    log_warning("  No valid allele-metric associations tested")
+    return(results)
+  }
+
+  # Multiple testing correction
+  allele_tests <- allele_tests %>%
+    dplyr::mutate(
+      p_adj = p.adjust(p_value, method = "BH"),
+      neg_log_p = -log10(p_value),
+      significant = p_adj < 0.1
+    )
+
+  # Save results
+  write.csv(allele_tests,
+            file.path(output_dir, "network_gwas_results.csv"),
+            row.names = FALSE)
+  results$statistics$allele_tests <- allele_tests
+
+  # ===========================================================================
+  # CREATE VOLCANO PLOT
+  # ===========================================================================
+
+  # Aggregate to allele level (mean across metrics)
+  allele_summary <- allele_tests %>%
+    dplyr::group_by(allele, locus) %>%
+    dplyr::summarise(
+      mean_effect = mean(effect_size, na.rm = TRUE),
+      min_p = min(p_value, na.rm = TRUE),
+      n_significant = sum(significant),
+      n_metrics = dplyr::n(),
+      .groups = "drop"
+    ) %>%
+    dplyr::mutate(
+      neg_log_p = -log10(min_p),
+      label = dplyr::if_else(n_significant > 0 | neg_log_p > 2, allele, NA_character_)
+    )
+
+  # Create volcano plot
+  p_volcano <- ggplot2::ggplot(allele_summary,
+                                ggplot2::aes(x = mean_effect, y = neg_log_p)) +
+    ggplot2::geom_point(ggplot2::aes(color = locus, size = n_metrics),
+                        alpha = 0.7) +
+    ggplot2::geom_hline(yintercept = -log10(0.05), linetype = "dashed", color = "red", alpha = 0.7) +
+    ggplot2::geom_hline(yintercept = -log10(0.01), linetype = "dotted", color = "red", alpha = 0.5) +
+    ggplot2::geom_vline(xintercept = c(-0.5, 0.5), linetype = "dashed", color = "gray50", alpha = 0.5) +
+    ggplot2::geom_text(ggplot2::aes(label = label),
+                       hjust = -0.1, vjust = 0.5, size = 3, na.rm = TRUE,
+                       check_overlap = TRUE) +
+    ggplot2::scale_color_brewer(palette = "Set1") +
+    ggplot2::scale_size_continuous(range = c(2, 5)) +
+    ggplot2::labs(
+      title = "Network-GWAS: HLA Allele Effects on TCR Network Topology",
+      subtitle = sprintf("Testing carrier vs non-carrier differences (%s metrics)", metric_type),
+      x = "Effect Size (Cohen's d: carrier - non-carrier)",
+      y = "-log10(p-value)",
+      color = "HLA Locus",
+      size = "# Metrics\nTested"
+    ) +
+    theme_tcr() +
+    ggplot2::theme(legend.position = "right")
+
+  path <- file.path(output_dir, "network_gwas_volcano.pdf")
+  save_plot(path, p_volcano, width = 12, height = 8)
+  results$figures$volcano <- path
+
+  # ===========================================================================
+  # CREATE METRIC-SPECIFIC VOLCANO (if multiple metrics)
+  # ===========================================================================
+
+  if (length(unique(allele_tests$metric)) >= 2) {
+    # Select top 4 metrics by number of significant hits
+    top_metrics <- allele_tests %>%
+      dplyr::group_by(metric) %>%
+      dplyr::summarise(n_sig = sum(significant), .groups = "drop") %>%
+      dplyr::arrange(dplyr::desc(n_sig)) %>%
+      dplyr::slice_head(n = 4) %>%
+      dplyr::pull(metric)
+
+    plot_data <- allele_tests %>%
+      dplyr::filter(metric %in% top_metrics) %>%
+      dplyr::mutate(
+        label = dplyr::if_else(significant | neg_log_p > 2, allele, NA_character_)
+      )
+
+    p_facet <- ggplot2::ggplot(plot_data,
+                                ggplot2::aes(x = effect_size, y = neg_log_p)) +
+      ggplot2::geom_point(ggplot2::aes(color = locus), alpha = 0.7, size = 2) +
+      ggplot2::geom_hline(yintercept = -log10(0.05), linetype = "dashed", color = "red", alpha = 0.7) +
+      ggplot2::geom_vline(xintercept = 0, linetype = "solid", color = "gray50", alpha = 0.5) +
+      ggplot2::geom_text(ggplot2::aes(label = label), hjust = -0.1, size = 2.5, na.rm = TRUE) +
+      ggplot2::facet_wrap(~metric_clean, scales = "free") +
+      ggplot2::scale_color_brewer(palette = "Set1") +
+      ggplot2::labs(
+        title = "Network-GWAS by Metric",
+        subtitle = "Allele associations with specific network properties",
+        x = "Effect Size (Cohen's d)",
+        y = "-log10(p-value)",
+        color = "HLA Locus"
+      ) +
+      theme_tcr()
+
+    path <- file.path(output_dir, "network_gwas_by_metric.pdf")
+    save_plot(path, p_facet, width = 12, height = 10)
+    results$figures$by_metric <- path
+  }
+
+  # ===========================================================================
+  # TOP HITS TABLE
+  # ===========================================================================
+
+  top_hits <- allele_tests %>%
+    dplyr::filter(p_adj < 0.2) %>%
+    dplyr::arrange(p_value) %>%
+    dplyr::select(allele, locus, metric_clean, n_carrier, n_noncarrier,
+                  effect_size, p_value, p_adj)
+
+  if (nrow(top_hits) > 0) {
+    write.csv(top_hits,
+              file.path(output_dir, "network_gwas_top_hits.csv"),
+              row.names = FALSE)
+    results$statistics$top_hits <- top_hits
+
+    log_message(sprintf("  Found %d associations with FDR < 0.2", nrow(top_hits)))
+  } else {
+    log_message("  No significant associations at FDR < 0.2")
+  }
+
+  log_message(sprintf("  Generated %d Network-GWAS figures", length(results$figures)))
+
+  results
+}
+
+
+# ==============================================================================
 # SIZE NORMALIZATION COMPARISON FIGURES
 # ==============================================================================
 
@@ -4869,6 +5152,421 @@ generate_size_normalization_comparison <- function(unified_df, cfg, output_dir =
   log_message(sprintf("  Generated %d size normalization figures", length(figures)))
 
   figures
+}
+
+
+# ==============================================================================
+# NETWORK-CLINICAL LANDSCAPE PCA BIPLOT
+# ==============================================================================
+
+#' Generate PCA biplot of network metrics showing clinical landscape
+#'
+#' Creates a principal component analysis biplot where:
+#' - Each point represents a patient sample
+#' - Points are colored by clinical outcome (Stable vs Reject)
+#' - Points are shaped by tissue type (PBMC vs Kidney)
+#' - Metric loading vectors show how network properties contribute to each PC
+#'
+#' This visualization helps identify whether rejection occupies a distinct
+#' region of the topological network space.
+#'
+#' @param unified_df Data frame with unified network metrics
+#' @param cfg Configuration list
+#' @param output_dir Output directory (default: cfg$paths$viz_dir/pca_landscape)
+#' @param use_normalized Whether to prefer Z-scores or residualized metrics (default: TRUE)
+#' @return List with figure paths and PCA results
+#' @export
+generate_network_clinical_pca <- function(unified_df, cfg, output_dir = NULL,
+                                           use_normalized = TRUE) {
+
+  log_message("Generating Network-Clinical Landscape PCA Biplot...")
+
+  if (is.null(output_dir)) {
+    output_dir <- file.path(cfg$paths$viz_dir, "pca_landscape")
+  }
+  dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
+
+  results <- list(figures = list(), pca_results = list())
+
+  # ---------------------------------------------------------------------------
+  # 1. SELECT METRICS FOR PCA
+  # ---------------------------------------------------------------------------
+
+  # Prefer normalized metrics if available
+  z_metrics <- grep("^z_", names(unified_df), value = TRUE)
+  resid_metrics <- grep("_resid$", names(unified_df), value = TRUE)
+
+  # Core raw metrics as fallback
+  raw_metrics <- c("modularity", "density", "mean_degree", "global_clustering",
+                   "degree_entropy", "n_communities", "giant_comp_frac",
+                   "betweenness_mean", "constraint_mean", "degree_cv")
+  raw_metrics <- intersect(raw_metrics, names(unified_df))
+
+  if (use_normalized && length(z_metrics) >= 3) {
+    pca_metrics <- z_metrics
+    metric_type <- "Z-score"
+    log_message(sprintf("  Using %d Z-score normalized metrics", length(pca_metrics)))
+  } else if (use_normalized && length(resid_metrics) >= 3) {
+    pca_metrics <- resid_metrics
+    metric_type <- "Residualized"
+    log_message(sprintf("  Using %d residualized metrics", length(pca_metrics)))
+  } else {
+    pca_metrics <- raw_metrics
+    metric_type <- "Raw"
+    log_message(sprintf("  Using %d raw metrics", length(pca_metrics)))
+  }
+
+  if (length(pca_metrics) < 3) {
+    log_warning("  Fewer than 3 metrics available for PCA - skipping")
+    return(results)
+  }
+
+  # ---------------------------------------------------------------------------
+  # 2. PREPARE DATA FOR PCA
+  # ---------------------------------------------------------------------------
+
+  # Filter to samples with outcome and valid metrics
+  pca_df <- unified_df %>%
+    dplyr::filter(!is.na(status_3mo)) %>%
+    dplyr::select(sample_id, tissue, timepoint, status_3mo, dplyr::all_of(pca_metrics)) %>%
+    tidyr::drop_na()
+
+  if (nrow(pca_df) < 10) {
+    log_warning(sprintf("  Only %d samples with complete data - skipping PCA", nrow(pca_df)))
+    return(results)
+  }
+
+  log_message(sprintf("  PCA on %d samples x %d metrics", nrow(pca_df), length(pca_metrics)))
+
+  # Create sample labels
+  pca_df <- pca_df %>%
+    dplyr::mutate(
+      outcome = factor(status_3mo, levels = c("Stable", "Borderline", "Reject")),
+      tissue = factor(tissue, levels = c("PBMC", "Kidney")),
+      sample_label = paste(sample_id, tissue, paste0("T", timepoint), sep = "_")
+    )
+
+  # Extract numeric matrix for PCA
+  pca_matrix <- as.matrix(pca_df[, pca_metrics])
+  rownames(pca_matrix) <- pca_df$sample_label
+
+  # Scale before PCA
+  pca_matrix_scaled <- scale(pca_matrix)
+
+  # Remove columns with zero variance (if any)
+  col_vars <- apply(pca_matrix_scaled, 2, var, na.rm = TRUE)
+  valid_cols <- !is.na(col_vars) & col_vars > 1e-10
+  if (sum(valid_cols) < 3) {
+    log_warning("  Fewer than 3 metrics with non-zero variance - skipping PCA")
+    return(results)
+  }
+  pca_matrix_scaled <- pca_matrix_scaled[, valid_cols]
+  pca_metrics_used <- pca_metrics[valid_cols]
+
+  # ---------------------------------------------------------------------------
+  # 3. RUN PCA
+  # ---------------------------------------------------------------------------
+
+  pca_result <- prcomp(pca_matrix_scaled, center = FALSE, scale. = FALSE)
+
+  # Extract scores and loadings
+  scores <- as.data.frame(pca_result$x[, 1:min(3, ncol(pca_result$x))])
+  loadings <- as.data.frame(pca_result$rotation[, 1:min(3, ncol(pca_result$rotation))])
+
+  # Variance explained
+  var_explained <- pca_result$sdev^2 / sum(pca_result$sdev^2) * 100
+
+  log_message(sprintf("  PC1 explains %.1f%%, PC2 explains %.1f%% of variance",
+                      var_explained[1], var_explained[2]))
+
+  # Add metadata back to scores
+  scores$sample_label <- rownames(scores)
+  scores <- dplyr::left_join(scores, pca_df[, c("sample_label", "outcome", "tissue", "sample_id", "timepoint")],
+                              by = "sample_label")
+
+  # Prepare loadings for arrows
+  loadings$metric <- rownames(loadings)
+  loadings$metric_clean <- gsub("^z_|_resid$", "", loadings$metric)
+
+  # Scale loadings for visualization (make arrows proportional to plot range)
+  score_range <- max(abs(c(scores$PC1, scores$PC2)))
+  loading_scale <- score_range * 0.8 / max(sqrt(loadings$PC1^2 + loadings$PC2^2))
+  loadings$PC1_scaled <- loadings$PC1 * loading_scale
+  loadings$PC2_scaled <- loadings$PC2 * loading_scale
+
+  # Save PCA results
+  results$pca_results$scores <- scores
+  results$pca_results$loadings <- loadings
+  results$pca_results$var_explained <- var_explained
+  results$pca_results$pca_object <- pca_result
+
+  # ---------------------------------------------------------------------------
+  # 4. CREATE BIPLOT
+  # ---------------------------------------------------------------------------
+
+  # Define colors
+  outcome_colors <- c(
+    "Stable" = "#56B4E9",
+    "Borderline" = "#E69F00",
+    "Reject" = "#D55E00"
+  )
+
+  tissue_shapes <- c(
+    "PBMC" = 16,    # Filled circle
+    "Kidney" = 17   # Filled triangle
+  )
+
+  # Main biplot
+  p_biplot <- ggplot2::ggplot() +
+    # Sample points
+    ggplot2::geom_point(
+      data = scores,
+      ggplot2::aes(x = PC1, y = PC2, color = outcome, shape = tissue),
+      size = 3, alpha = 0.7
+    ) +
+    # Loading arrows
+    ggplot2::geom_segment(
+      data = loadings,
+      ggplot2::aes(x = 0, y = 0, xend = PC1_scaled, yend = PC2_scaled),
+      arrow = ggplot2::arrow(length = ggplot2::unit(0.2, "cm"), type = "closed"),
+      color = "gray30", linewidth = 0.8, alpha = 0.8
+    ) +
+    # Loading labels
+    ggplot2::geom_text(
+      data = loadings,
+      ggplot2::aes(x = PC1_scaled * 1.1, y = PC2_scaled * 1.1, label = metric_clean),
+      size = 3, color = "gray20", fontface = "bold"
+    ) +
+    # Scales
+    ggplot2::scale_color_manual(values = outcome_colors, name = "Outcome") +
+    ggplot2::scale_shape_manual(values = tissue_shapes, name = "Tissue") +
+    # Labels
+    ggplot2::labs(
+      title = "Network-Clinical Landscape: PCA Biplot",
+      subtitle = sprintf("%s metrics | PC1: %.1f%%, PC2: %.1f%% variance explained",
+                         metric_type, var_explained[1], var_explained[2]),
+      x = sprintf("PC1 (%.1f%%)", var_explained[1]),
+      y = sprintf("PC2 (%.1f%%)", var_explained[2])
+    ) +
+    theme_tcr() +
+    ggplot2::theme(
+      legend.position = "right",
+      aspect.ratio = 1
+    ) +
+    ggplot2::coord_fixed()
+
+  path <- file.path(output_dir, "network_clinical_pca_biplot.pdf")
+  save_plot(path, p_biplot, width = 10, height = 8)
+  results$figures$biplot <- path
+
+  # ---------------------------------------------------------------------------
+  # 5. BIPLOT BY TISSUE (FACETED)
+  # ---------------------------------------------------------------------------
+
+  p_biplot_tissue <- ggplot2::ggplot() +
+    # Sample points
+    ggplot2::geom_point(
+      data = scores,
+      ggplot2::aes(x = PC1, y = PC2, color = outcome),
+      size = 3, alpha = 0.7
+    ) +
+    # Loading arrows (same for all facets)
+    ggplot2::geom_segment(
+      data = loadings,
+      ggplot2::aes(x = 0, y = 0, xend = PC1_scaled, yend = PC2_scaled),
+      arrow = ggplot2::arrow(length = ggplot2::unit(0.2, "cm"), type = "closed"),
+      color = "gray30", linewidth = 0.6, alpha = 0.6
+    ) +
+    # Loading labels
+    ggplot2::geom_text(
+      data = loadings,
+      ggplot2::aes(x = PC1_scaled * 1.15, y = PC2_scaled * 1.15, label = metric_clean),
+      size = 2.5, color = "gray30"
+    ) +
+    # Facet by tissue
+    ggplot2::facet_wrap(~tissue, ncol = 2) +
+    # Scales
+    ggplot2::scale_color_manual(values = outcome_colors, name = "Outcome") +
+    # Labels
+    ggplot2::labs(
+      title = "Network-Clinical Landscape by Tissue",
+      subtitle = sprintf("%s metrics | PC1: %.1f%%, PC2: %.1f%% variance explained",
+                         metric_type, var_explained[1], var_explained[2]),
+      x = sprintf("PC1 (%.1f%%)", var_explained[1]),
+      y = sprintf("PC2 (%.1f%%)", var_explained[2])
+    ) +
+    theme_tcr() +
+    ggplot2::theme(
+      legend.position = "bottom",
+      strip.text = ggplot2::element_text(size = 12, face = "bold")
+    ) +
+    ggplot2::coord_fixed()
+
+  path <- file.path(output_dir, "network_clinical_pca_by_tissue.pdf")
+  save_plot(path, p_biplot_tissue, width = 12, height = 6)
+  results$figures$biplot_tissue <- path
+
+  # ---------------------------------------------------------------------------
+  # 6. DENSITY CONTOURS BY OUTCOME
+  # ---------------------------------------------------------------------------
+
+  # Check if we have enough points per group for density estimation
+  outcome_counts <- table(scores$outcome)
+  has_enough_stable <- outcome_counts["Stable"] >= 5
+  has_enough_reject <- outcome_counts["Reject"] >= 5
+
+  if (has_enough_stable && has_enough_reject) {
+    p_density <- ggplot2::ggplot(scores, ggplot2::aes(x = PC1, y = PC2)) +
+      # Density contours
+      ggplot2::stat_density_2d(
+        ggplot2::aes(color = outcome, fill = outcome),
+        geom = "polygon", alpha = 0.15, bins = 5
+      ) +
+      # Sample points
+      ggplot2::geom_point(
+        ggplot2::aes(color = outcome, shape = tissue),
+        size = 2.5, alpha = 0.8
+      ) +
+      # Group centroids
+      ggplot2::stat_summary(
+        ggplot2::aes(color = outcome),
+        fun = mean, geom = "point", size = 5, shape = 18
+      ) +
+      # Loading arrows
+      ggplot2::geom_segment(
+        data = loadings,
+        ggplot2::aes(x = 0, y = 0, xend = PC1_scaled * 0.8, yend = PC2_scaled * 0.8),
+        arrow = ggplot2::arrow(length = ggplot2::unit(0.15, "cm"), type = "closed"),
+        color = "gray40", linewidth = 0.5, alpha = 0.7
+      ) +
+      # Scales
+      ggplot2::scale_color_manual(values = outcome_colors, name = "Outcome") +
+      ggplot2::scale_fill_manual(values = outcome_colors, guide = "none") +
+      ggplot2::scale_shape_manual(values = tissue_shapes, name = "Tissue") +
+      # Labels
+      ggplot2::labs(
+        title = "Network Topology Space: Outcome Separation",
+        subtitle = "Density contours show outcome clustering; diamonds mark centroids",
+        x = sprintf("PC1 (%.1f%%)", var_explained[1]),
+        y = sprintf("PC2 (%.1f%%)", var_explained[2])
+      ) +
+      theme_tcr() +
+      ggplot2::theme(
+        legend.position = "right",
+        aspect.ratio = 1
+      ) +
+      ggplot2::coord_fixed()
+
+    path <- file.path(output_dir, "network_clinical_pca_density.pdf")
+    save_plot(path, p_density, width = 10, height = 8)
+    results$figures$density <- path
+  }
+
+  # ---------------------------------------------------------------------------
+  # 7. PC1 vs OUTCOME BOX PLOT
+  # ---------------------------------------------------------------------------
+
+  # Test if PC1 separates outcomes
+  if (length(unique(scores$outcome)) >= 2) {
+    kw_pc1 <- tryCatch({
+      kruskal.test(PC1 ~ outcome, data = scores)
+    }, error = function(e) NULL)
+
+    kw_pc2 <- tryCatch({
+      kruskal.test(PC2 ~ outcome, data = scores)
+    }, error = function(e) NULL)
+
+    # Create box plots for PC scores by outcome
+    pc_long <- scores %>%
+      tidyr::pivot_longer(cols = c(PC1, PC2), names_to = "PC", values_to = "score")
+
+    p_pc_box <- ggplot2::ggplot(pc_long, ggplot2::aes(x = outcome, y = score, fill = outcome)) +
+      ggplot2::geom_boxplot(alpha = 0.7, outlier.size = 1) +
+      ggplot2::geom_jitter(width = 0.2, alpha = 0.4, size = 1.5) +
+      ggplot2::facet_wrap(~PC, scales = "free_y") +
+      ggplot2::scale_fill_manual(values = outcome_colors) +
+      ggplot2::labs(
+        title = "Principal Component Scores by Outcome",
+        subtitle = sprintf("Kruskal-Wallis: PC1 p=%.3f, PC2 p=%.3f",
+                           ifelse(!is.null(kw_pc1), kw_pc1$p.value, NA),
+                           ifelse(!is.null(kw_pc2), kw_pc2$p.value, NA)),
+        x = "Outcome",
+        y = "PC Score"
+      ) +
+      theme_tcr() +
+      ggplot2::theme(legend.position = "none")
+
+    path <- file.path(output_dir, "network_clinical_pc_boxplots.pdf")
+    save_plot(path, p_pc_box, width = 10, height = 5)
+    results$figures$pc_boxplots <- path
+
+    results$pca_results$kw_pc1 <- kw_pc1
+    results$pca_results$kw_pc2 <- kw_pc2
+  }
+
+  # ---------------------------------------------------------------------------
+  # 8. LOADING CONTRIBUTIONS
+  # ---------------------------------------------------------------------------
+
+  # Visualize which metrics contribute most to each PC
+  loading_long <- loadings %>%
+    dplyr::select(metric_clean, PC1, PC2) %>%
+    tidyr::pivot_longer(cols = c(PC1, PC2), names_to = "PC", values_to = "loading")
+
+  p_loadings <- ggplot2::ggplot(loading_long, ggplot2::aes(x = reorder(metric_clean, abs(loading)),
+                                                            y = loading, fill = loading > 0)) +
+    ggplot2::geom_col(alpha = 0.8) +
+    ggplot2::facet_wrap(~PC, scales = "free_x") +
+    ggplot2::coord_flip() +
+    ggplot2::scale_fill_manual(values = c("TRUE" = "#2E86AB", "FALSE" = "#A23B72"),
+                                labels = c("TRUE" = "Positive", "FALSE" = "Negative"),
+                                name = "Direction") +
+    ggplot2::labs(
+      title = "Network Metric Contributions to Principal Components",
+      subtitle = "Larger absolute values indicate stronger contribution",
+      x = "Metric",
+      y = "Loading"
+    ) +
+    theme_tcr() +
+    ggplot2::theme(legend.position = "bottom")
+
+  path <- file.path(output_dir, "network_pca_loadings.pdf")
+  save_plot(path, p_loadings, width = 10, height = 6)
+  results$figures$loadings <- path
+
+  # ---------------------------------------------------------------------------
+  # 9. SAVE RESULTS TABLE
+  # ---------------------------------------------------------------------------
+
+  # Metric loadings table
+  loadings_export <- loadings %>%
+    dplyr::select(metric, metric_clean, PC1, PC2) %>%
+    dplyr::arrange(dplyr::desc(abs(PC1)))
+
+  write.csv(loadings_export,
+            file.path(output_dir, "pca_loadings.csv"),
+            row.names = FALSE)
+
+  # Variance explained
+  var_df <- data.frame(
+    PC = paste0("PC", 1:length(var_explained)),
+    variance_explained_pct = var_explained,
+    cumulative_pct = cumsum(var_explained)
+  )
+  write.csv(var_df,
+            file.path(output_dir, "pca_variance_explained.csv"),
+            row.names = FALSE)
+
+  # Sample scores with metadata
+  scores_export <- scores %>%
+    dplyr::select(sample_id, tissue, timepoint, outcome, PC1, PC2)
+  write.csv(scores_export,
+            file.path(output_dir, "pca_sample_scores.csv"),
+            row.names = FALSE)
+
+  log_message(sprintf("  Generated %d PCA landscape figures", length(results$figures)))
+
+  results
 }
 
 
