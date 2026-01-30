@@ -1338,15 +1338,581 @@ plot_feature_importance <- function(importance_df, top_n = 15,
 }
 
 # ==============================================================================
-# EXPORTS
+# NULL MODEL NORMALIZATION
 # ==============================================================================
-# All functions in this file are available when sourced.
-# Key functions for external use:
-#   - log_message(), log_warning(), log_error()
-#   - load_config(), create_output_dirs()
-#   - safe_lmer(), safe_anova(), safe_emmeans()
-#   - cohens_d(), cliff_delta()
-#   - add_size_normalized_metrics(), diagnose_size_correlations()
-#   - calculate_adjusted_pairwise()
-#   - theme_tcr(), save_plot(), plot_* functions
-#   - OUTCOME_COLORS, TISSUE_COLORS, HLA_MM_COLORS
+
+#' Calculate Network Z-Scores against Random Null Models
+#'
+#' Compares observed network metrics against a set of random graphs (Erdos-Renyi)
+#' with identical node and edge counts to calculate Z-scores.
+#'
+#' @param g igraph object (observed network)
+#' @param n_sim Number of random graphs to generate (default 20 for speed)
+#' @return named vector of Z-scores for density, transitivity, and path length
+#' @export
+calculate_null_model_zscores <- function(g, n_sim = 20) {
+
+  # 1. Get observed stats
+  obs_dens  <- igraph::edge_density(g)
+  obs_trans <- igraph::transitivity(g, type = "global")
+  # Handle disconnected graphs for path length
+  obs_path  <- igraph::mean_distance(g, directed = FALSE, unconnected = TRUE)
+
+  # 2. Simulation loop
+  sim_stats <- matrix(NA, nrow = n_sim, ncol = 3)
+  colnames(sim_stats) <- c("density", "transitivity", "path_length")
+
+  n_nodes <- igraph::vcount(g)
+  n_edges <- igraph::ecount(g)
+
+  for(i in 1:n_sim) {
+    # Generate random graph with exact same N and E
+    g_rand <- igraph::sample_gnm(n = n_nodes, m = n_edges)
+
+    sim_stats[i, 1] <- igraph::edge_density(g_rand)
+    sim_stats[i, 2] <- igraph::transitivity(g_rand, type = "global")
+    sim_stats[i, 3] <- igraph::mean_distance(g_rand, directed = FALSE, unconnected = TRUE)
+  }
+
+  # 3. Calculate Z-scores: (Observed - Mean_Null) / SD_Null
+  # Check for zero SD (e.g., density in complete graphs) to avoid NaN
+  z_scores <- c()
+
+  for(metric in colnames(sim_stats)) {
+    mu <- mean(sim_stats[, metric], na.rm = TRUE)
+    sigma <- sd(sim_stats[, metric], na.rm = TRUE)
+
+    if(is.na(sigma) || sigma == 0) {
+      z <- 0
+    } else {
+      z <- (switch(metric,
+                   "density" = obs_dens,
+                   "transitivity" = obs_trans,
+                   "path_length" = obs_path) - mu) / sigma
+    }
+    z_scores[paste0("z_", metric)] <- z
+  }
+
+  return(z_scores)
+}
+
+
+# ==============================================================================
+# 10. COMPREHENSIVE NULL MODEL Z-SCORE COMPUTATION
+# ==============================================================================
+
+#' Calculate comprehensive null model Z-scores for network metrics
+#'
+#' Computes Z-scores by comparing observed network metrics against a null
+#' distribution from random graphs. This provides a size-independent measure
+#' of network structure that complements residualization.
+#'
+#' Z = (Observed - Mean_Random) / SD_Random
+#'
+#' Positive Z: metric is higher than expected by chance
+#' Negative Z: metric is lower than expected by chance
+#'
+#' @param g An igraph object
+#' @param n_sim Number of random networks to generate (default: 100)
+#' @param null_model Type of null model:
+#'   - "erdos_renyi": Same N and E (Erdős–Rényi G(n,m))
+#'   - "degree_preserving": Same degree sequence (configuration model)
+#' @param metrics Which metrics to compute Z-scores for
+#' @param seed Random seed for reproducibility
+#' @return Named list with z_scores, observed, null_mean, null_sd
+#' @export
+calculate_comprehensive_null_zscores <- function(
+    g,
+    n_sim = 100,
+    null_model = c("erdos_renyi", "degree_preserving"),
+    metrics = c("modularity", "transitivity", "mean_path_length",
+                "mean_local_clustering", "assortativity", "n_communities"),
+    seed = NULL
+) {
+
+  if (!is.null(seed)) set.seed(seed)
+  null_model <- match.arg(null_model)
+
+  n_nodes <- igraph::vcount(g)
+  n_edges <- igraph::ecount(g)
+
+  # Skip for very small networks
+
+  if (n_nodes < 10 || n_edges < 10) {
+    return(list(
+      z_scores = setNames(rep(NA_real_, length(metrics)), paste0("z_", metrics)),
+      observed = setNames(rep(NA_real_, length(metrics)), metrics),
+      status = "network_too_small"
+    ))
+  }
+
+  # Calculate observed metrics
+  observed <- calculate_null_model_metrics(g, metrics)
+
+  # Generate null distribution
+  null_matrix <- matrix(NA_real_, nrow = n_sim, ncol = length(metrics))
+  colnames(null_matrix) <- metrics
+
+  degree_seq <- igraph::degree(g)
+
+  for (i in seq_len(n_sim)) {
+    g_null <- tryCatch({
+      if (null_model == "erdos_renyi") {
+        # Erdős–Rényi: same N and E
+        igraph::sample_gnm(n = n_nodes, m = n_edges)
+      } else {
+        # Degree-preserving: configuration model
+        # Handle graphicality issues
+        igraph::sample_degseq(degree_seq, method = "simple.no.multiple")
+      }
+    }, error = function(e) {
+      # Fallback to ER if degree sequence fails
+      igraph::sample_gnm(n = n_nodes, m = n_edges)
+    })
+
+    null_metrics <- calculate_null_model_metrics(g_null, metrics)
+    null_matrix[i, ] <- unlist(null_metrics)
+  }
+
+  # Calculate Z-scores
+  null_mean <- colMeans(null_matrix, na.rm = TRUE)
+  null_sd <- apply(null_matrix, 2, sd, na.rm = TRUE)
+
+  z_scores <- (unlist(observed) - null_mean) / null_sd
+  # Handle cases where SD is 0 or NA
+  z_scores[is.nan(z_scores) | is.infinite(z_scores)] <- 0
+  names(z_scores) <- paste0("z_", metrics)
+
+  # P-values (two-tailed)
+  p_values <- 2 * pnorm(-abs(z_scores))
+  names(p_values) <- paste0("p_", metrics)
+
+  list(
+    z_scores = z_scores,
+    p_values = p_values,
+    observed = unlist(observed),
+    null_mean = null_mean,
+    null_sd = null_sd,
+    null_model = null_model,
+    n_sim = n_sim,
+    status = "completed"
+  )
+}
+
+
+#' Calculate specific metrics for null model comparison
+#' @param g igraph object
+#' @param metrics Vector of metric names
+#' @return Named list of metric values
+calculate_null_model_metrics <- function(g, metrics) {
+  results <- list()
+
+  for (metric in metrics) {
+    results[[metric]] <- tryCatch({
+      switch(metric,
+        "modularity" = {
+          comm <- igraph::cluster_louvain(g)
+          igraph::modularity(comm)
+        },
+        "transitivity" = {
+          igraph::transitivity(g, type = "global")
+        },
+        "mean_path_length" = {
+          igraph::mean_distance(g, directed = FALSE, unconnected = TRUE)
+        },
+        "mean_local_clustering" = {
+          mean(igraph::transitivity(g, type = "local"), na.rm = TRUE)
+        },
+        "assortativity" = {
+          igraph::assortativity_degree(g, directed = FALSE)
+        },
+        "n_communities" = {
+          comm <- igraph::cluster_louvain(g)
+          length(unique(igraph::membership(comm)))
+        },
+        "giant_comp_frac" = {
+          comp <- igraph::components(g)
+          max(comp$csize) / igraph::vcount(g)
+        },
+        "degree_cv" = {
+          d <- igraph::degree(g)
+          sd(d) / mean(d)
+        },
+        "density" = {
+          igraph::edge_density(g)
+        },
+        NA_real_
+      )
+    }, error = function(e) NA_real_)
+  }
+
+  results
+}
+
+
+#' Add null model Z-scores to a unified dataframe
+#'
+#' Batch compute Z-scores for all networks and merge with existing metrics.
+#' This is designed to be called after network construction.
+#'
+#' @param unified_df Unified metrics dataframe
+#' @param cfg Configuration list
+#' @param network_dir Directory containing network RDS files
+#' @param n_sim Number of simulations per network
+#' @param null_model Null model type
+#' @return Updated dataframe with Z-score columns
+#' @export
+add_null_model_zscores <- function(
+    unified_df,
+    cfg,
+    network_dir = NULL,
+    n_sim = 100,
+    null_model = "erdos_renyi"
+) {
+
+  if (is.null(network_dir)) {
+    network_dir <- file.path(cfg$paths$processed_dir, "Networks")
+  }
+
+  log_message("Computing null model Z-scores...")
+  log_message(sprintf("  Null model: %s, n_sim: %d", null_model, n_sim))
+
+  # Metrics to compute Z-scores for
+  z_metrics <- c("modularity", "transitivity", "mean_path_length",
+                 "mean_local_clustering", "n_communities", "giant_comp_frac")
+
+  # Initialize Z-score columns
+  for (m in z_metrics) {
+    unified_df[[paste0("z_", m)]] <- NA_real_
+  }
+
+  # Process each unique network
+  unique_networks <- unified_df %>%
+    dplyr::distinct(sample_id, timepoint, tissue)
+
+  n_networks <- nrow(unique_networks)
+  pb_interval <- max(1, floor(n_networks / 10))
+
+  for (i in seq_len(n_networks)) {
+    row <- unique_networks[i, ]
+
+    # Build network filename
+    net_file <- file.path(
+      network_dir,
+      sprintf("%s_tp%02d_%s_Network.rds", row$sample_id, row$timepoint, row$tissue)
+    )
+
+    if (!file.exists(net_file)) next
+
+    # Load network and compute Z-scores
+    network_obj <- tryCatch(readRDS(net_file), error = function(e) NULL)
+    if (is.null(network_obj)) next
+
+    # Build igraph from edges
+    g <- tryCatch({
+      igraph::graph_from_data_frame(network_obj$edges, directed = FALSE)
+    }, error = function(e) NULL)
+
+    if (is.null(g) || igraph::vcount(g) < 10) next
+
+    # Compute Z-scores
+    z_results <- calculate_comprehensive_null_zscores(
+      g,
+      n_sim = n_sim,
+      null_model = null_model,
+      metrics = z_metrics
+    )
+
+    if (z_results$status == "completed") {
+      # Update matching rows
+      mask <- unified_df$sample_id == row$sample_id &
+              unified_df$timepoint == row$timepoint &
+              unified_df$tissue == row$tissue
+
+      for (m in z_metrics) {
+        col_name <- paste0("z_", m)
+        if (col_name %in% names(z_results$z_scores)) {
+          unified_df[[col_name]][mask] <- z_results$z_scores[[col_name]]
+        }
+      }
+    }
+
+    # Progress
+    if (i %% pb_interval == 0) {
+      log_message(sprintf("    Processed %d/%d networks", i, n_networks))
+    }
+  }
+
+  log_message("  Z-score computation complete")
+
+  unified_df
+}
+
+
+# ==============================================================================
+# 11. RESIDUALIZATION DIAGNOSTICS
+# ==============================================================================
+
+#' Generate diagnostic plots for size normalization
+#'
+#' Creates visualizations to demonstrate that residualization is working:
+#' 1. Before/after correlation with size
+#' 2. Linearity assessment (residual plots)
+#' 3. Q-Q plots for normality
+#' 4. Distribution comparison
+#'
+#' @param df Data frame with metrics and residualized versions
+#' @param metrics Metrics to diagnose
+#' @param output_dir Output directory for plots
+#' @param cfg Configuration list (optional)
+#' @return List of diagnostic results and figure paths
+#' @export
+generate_residualization_diagnostics <- function(
+    df,
+    metrics = c("modularity", "density", "mean_degree", "n_communities",
+                "giant_comp_frac", "degree_entropy"),
+    output_dir = NULL,
+    cfg = NULL
+) {
+
+  log_message("Generating residualization diagnostics...")
+
+  if (is.null(output_dir)) {
+    output_dir <- file.path(cfg$paths$summary_dir, "SizeNormalization")
+  }
+  dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
+
+  results <- list(
+    diagnostics = list(),
+    figures = list(),
+    summary = NULL
+  )
+
+  # Filter to available metrics
+  available_metrics <- intersect(metrics, colnames(df))
+
+  if (!"log_n_nodes" %in% colnames(df)) {
+    if ("n_nodes" %in% colnames(df)) {
+      df$log_n_nodes <- log10(df$n_nodes + 1)
+    } else {
+      log_warning("No size column available for diagnostics")
+      return(results)
+    }
+  }
+
+  # Compute diagnostics for each metric
+  diagnostic_summary <- purrr::map_dfr(available_metrics, function(metric) {
+    resid_col <- paste0(metric, "_resid")
+
+    if (!resid_col %in% colnames(df)) {
+      return(NULL)
+    }
+
+    # Correlations before/after
+    cor_before <- cor(df[[metric]], df$log_n_nodes, use = "complete.obs")
+    cor_after <- cor(df[[resid_col]], df$log_n_nodes, use = "complete.obs")
+
+    # Fit linear model and get diagnostics
+    model <- lm(as.formula(paste(metric, "~ log_n_nodes")), data = df, na.action = na.exclude)
+    model_summary <- summary(model)
+
+    # Breusch-Pagan test for heteroscedasticity (if lmtest available)
+    bp_p <- tryCatch({
+      if (requireNamespace("lmtest", quietly = TRUE)) {
+        lmtest::bptest(model)$p.value
+      } else NA_real_
+    }, error = function(e) NA_real_)
+
+    # Shapiro-Wilk test on residuals (sample if too large)
+    resids <- residuals(model)
+    sw_p <- tryCatch({
+      if (length(resids) > 5000) {
+        resids <- sample(resids[!is.na(resids)], 5000)
+      }
+      shapiro.test(resids)$p.value
+    }, error = function(e) NA_real_)
+
+    tibble::tibble(
+      metric = metric,
+      r_before = cor_before,
+      r_after = cor_after,
+      r2_size = model_summary$r.squared,
+      pct_variance_explained = model_summary$r.squared * 100,
+      slope = coef(model)[2],
+      slope_p = model_summary$coefficients[2, 4],
+      bp_test_p = bp_p,
+      sw_test_p = sw_p,
+      linearity_ok = bp_p > 0.05 | is.na(bp_p),
+      normality_ok = sw_p > 0.01 | is.na(sw_p),
+      residualization_effective = abs(cor_after) < 0.1
+    )
+  })
+
+  results$summary <- diagnostic_summary
+
+  # Save diagnostic summary
+  write.csv(diagnostic_summary,
+            file.path(output_dir, "residualization_diagnostics.csv"),
+            row.names = FALSE)
+
+  # ===========================================================================
+  # DIAGNOSTIC FIGURE 1: Before/After Correlation Panel
+  # ===========================================================================
+
+  tryCatch({
+    # Prepare data for plotting
+    plot_data <- purrr::map_dfr(available_metrics[1:min(6, length(available_metrics))], function(metric) {
+      resid_col <- paste0(metric, "_resid")
+      if (!resid_col %in% colnames(df)) return(NULL)
+
+      df %>%
+        dplyr::select(log_n_nodes, raw = !!rlang::sym(metric), resid = !!rlang::sym(resid_col)) %>%
+        dplyr::mutate(metric = metric) %>%
+        tidyr::pivot_longer(cols = c(raw, resid), names_to = "type", values_to = "value") %>%
+        dplyr::mutate(type = factor(type, levels = c("raw", "resid"),
+                                    labels = c("Original", "Residualized")))
+    })
+
+    if (nrow(plot_data) > 0) {
+      p_before_after <- ggplot2::ggplot(plot_data,
+                                         ggplot2::aes(x = log_n_nodes, y = value)) +
+        ggplot2::geom_point(alpha = 0.3, size = 0.8) +
+        ggplot2::geom_smooth(method = "lm", se = TRUE, color = "red", linewidth = 0.8) +
+        ggplot2::facet_grid(metric ~ type, scales = "free_y") +
+        ggplot2::labs(
+          title = "Size Normalization Effect: Before vs After Residualization",
+          subtitle = "Red line shows linear relationship; flat line after = effective correction",
+          x = "log10(Number of Nodes)",
+          y = "Metric Value"
+        ) +
+        theme_tcr() +
+        ggplot2::theme(strip.text = ggplot2::element_text(size = 9))
+
+      path <- file.path(output_dir, "residualization_before_after.pdf")
+      save_plot(path, p_before_after, width = 10, height = 12)
+      results$figures$before_after <- path
+    }
+  }, error = function(e) {
+    log_warning(sprintf("Could not generate before/after plot: %s", e$message))
+  })
+
+  # ===========================================================================
+  # DIAGNOSTIC FIGURE 2: Residual vs Fitted (Linearity Check)
+  # ===========================================================================
+
+  tryCatch({
+    resid_fitted_data <- purrr::map_dfr(available_metrics[1:min(6, length(available_metrics))], function(metric) {
+      model <- lm(as.formula(paste(metric, "~ log_n_nodes")), data = df, na.action = na.exclude)
+
+      tibble::tibble(
+        metric = metric,
+        fitted = fitted(model),
+        residuals = residuals(model)
+      )
+    })
+
+    if (nrow(resid_fitted_data) > 0) {
+      p_resid_fitted <- ggplot2::ggplot(resid_fitted_data,
+                                         ggplot2::aes(x = fitted, y = residuals)) +
+        ggplot2::geom_point(alpha = 0.3, size = 0.8) +
+        ggplot2::geom_hline(yintercept = 0, linetype = "dashed", color = "red") +
+        ggplot2::geom_smooth(method = "loess", se = TRUE, color = "blue", linewidth = 0.8) +
+        ggplot2::facet_wrap(~metric, scales = "free", ncol = 3) +
+        ggplot2::labs(
+          title = "Residuals vs Fitted Values (Linearity Diagnostic)",
+          subtitle = "Blue line should be flat if linear assumption holds",
+          x = "Fitted Values",
+          y = "Residuals"
+        ) +
+        theme_tcr()
+
+      path <- file.path(output_dir, "residualization_linearity_check.pdf")
+      save_plot(path, p_resid_fitted, width = 12, height = 8)
+      results$figures$linearity <- path
+    }
+  }, error = function(e) {
+    log_warning(sprintf("Could not generate linearity plot: %s", e$message))
+  })
+
+  # ===========================================================================
+  # DIAGNOSTIC FIGURE 3: Correlation Heatmap Summary
+  # ===========================================================================
+
+  tryCatch({
+    if (!is.null(diagnostic_summary) && nrow(diagnostic_summary) > 0) {
+      heatmap_data <- diagnostic_summary %>%
+        dplyr::select(metric, r_before, r_after) %>%
+        tidyr::pivot_longer(cols = c(r_before, r_after),
+                            names_to = "stage", values_to = "correlation") %>%
+        dplyr::mutate(stage = factor(stage, levels = c("r_before", "r_after"),
+                                     labels = c("Before", "After")))
+
+      p_heatmap <- ggplot2::ggplot(heatmap_data,
+                                    ggplot2::aes(x = stage, y = metric, fill = correlation)) +
+        ggplot2::geom_tile(color = "white", linewidth = 1) +
+        ggplot2::geom_text(ggplot2::aes(label = sprintf("%.2f", correlation)),
+                          color = "white", size = 4, fontface = "bold") +
+        ggplot2::scale_fill_gradient2(low = "#3498DB", mid = "white", high = "#E74C3C",
+                                       midpoint = 0, limits = c(-1, 1),
+                                       name = "Correlation\nwith Size") +
+        ggplot2::labs(
+          title = "Size Correlation: Before vs After Residualization",
+          subtitle = "Values should approach 0 after correction",
+          x = "Stage",
+          y = "Metric"
+        ) +
+        theme_tcr() +
+        ggplot2::theme(
+          axis.text.y = ggplot2::element_text(size = 10),
+          panel.grid = ggplot2::element_blank()
+        )
+
+      path <- file.path(output_dir, "residualization_correlation_heatmap.pdf")
+      save_plot(path, p_heatmap, width = 6, height = 8)
+      results$figures$heatmap <- path
+    }
+  }, error = function(e) {
+    log_warning(sprintf("Could not generate heatmap: %s", e$message))
+  })
+
+  # ===========================================================================
+  # DIAGNOSTIC FIGURE 4: Variance Explained Summary
+  # ===========================================================================
+
+  tryCatch({
+    if (!is.null(diagnostic_summary) && nrow(diagnostic_summary) > 0) {
+      p_variance <- ggplot2::ggplot(diagnostic_summary,
+                                     ggplot2::aes(x = reorder(metric, pct_variance_explained),
+                                                 y = pct_variance_explained,
+                                                 fill = pct_variance_explained > 25)) +
+        ggplot2::geom_col() +
+        ggplot2::geom_hline(yintercept = c(10, 25, 50), linetype = "dashed",
+                           color = c("gray60", "orange", "red"), linewidth = 0.5) +
+        ggplot2::coord_flip() +
+        ggplot2::scale_fill_manual(values = c("TRUE" = "#E74C3C", "FALSE" = "#3498DB"),
+                                    guide = "none") +
+        ggplot2::labs(
+          title = "Variance Explained by Network Size",
+          subtitle = "Red bars (>25%) indicate metrics requiring normalization",
+          x = "Metric",
+          y = "% Variance Explained by log(N)"
+        ) +
+        ggplot2::annotate("text", x = 0.5, y = 50, label = "Critical (>50%)",
+                         hjust = 0, size = 3, color = "red") +
+        ggplot2::annotate("text", x = 0.5, y = 25, label = "High (>25%)",
+                         hjust = 0, size = 3, color = "orange") +
+        theme_tcr()
+
+      path <- file.path(output_dir, "residualization_variance_explained.pdf")
+      save_plot(path, p_variance, width = 8, height = 6)
+      results$figures$variance <- path
+    }
+  }, error = function(e) {
+    log_warning(sprintf("Could not generate variance plot: %s", e$message))
+  })
+
+  log_message("  Diagnostic generation complete")
+
+  results
+}
+
