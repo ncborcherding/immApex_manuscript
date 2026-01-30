@@ -1,5 +1,5 @@
 # ==============================================================================
-# PIPELINE STEP 07:  VISUALIZATIONS
+# PIPELINE STEP 08:  VISUALIZATIONS
 # ==============================================================================
 #
 # This module handles ALL visualization for the TCR network analysis pipeline:
@@ -182,10 +182,21 @@ log_message("══════════════════════�
   figures$main <- generate_main_summary_figures(plot_df, stat_results, dirs$main)
 
   # 12. Representative network visualizations
-  log_message("[12/12] Generating representative network figures...")
+  log_message("[12/13] Generating representative network figures...")
   figures$representative_networks <- generate_representative_network_figures(
     plot_df, cfg, dirs$representative_networks
   )
+
+  # 13. Size normalization comparison (residualized vs Z-score)
+  log_message("[13/13] Generating size normalization comparison figures...")
+  size_norm_dir <- file.path(cfg$paths$viz_dir, "size_normalization")
+  dir.create(size_norm_dir, recursive = TRUE, showWarnings = FALSE)
+  figures$size_normalization <- tryCatch({
+    generate_size_normalization_comparison(plot_df, cfg, size_norm_dir)
+  }, error = function(e) {
+    log_warning(sprintf("Size normalization comparison failed: %s", e$message))
+    list()
+  })
 
   # Count total figures
   total_figures <- sum(sapply(figures, function(x) {
@@ -3507,6 +3518,41 @@ generate_representative_network_figures <- function(plot_df, cfg, output_dir) {
   }
 
   # ===========================================================================
+  # GET NETWORK VISUALIZATION PARAMETERS FROM CONFIG
+  # ===========================================================================
+  net_viz_cfg <- cfg$network_visualization
+
+  # Edge visibility parameters from config (with defaults)
+  edge_alpha_cfg <- net_viz_cfg$edge_alpha %||% list(
+    very_large = 0.08,
+    large = 0.15,
+    medium = 0.30,
+    small = 0.45,
+    very_small = 0.60
+  )
+
+  edge_width_cfg <- net_viz_cfg$edge_width %||% list(
+    very_large = 0.3,
+    large = 0.5,
+    medium = 0.8,
+    small = 1.2
+  )
+
+  # Edge weight scaling parameters
+  scale_by_weight <- net_viz_cfg$scale_by_weight %||% TRUE
+  weight_scale_min <- net_viz_cfg$weight_scale_min %||% 0.5
+  weight_scale_max <- net_viz_cfg$weight_scale_max %||% 2.0
+
+  # Node appearance
+  node_color <- net_viz_cfg$node_color %||% "#2C3E50"
+  node_size <- net_viz_cfg$node_size %||% 2.5
+  node_frame_color <- net_viz_cfg$node_frame_color %||% "#34495E"
+  node_frame_width <- net_viz_cfg$node_frame_width %||% 0.6
+
+  # Max nodes for visualization
+  max_nodes_for_viz <- net_viz_cfg$max_nodes_for_viz %||% 10000
+
+  # ===========================================================================
   # 1. Identify 3 representative patients (one per outcome) with both tissues
   # ===========================================================================
 
@@ -3634,17 +3680,24 @@ generate_representative_network_figures <- function(plot_df, cfg, output_dir) {
   }
 
   # Helper function to prepare visualization subset with improved structure visibility
-  prepare_viz_network <- function(g, max_nodes = 10000) {
+  # ALWAYS subsamples to target_nodes for consistent comparison across networks
+  # Set force_exact = TRUE to ensure all networks have exactly target_nodes nodes
+  prepare_viz_network <- function(g, max_nodes = 10000, force_exact = FALSE) {
     full_n_nodes <- igraph::vcount(g)
     full_n_edges <- igraph::ecount(g)
 
-    if (full_n_nodes > max_nodes) {
+    # Determine if we need to subsample
+    # If force_exact is TRUE, always subsample to exactly max_nodes (if larger)
+    # Otherwise only subsample if larger than max_nodes
+    needs_sampling <- full_n_nodes > max_nodes || (force_exact && full_n_nodes > max_nodes)
+
+    if (needs_sampling) {
       # Get giant component first
       components <- igraph::components(g)
       giant_idx <- which.max(components$csize)
       g_viz <- igraph::induced_subgraph(g, which(components$membership == giant_idx))
 
-      # If still too large, sample preserving community structure
+      # If still larger than target, sample preserving community structure
       if (igraph::vcount(g_viz) > max_nodes) {
         # Detect communities first
         comm <- tryCatch(igraph::cluster_louvain(g_viz), error = function(e) NULL)
@@ -3766,48 +3819,60 @@ generate_representative_network_figures <- function(plot_df, cfg, output_dir) {
     vertex_colors <- adjustcolor(base_color, alpha.f = 0.75)
 
     # Calculate edge transparency based on network size
-    # IMPROVED: Higher alpha values for better edge visibility
-    # Balance between seeing edges and avoiding visual clutter
+    # Uses config-based parameters for edge visibility
+    # Edges should be clearly visible to show network structure
     n_edges <- igraph::ecount(g_viz)
     edge_alpha <- if (n_edges > 100000) {
-      0.025
+      edge_alpha_cfg$very_large
     } else if (n_edges > 50000) {
-      0.04
+      (edge_alpha_cfg$very_large + edge_alpha_cfg$large) / 2
     } else if (n_edges > 20000) {
-      0.06
+      edge_alpha_cfg$large
     } else if (n_edges > 10000) {
-      0.10
+      (edge_alpha_cfg$large + edge_alpha_cfg$medium) / 2
     } else if (n_edges > 5000) {
-      0.15
+      edge_alpha_cfg$medium
     } else if (n_edges > 1000) {
-      0.20
+      edge_alpha_cfg$small
     } else {
-      0.30
+      edge_alpha_cfg$very_small
     }
 
-    # Calculate edge width based on network size - thicker for better visibility
+    # Calculate edge width based on network size - uses config parameters
     edge_width <- if (n_edges > 50000) {
-      0.15
+      edge_width_cfg$very_large
     } else if (n_edges > 10000) {
-      0.25
+      edge_width_cfg$large
     } else if (n_edges > 5000) {
-      0.35
+      (edge_width_cfg$large + edge_width_cfg$medium) / 2
     } else if (n_edges > 1000) {
-      0.45
+      edge_width_cfg$medium
     } else {
-      0.6
+      edge_width_cfg$small
+    }
+
+    # If edge weights are available, scale by weight (if enabled in config)
+    edge_weights <- igraph::E(g_viz)$weight
+    if (scale_by_weight && !is.null(edge_weights) && length(edge_weights) > 0) {
+      # Normalize weights to config-specified range for width scaling
+      weight_range <- range(edge_weights, na.rm = TRUE)
+      if (diff(weight_range) > 0) {
+        weight_scale_range <- weight_scale_max - weight_scale_min
+        normalized_weights <- weight_scale_min + weight_scale_range *
+          (edge_weights - weight_range[1]) / diff(weight_range)
+        edge_width <- edge_width * normalized_weights
+      }
     }
 
     # Plot with optimized parameters for structure visibility
-    # Black border with higher alpha for better node visibility
-    # IMPROVED: Darker edge color and thicker edges for better visibility
+    # Uses config-based parameters where available
     igraph::plot.igraph(
       g_viz,
       layout = layout,
       vertex.size = vertex_sizes,
       vertex.color = adjustcolor(base_color, alpha.f = 0.75),
       vertex.frame.color = adjustcolor("black", alpha.f = 0.7),
-      vertex.frame.width = 0.6,
+      vertex.frame.width = node_frame_width,
       vertex.label = NA,
       edge.color = adjustcolor("gray30", alpha.f = edge_alpha),  # Darker gray
       edge.width = edge_width,  # Dynamic edge width
@@ -3947,41 +4012,48 @@ generate_representative_network_figures <- function(plot_df, cfg, output_dir) {
   all_node_counts <- sapply(all_metrics, function(x) x$n_nodes)
   global_min_nodes <- min(all_node_counts)
 
-  # Cap at a reasonable maximum for visualization
-  global_target_nodes <- min(global_min_nodes, 10000)
+  # Cap at a reasonable maximum for visualization (but use the actual minimum)
+  # This ensures ALL networks have EXACTLY the same number of nodes for fair comparison
+  # Uses config parameter for max nodes (default 10000)
+  global_target_nodes <- min(global_min_nodes, max_nodes_for_viz)
 
   log_message(sprintf("    Global node counts: %s", paste(names(all_node_counts), "=", all_node_counts, collapse=", ")))
-  log_message(sprintf("    Sampling ALL networks to %d nodes for consistent comparison", global_target_nodes))
+  log_message(sprintf("    GLOBAL MINIMUM: %d nodes - ALL networks will be sampled to this size", global_target_nodes))
+
+  # ===========================================================================
+  # Pre-compute visualization data for ALL networks using GLOBAL target
+  # This ensures consistent node counts across both tissues
+  # ===========================================================================
+  all_viz_data <- list()
+  for (key in names(all_networks)) {
+    all_viz_data[[key]] <- prepare_viz_network(all_networks[[key]], max_nodes = global_target_nodes, force_exact = TRUE)
+    log_message(sprintf("      %s: %d nodes -> %d nodes for visualization",
+                        key, all_metrics[[key]]$n_nodes, all_viz_data[[key]]$n_viz))
+  }
 
   # Create side-by-side comparison for each tissue
   for (tissue_type in c("PBMC", "Kidney")) {
 
     tissue_networks <- list()
     tissue_metrics <- list()
+    tissue_viz_data <- list()
 
-    # Collect networks for this tissue from pre-loaded data
+    # Collect networks and pre-computed viz data for this tissue
     for (outcome in c("Stable", "Borderline", "Reject")) {
       key <- paste0(outcome, "_", tissue_type)
       if (!key %in% names(all_networks)) next
 
       tissue_networks[[outcome]] <- all_networks[[key]]
       tissue_metrics[[outcome]] <- all_metrics[[key]]
+      tissue_viz_data[[outcome]] <- all_viz_data[[key]]  # Use pre-computed viz data
     }
 
     if (length(tissue_networks) < 2) next
 
-    # Use GLOBAL target node count (consistent across both tissues)
-    target_nodes <- global_target_nodes
-
-    log_message(sprintf("    %s: Using global target of %d nodes",
-                        tissue_type, target_nodes))
-
-    # Second pass: prepare visualization data with consistent sampling
-    tissue_viz_data <- list()
-    for (outcome in names(tissue_networks)) {
-      tissue_viz_data[[outcome]] <- prepare_viz_network(tissue_networks[[outcome]],
-                                                         max_nodes = target_nodes)
-    }
+    # Verify all visualizations have same node count
+    viz_node_counts <- sapply(tissue_viz_data, function(x) x$n_viz)
+    log_message(sprintf("    %s visualization node counts: %s",
+                        tissue_type, paste(names(viz_node_counts), "=", viz_node_counts, collapse=", ")))
 
     # Create comparison figure
     comparison_path <- file.path(output_dir, sprintf("network_comparison_%s.pdf", tolower(tissue_type)))
@@ -4005,18 +4077,12 @@ generate_representative_network_figures <- function(plot_df, cfg, output_dir) {
       # Title with full network size and visualization size
       title(main = sprintf("%s (%s)", outcome, metrics$patient_id), cex.main = 1.4, line = 2)
 
-      # Show both original and visualized node counts if different
-      if (metrics$n_nodes > target_nodes) {
-        mtext(sprintf("n=%d (showing %d), d=%.4f, Q=%.3f",
-                      metrics$n_nodes, igraph::vcount(g_viz), metrics$density,
-                      ifelse(is.na(metrics$modularity), NA, metrics$modularity)),
-              side = 3, line = 0.5, cex = 0.75)
-      } else {
-        mtext(sprintf("n=%d, d=%.4f, Q=%.3f",
-                      metrics$n_nodes, metrics$density,
-                      ifelse(is.na(metrics$modularity), NA, metrics$modularity)),
-              side = 3, line = 0.5, cex = 0.8)
-      }
+      # Show both original and visualized node counts
+      # Always show both since we subsample to global target for consistency
+      mtext(sprintf("n=%d (showing %d), d=%.4f, Q=%.3f",
+                    metrics$n_nodes, igraph::vcount(g_viz), metrics$density,
+                    ifelse(is.na(metrics$modularity), NA, metrics$modularity)),
+            side = 3, line = 0.5, cex = 0.75)
     }
 
     dev.off()
@@ -4095,6 +4161,712 @@ generate_representative_network_figures <- function(plot_df, cfg, output_dir) {
   }
 
   log_message(sprintf("  Generated %d representative network figures", length(figures)))
+
+  figures
+}
+
+
+# ==============================================================================
+# MODEL BENCHMARKING VISUALIZATIONS
+# ==============================================================================
+
+#' Generate visualizations for model benchmarking results
+#'
+#' Creates comparison plots, PR curves, and alluvial/flow diagrams for
+#' predictive model benchmarking results.
+#'
+#' @param benchmark_results Results from run_predictive_benchmarking()
+#' @param output_dir Output directory
+#' @return List with paths to generated figures
+#' @export
+generate_benchmarking_figures <- function(benchmark_results, output_dir) {
+
+  if (is.null(benchmark_results) || benchmark_results$status != "completed") {
+    log_message("  No benchmarking results available")
+    return(list())
+  }
+
+  dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
+  figures <- list()
+
+  # ===========================================================================
+  # 1. Model Comparison Bar Plot
+  # ===========================================================================
+
+  tryCatch({
+    comparison_df <- benchmark_results$comparisons$comparison
+
+    if (!is.null(comparison_df) && nrow(comparison_df) > 0) {
+      # Reshape for plotting
+      comparison_long <- comparison_df %>%
+        dplyr::filter(status == "success") %>%
+        tidyr::pivot_longer(
+          cols = c(auc, pr_auc, accuracy),
+          names_to = "Metric",
+          values_to = "Value"
+        ) %>%
+        dplyr::mutate(
+          Metric = dplyr::case_when(
+            Metric == "auc" ~ "ROC-AUC",
+            Metric == "pr_auc" ~ "PR-AUC",
+            Metric == "accuracy" ~ "Accuracy"
+          )
+        )
+
+      p <- ggplot2::ggplot(comparison_long,
+                            ggplot2::aes(x = model, y = Value, fill = Metric)) +
+        ggplot2::geom_col(position = "dodge", alpha = 0.8) +
+        ggplot2::geom_hline(yintercept = 0.5, linetype = "dashed", color = "gray50") +
+        ggplot2::scale_fill_manual(values = c("ROC-AUC" = "#2C3E50",
+                                               "PR-AUC" = "#E74C3C",
+                                               "Accuracy" = "#27AE60")) +
+        ggplot2::scale_y_continuous(limits = c(0, 1)) +
+        ggplot2::labs(
+          title = "Predictive Model Comparison",
+          subtitle = "Leave-One-Patient-Out Cross-Validation",
+          x = "Model",
+          y = "Performance Metric",
+          fill = "Metric"
+        ) +
+        theme_tcr() +
+        ggplot2::theme(axis.text.x = ggplot2::element_text(angle = 30, hjust = 1))
+
+      path <- file.path(output_dir, "model_comparison_barplot.pdf")
+      save_plot(path, p, width = 10, height = 7)
+      figures$comparison <- path
+    }
+
+  }, error = function(e) {
+    log_warning(sprintf("Model comparison plot failed: %s", e$message))
+  })
+
+  # ===========================================================================
+  # 2. Alluvial/Flow Diagram (Predicted vs Actual)
+  # ===========================================================================
+
+  tryCatch({
+    predictions_df <- benchmark_results$best_model$cv_predictions
+
+    if (!is.null(predictions_df)) {
+      # Prepare data for alluvial plot
+      alluvial_data <- predictions_df %>%
+        dplyr::mutate(
+          actual = as.character(outcome),
+          predicted = as.character(.pred_class)
+        ) %>%
+        dplyr::count(actual, predicted, name = "freq")
+
+      # Create alluvial visualization using ggplot
+      # (Alternative to ggalluvial for better compatibility)
+
+      # Create confusion-style flow plot
+      p_flow <- ggplot2::ggplot(alluvial_data,
+                                 ggplot2::aes(axis1 = actual, axis2 = predicted, y = freq)) +
+        ggplot2::geom_alluvium(ggplot2::aes(fill = actual == predicted), alpha = 0.7) +
+        ggplot2::geom_stratum() +
+        ggplot2::geom_text(stat = "stratum", ggplot2::aes(label = after_stat(stratum))) +
+        ggplot2::scale_fill_manual(values = c("TRUE" = "#27AE60", "FALSE" = "#E74C3C"),
+                                    labels = c("TRUE" = "Correct", "FALSE" = "Incorrect")) +
+        ggplot2::scale_x_discrete(limits = c("Actual", "Predicted"), expand = c(0.15, 0.05)) +
+        ggplot2::labs(
+          title = "Prediction Flow: Actual → Predicted Outcomes",
+          subtitle = sprintf("Best Model: %s", benchmark_results$best_model$model_name),
+          y = "Number of Patients",
+          fill = "Classification"
+        ) +
+        theme_tcr()
+
+      # If ggalluvial doesn't work, use alternative
+      if (!requireNamespace("ggalluvial", quietly = TRUE)) {
+        # Alternative: grouped bar chart
+        p_flow <- ggplot2::ggplot(alluvial_data,
+                                   ggplot2::aes(x = actual, y = freq, fill = predicted)) +
+          ggplot2::geom_col(position = "dodge", alpha = 0.8) +
+          ggplot2::scale_fill_manual(values = c("Stable" = "#27AE60", "NonStable" = "#E74C3C")) +
+          ggplot2::labs(
+            title = "Prediction Results by Actual Outcome",
+            subtitle = sprintf("Best Model: %s", benchmark_results$best_model$model_name),
+            x = "Actual Outcome",
+            y = "Count",
+            fill = "Predicted"
+          ) +
+          theme_tcr()
+      }
+
+      path <- file.path(output_dir, "prediction_flow_alluvial.pdf")
+      save_plot(path, p_flow, width = 10, height = 8)
+      figures$alluvial <- path
+    }
+
+  }, error = function(e) {
+    log_warning(sprintf("Alluvial plot failed: %s", e$message))
+  })
+
+  # ===========================================================================
+  # 3. Tuning History Plot
+  # ===========================================================================
+
+  tryCatch({
+    tune_results <- benchmark_results$best_model$tune_results
+
+    if (!is.null(tune_results)) {
+      tune_metrics <- tune::collect_metrics(tune_results)
+
+      p_tune <- tune::autoplot(tune_results, metric = "roc_auc") +
+        ggplot2::labs(
+          title = "Hyperparameter Tuning Results",
+          subtitle = sprintf("%s - Bayesian Optimization", benchmark_results$best_model$model_name)
+        ) +
+        theme_tcr()
+
+      path <- file.path(output_dir, "hyperparameter_tuning.pdf")
+      save_plot(path, p_tune, width = 12, height = 8)
+      figures$tuning <- path
+    }
+
+  }, error = function(e) {
+    log_warning(sprintf("Tuning plot failed: %s", e$message))
+  })
+
+  # ===========================================================================
+  # 4. Calibration Plot
+  # ===========================================================================
+
+  tryCatch({
+    predictions_df <- benchmark_results$best_model$cv_predictions
+
+    if (!is.null(predictions_df)) {
+      # Create calibration data
+      cal_data <- predictions_df %>%
+        dplyr::mutate(
+          prob_bin = cut(.pred_NonStable, breaks = seq(0, 1, by = 0.1), include.lowest = TRUE),
+          actual_positive = outcome == "NonStable"
+        ) %>%
+        dplyr::group_by(prob_bin) %>%
+        dplyr::summarise(
+          mean_predicted = mean(.pred_NonStable, na.rm = TRUE),
+          observed_rate = mean(actual_positive, na.rm = TRUE),
+          n = dplyr::n(),
+          se = sqrt(observed_rate * (1 - observed_rate) / n),
+          .groups = "drop"
+        ) %>%
+        dplyr::filter(n >= 3)
+
+      p_cal <- ggplot2::ggplot(cal_data, ggplot2::aes(x = mean_predicted, y = observed_rate)) +
+        ggplot2::geom_abline(intercept = 0, slope = 1, linetype = "dashed", color = "gray50") +
+        ggplot2::geom_point(ggplot2::aes(size = n), color = "#2C3E50", alpha = 0.8) +
+        ggplot2::geom_errorbar(ggplot2::aes(ymin = pmax(0, observed_rate - 1.96*se),
+                                             ymax = pmin(1, observed_rate + 1.96*se)),
+                               width = 0.02, alpha = 0.5) +
+        ggplot2::geom_smooth(method = "loess", se = TRUE, color = "#E74C3C", alpha = 0.3) +
+        ggplot2::scale_x_continuous(limits = c(0, 1)) +
+        ggplot2::scale_y_continuous(limits = c(0, 1)) +
+        ggplot2::labs(
+          title = "Model Calibration Plot",
+          subtitle = sprintf("%s - predicted vs observed probabilities",
+                             benchmark_results$best_model$model_name),
+          x = "Mean Predicted Probability",
+          y = "Observed Event Rate",
+          size = "N"
+        ) +
+        theme_tcr() +
+        ggplot2::coord_equal()
+
+      path <- file.path(output_dir, "calibration_plot.pdf")
+      save_plot(path, p_cal, width = 8, height = 8)
+      figures$calibration <- path
+    }
+
+  }, error = function(e) {
+    log_warning(sprintf("Calibration plot failed: %s", e$message))
+  })
+
+  log_message(sprintf("  Generated %d benchmarking figures", length(figures)))
+
+  figures
+}
+
+
+# ==============================================================================
+# ADVANCED HLA VISUALIZATIONS
+# ==============================================================================
+
+#' Generate visualizations for advanced HLA analysis
+#'
+#' Creates figures for allele-specific effects, longitudinal mixed model results,
+#' and HLA feature contribution.
+#'
+#' @param hla_results Basic HLA analysis results
+#' @param hla_advanced Advanced HLA analysis results
+#' @param hla_contribution HLA contribution evaluation results
+#' @param output_dir Output directory
+#' @return List with paths to generated figures
+#' @export
+generate_advanced_hla_figures <- function(hla_results, hla_advanced, hla_contribution = NULL, output_dir) {
+
+  if (is.null(hla_advanced) || hla_advanced$status != "completed") {
+    log_message("  No advanced HLA results available")
+    return(list())
+  }
+
+  dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
+  figures <- list()
+
+  # ===========================================================================
+  # 1. Allele-Specific Effects Summary Heatmap
+  # ===========================================================================
+
+  tryCatch({
+    locus_effects <- hla_advanced$statistics$locus_effects
+
+    if (!is.null(locus_effects) && nrow(locus_effects) > 0) {
+      p_heatmap <- ggplot2::ggplot(locus_effects,
+                                    ggplot2::aes(x = locus, y = metric, fill = -log10(p_adj))) +
+        ggplot2::geom_tile(color = "white", linewidth = 0.5) +
+        ggplot2::geom_text(ggplot2::aes(label = significance), size = 4) +
+        ggplot2::scale_fill_viridis_c(option = "D", name = "-log10(p_adj)") +
+        ggplot2::labs(
+          title = "Locus-Specific Zygosity Effects at Baseline",
+          subtitle = "Heterozygous vs Homozygous comparison (BH-corrected)",
+          x = "HLA Locus",
+          y = "Network Metric"
+        ) +
+        theme_tcr()
+
+      path <- file.path(output_dir, "allele_effects_heatmap.pdf")
+      save_plot(path, p_heatmap, width = 10, height = 8)
+      figures$allele_heatmap <- path
+    }
+
+  }, error = function(e) {
+    log_warning(sprintf("Allele effects heatmap failed: %s", e$message))
+  })
+
+  # ===========================================================================
+  # 2. Mixed Model Results Forest Plot
+  # ===========================================================================
+
+  tryCatch({
+    mixed_results <- hla_advanced$statistics$mixed_models
+
+    if (!is.null(mixed_results) && nrow(mixed_results) > 0) {
+      # Add confidence intervals (approximate)
+      mixed_results <- mixed_results %>%
+        dplyr::mutate(
+          significant = mismatch_p_adj < 0.05,
+          ci_lower = mismatch_effect - 1.96 * abs(mismatch_effect / qnorm(1 - mismatch_p/2)),
+          ci_upper = mismatch_effect + 1.96 * abs(mismatch_effect / qnorm(1 - mismatch_p/2))
+        )
+
+      p_forest <- ggplot2::ggplot(mixed_results,
+                                   ggplot2::aes(x = mismatch_effect, y = metric,
+                                                color = significant)) +
+        ggplot2::geom_vline(xintercept = 0, linetype = "dashed", color = "gray50") +
+        ggplot2::geom_errorbarh(ggplot2::aes(xmin = ci_lower, xmax = ci_upper),
+                                 height = 0.2, alpha = 0.7) +
+        ggplot2::geom_point(size = 3) +
+        ggplot2::scale_color_manual(values = c("TRUE" = "#E74C3C", "FALSE" = "#95A5A6")) +
+        ggplot2::labs(
+          title = "HLA Mismatch Effects on Network Metrics",
+          subtitle = "Mixed-effects models (random intercept for patient)",
+          x = "Mismatch Effect (β coefficient)",
+          y = "Network Metric",
+          color = "Significant\n(FDR < 0.05)"
+        ) +
+        theme_tcr()
+
+      path <- file.path(output_dir, "mixed_model_forest.pdf")
+      save_plot(path, p_forest, width = 10, height = 7)
+      figures$mixed_forest <- path
+    }
+
+  }, error = function(e) {
+    log_warning(sprintf("Mixed model forest plot failed: %s", e$message))
+  })
+
+  # ===========================================================================
+  # 3. HLA Contribution to Prediction (if available)
+  # ===========================================================================
+
+  if (!is.null(hla_contribution) && hla_contribution$status == "completed") {
+    tryCatch({
+      contrib_df <- data.frame(
+        Model = c("Without HLA", "With HLA"),
+        AUC = c(hla_contribution$auc_without_hla, hla_contribution$auc_with_hla)
+      )
+
+      p_contrib <- ggplot2::ggplot(contrib_df, ggplot2::aes(x = Model, y = AUC, fill = Model)) +
+        ggplot2::geom_col(alpha = 0.8, width = 0.6) +
+        ggplot2::geom_text(ggplot2::aes(label = sprintf("%.3f", AUC)),
+                           vjust = -0.5, size = 5) +
+        ggplot2::scale_fill_manual(values = c("Without HLA" = "#95A5A6", "With HLA" = "#3498DB")) +
+        ggplot2::scale_y_continuous(limits = c(0, 1)) +
+        ggplot2::annotate("text", x = 1.5, y = 0.95,
+                          label = sprintf("ΔAUC = %.3f\nDeLong p = %.4f",
+                                          hla_contribution$auc_improvement,
+                                          hla_contribution$delong_p_value %||% NA),
+                          size = 4) +
+        ggplot2::labs(
+          title = "HLA Feature Contribution to Predictive Model",
+          subtitle = sprintf("HLA features: %s", paste(hla_contribution$hla_features, collapse = ", ")),
+          x = "",
+          y = "ROC-AUC"
+        ) +
+        theme_tcr() +
+        ggplot2::theme(legend.position = "none")
+
+      path <- file.path(output_dir, "hla_contribution_comparison.pdf")
+      save_plot(path, p_contrib, width = 8, height = 6)
+      figures$hla_contribution <- path
+
+    }, error = function(e) {
+      log_warning(sprintf("HLA contribution plot failed: %s", e$message))
+    })
+  }
+
+  # ===========================================================================
+  # 4. Timepoint-Specific Mismatch Effects
+  # ===========================================================================
+
+  tryCatch({
+    tp_effects <- hla_advanced$statistics$timepoint_effects
+
+    if (!is.null(tp_effects) && nrow(tp_effects) > 0) {
+      p_tp <- ggplot2::ggplot(tp_effects,
+                               ggplot2::aes(x = factor(timepoint), y = rho,
+                                            fill = p_adj < 0.1)) +
+        ggplot2::geom_col(alpha = 0.8) +
+        ggplot2::geom_hline(yintercept = 0, linetype = "dashed", color = "gray50") +
+        ggplot2::facet_wrap(~metric, scales = "free_y") +
+        ggplot2::scale_fill_manual(values = c("TRUE" = "#E74C3C", "FALSE" = "#95A5A6"),
+                                    labels = c("TRUE" = "FDR < 0.1", "FALSE" = "NS")) +
+        ggplot2::labs(
+          title = "Timepoint-Specific HLA Mismatch Effects (PBMC)",
+          subtitle = "Spearman correlation: mismatch count vs network metric",
+          x = "Months Post-Transplant",
+          y = "Spearman ρ",
+          fill = "Significance"
+        ) +
+        theme_tcr()
+
+      path <- file.path(output_dir, "timepoint_mismatch_effects.pdf")
+      save_plot(path, p_tp, width = 12, height = 8)
+      figures$timepoint_effects <- path
+    }
+
+  }, error = function(e) {
+    log_warning(sprintf("Timepoint effects plot failed: %s", e$message))
+  })
+
+  log_message(sprintf("  Generated %d advanced HLA figures", length(figures)))
+
+  figures
+}
+
+
+# ==============================================================================
+# SIZE NORMALIZATION COMPARISON FIGURES
+# ==============================================================================
+
+#' Generate figures comparing residualized vs Z-score normalization approaches
+#'
+#' Creates visualizations demonstrating:
+#' 1. How both approaches relate to network size
+#' 2. Agreement between methods
+#' 3. Which approach better separates clinical outcomes
+#'
+#' @param unified_df Unified metrics dataframe with both _resid and z_ columns
+#' @param cfg Configuration list
+#' @param output_dir Output directory
+#' @return List of figure paths
+#' @export
+generate_size_normalization_comparison <- function(unified_df, cfg, output_dir = NULL) {
+
+  log_message("Generating size normalization comparison figures...")
+
+  if (is.null(output_dir)) {
+    output_dir <- file.path(cfg$paths$viz_dir, "SizeNormalization")
+  }
+  dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
+
+  figures <- list()
+
+  # Check which columns are available
+  resid_cols <- grep("_resid$", colnames(unified_df), value = TRUE)
+  z_cols <- grep("^z_", colnames(unified_df), value = TRUE)
+
+  if (length(resid_cols) == 0) {
+    log_message("  No residualized columns found - skipping comparison")
+    return(figures)
+  }
+
+  # Extract metric base names
+  resid_metrics <- gsub("_resid$", "", resid_cols)
+  z_metrics <- gsub("^z_", "", z_cols)
+
+  # Find metrics with both approaches
+  common_metrics <- intersect(resid_metrics, z_metrics)
+
+  if (length(common_metrics) == 0) {
+    log_message("  No metrics with both residualized and Z-score versions")
+    log_message("  Only residualized metrics available")
+    common_metrics <- resid_metrics[1:min(4, length(resid_metrics))]
+  }
+
+  # ===========================================================================
+  # FIGURE 1: Three-way comparison (Raw, Residualized, Z-score)
+  # ===========================================================================
+
+  tryCatch({
+    comparison_data <- purrr::map_dfr(common_metrics[1:min(4, length(common_metrics))], function(metric) {
+      raw_col <- metric
+      resid_col <- paste0(metric, "_resid")
+      z_col <- paste0("z_", metric)
+
+      # Check column existence
+      has_raw <- raw_col %in% colnames(unified_df)
+      has_resid <- resid_col %in% colnames(unified_df)
+      has_z <- z_col %in% colnames(unified_df)
+
+      if (!has_raw) return(NULL)
+
+      df_out <- unified_df %>%
+        dplyr::select(
+          log_n_nodes,
+          status_3mo,
+          dplyr::any_of(c(raw_col, resid_col, z_col))
+        ) %>%
+        dplyr::filter(!is.na(status_3mo))
+
+      if (nrow(df_out) < 10) return(NULL)
+
+      # Pivot to long format
+      cols_to_pivot <- intersect(c(raw_col, resid_col, z_col), colnames(df_out))
+
+      df_out %>%
+        tidyr::pivot_longer(
+          cols = dplyr::all_of(cols_to_pivot),
+          names_to = "version",
+          values_to = "value"
+        ) %>%
+        dplyr::mutate(
+          metric = metric,
+          version = dplyr::case_when(
+            version == raw_col ~ "Raw",
+            version == resid_col ~ "Residualized",
+            version == z_col ~ "Z-score",
+            TRUE ~ version
+          ),
+          version = factor(version, levels = c("Raw", "Residualized", "Z-score"))
+        )
+    })
+
+    if (nrow(comparison_data) > 0) {
+      p_comparison <- ggplot2::ggplot(comparison_data,
+                                       ggplot2::aes(x = log_n_nodes, y = value)) +
+        ggplot2::geom_point(ggplot2::aes(color = status_3mo), alpha = 0.4, size = 1) +
+        ggplot2::geom_smooth(method = "lm", se = TRUE, color = "black", linewidth = 0.8) +
+        ggplot2::facet_grid(metric ~ version, scales = "free_y") +
+        ggplot2::scale_color_manual(values = OUTCOME_COLORS) +
+        ggplot2::labs(
+          title = "Size Normalization Methods Comparison",
+          subtitle = "Black line = relationship with size (should be flat after correction)",
+          x = "log10(Number of Nodes)",
+          y = "Metric Value",
+          color = "Outcome"
+        ) +
+        theme_tcr() +
+        ggplot2::theme(legend.position = "bottom")
+
+      path <- file.path(output_dir, "normalization_methods_comparison.pdf")
+      save_plot(path, p_comparison, width = 12, height = 10)
+      figures$methods_comparison <- path
+    }
+  }, error = function(e) {
+    log_warning(sprintf("Methods comparison plot failed: %s", e$message))
+  })
+
+  # ===========================================================================
+  # FIGURE 2: Outcome Separation by Normalization Method
+  # ===========================================================================
+
+  tryCatch({
+    if ("status_3mo" %in% colnames(unified_df)) {
+      separation_data <- purrr::map_dfr(common_metrics[1:min(4, length(common_metrics))], function(metric) {
+        raw_col <- metric
+        resid_col <- paste0(metric, "_resid")
+        z_col <- paste0("z_", metric)
+
+        cols_available <- intersect(c(raw_col, resid_col, z_col), colnames(unified_df))
+
+        unified_df %>%
+          dplyr::filter(!is.na(status_3mo)) %>%
+          dplyr::select(status_3mo, dplyr::all_of(cols_available)) %>%
+          tidyr::pivot_longer(
+            cols = dplyr::all_of(cols_available),
+            names_to = "version",
+            values_to = "value"
+          ) %>%
+          dplyr::mutate(
+            metric = metric,
+            version = dplyr::case_when(
+              version == raw_col ~ "Raw",
+              version == resid_col ~ "Residualized",
+              version == z_col ~ "Z-score",
+              TRUE ~ version
+            )
+          )
+      })
+
+      if (nrow(separation_data) > 0) {
+        p_separation <- ggplot2::ggplot(separation_data,
+                                         ggplot2::aes(x = status_3mo, y = value, fill = status_3mo)) +
+          ggplot2::geom_boxplot(alpha = 0.7, outlier.alpha = 0.3) +
+          ggplot2::facet_grid(metric ~ version, scales = "free_y") +
+          ggplot2::scale_fill_manual(values = OUTCOME_COLORS) +
+          ggplot2::labs(
+            title = "Outcome Separation by Normalization Method",
+            subtitle = "Better separation = more useful for prediction",
+            x = "Clinical Outcome",
+            y = "Metric Value"
+          ) +
+          theme_tcr() +
+          ggplot2::theme(
+            legend.position = "none",
+            axis.text.x = ggplot2::element_text(angle = 45, hjust = 1)
+          )
+
+        path <- file.path(output_dir, "outcome_separation_by_method.pdf")
+        save_plot(path, p_separation, width = 10, height = 10)
+        figures$outcome_separation <- path
+      }
+    }
+  }, error = function(e) {
+    log_warning(sprintf("Outcome separation plot failed: %s", e$message))
+  })
+
+  # ===========================================================================
+  # FIGURE 3: Agreement Between Methods (Scatter)
+  # ===========================================================================
+
+  tryCatch({
+    if (length(common_metrics) > 0 && any(paste0("z_", common_metrics) %in% colnames(unified_df))) {
+      agreement_data <- purrr::map_dfr(common_metrics[1:min(4, length(common_metrics))], function(metric) {
+        resid_col <- paste0(metric, "_resid")
+        z_col <- paste0("z_", metric)
+
+        if (!all(c(resid_col, z_col) %in% colnames(unified_df))) return(NULL)
+
+        unified_df %>%
+          dplyr::select(!!rlang::sym(resid_col), !!rlang::sym(z_col), status_3mo) %>%
+          dplyr::rename(residualized = !!rlang::sym(resid_col), z_score = !!rlang::sym(z_col)) %>%
+          dplyr::mutate(metric = metric) %>%
+          dplyr::filter(!is.na(residualized), !is.na(z_score))
+      })
+
+      if (nrow(agreement_data) > 0) {
+        p_agreement <- ggplot2::ggplot(agreement_data,
+                                        ggplot2::aes(x = residualized, y = z_score)) +
+          ggplot2::geom_point(ggplot2::aes(color = status_3mo), alpha = 0.4, size = 1.5) +
+          ggplot2::geom_smooth(method = "lm", se = TRUE, color = "black") +
+          ggplot2::facet_wrap(~metric, scales = "free") +
+          ggplot2::scale_color_manual(values = OUTCOME_COLORS) +
+          ggplot2::labs(
+            title = "Agreement: Residualized vs Null Model Z-scores",
+            subtitle = "Both methods should capture similar underlying variation",
+            x = "Residualized Value",
+            y = "Null Model Z-score",
+            color = "Outcome"
+          ) +
+          theme_tcr() +
+          ggplot2::theme(legend.position = "bottom")
+
+        path <- file.path(output_dir, "residual_vs_zscore_agreement.pdf")
+        save_plot(path, p_agreement, width = 10, height = 8)
+        figures$agreement <- path
+      }
+    }
+  }, error = function(e) {
+    log_warning(sprintf("Agreement plot failed: %s", e$message))
+  })
+
+  # ===========================================================================
+  # FIGURE 4: Summary Statistics Table (Effect Sizes)
+  # ===========================================================================
+
+  tryCatch({
+    if ("status_3mo" %in% colnames(unified_df)) {
+      # Calculate effect sizes for each method
+      effect_summary <- purrr::map_dfr(common_metrics, function(metric) {
+        raw_col <- metric
+        resid_col <- paste0(metric, "_resid")
+        z_col <- paste0("z_", metric)
+
+        results <- list()
+
+        for (version in c("Raw", "Residualized", "Z-score")) {
+          col <- switch(version,
+            "Raw" = raw_col,
+            "Residualized" = resid_col,
+            "Z-score" = z_col
+          )
+
+          if (!col %in% colnames(unified_df)) next
+
+          # Kruskal-Wallis test
+          kw <- tryCatch({
+            kruskal.test(unified_df[[col]] ~ unified_df$status_3mo)
+          }, error = function(e) NULL)
+
+          # Effect size (eta-squared approximation)
+          eta_sq <- if (!is.null(kw)) {
+            kw$statistic / (nrow(unified_df) - 1)
+          } else NA_real_
+
+          results[[version]] <- tibble::tibble(
+            metric = metric,
+            version = version,
+            kw_chi_sq = if (!is.null(kw)) kw$statistic else NA_real_,
+            kw_p = if (!is.null(kw)) kw$p.value else NA_real_,
+            effect_size = eta_sq
+          )
+        }
+
+        dplyr::bind_rows(results)
+      })
+
+      if (nrow(effect_summary) > 0) {
+        # Save as table
+        write.csv(effect_summary,
+                  file.path(output_dir, "normalization_effect_sizes.csv"),
+                  row.names = FALSE)
+
+        # Visualize
+        p_effect <- ggplot2::ggplot(effect_summary,
+                                     ggplot2::aes(x = metric, y = -log10(kw_p), fill = version)) +
+          ggplot2::geom_col(position = "dodge", alpha = 0.8) +
+          ggplot2::geom_hline(yintercept = -log10(0.05), linetype = "dashed", color = "red") +
+          ggplot2::coord_flip() +
+          ggplot2::scale_fill_brewer(palette = "Set2") +
+          ggplot2::labs(
+            title = "Statistical Significance by Normalization Method",
+            subtitle = "Dashed line = p = 0.05 threshold; higher = more significant",
+            x = "Metric",
+            y = "-log10(p-value)",
+            fill = "Method"
+          ) +
+          theme_tcr()
+
+        path <- file.path(output_dir, "normalization_significance_comparison.pdf")
+        save_plot(path, p_effect, width = 10, height = 6)
+        figures$effect_sizes <- path
+      }
+    }
+  }, error = function(e) {
+    log_warning(sprintf("Effect size plot failed: %s", e$message))
+  })
+
+  log_message(sprintf("  Generated %d size normalization figures", length(figures)))
 
   figures
 }

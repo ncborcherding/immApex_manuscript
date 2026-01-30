@@ -124,7 +124,8 @@ run_pipeline <- function(
     "unify",        # 04: Unified dataframe
     "statistics",   # 05: Statistical tests
     "predictions",  # 06: ML predictions
-    "visualizations" # 07: Visualizations
+    "hla",          # 07: HLA analysis
+    "visualizations" # 08: Visualizations
   )
 
   # Determine which steps to run
@@ -258,15 +259,102 @@ run_pipeline <- function(
     log_message("STEP 6b: ROBUSTNESS ANALYSIS")
     log_message("----------------------------")
     results$robustness <- run_robustness_analysis(cfg, unified_df)
+
+    # Run model benchmarking (tidymodels comparison of RF, XGBoost, Elastic Net)
+    log_message("")
+    log_message("STEP 6c: MODEL BENCHMARKING")
+    log_message("---------------------------")
+    results$benchmarking <- tryCatch({
+      run_predictive_benchmarking(cfg, unified_df, hla_results = results$hla)
+    }, error = function(e) {
+      log_warning(sprintf("Model benchmarking failed: %s", e$message))
+      list(status = "failed", reason = e$message)
+    })
   }
 
   # ==========================================================================
-  # STEP 7: VISUALIZATIONS
+  # STEP 7: HLA ANALYSIS
+  # ==========================================================================
+
+  if ("hla" %in% run_steps) {
+    log_message("")
+    log_message("STEP 7: HLA MISMATCH ANALYSIS")
+    log_message("-----------------------------")
+
+    unified_df <- get_unified_df(results, cfg)
+
+    # Get HLA data from import results
+    hla_data <- NULL
+
+    # First try from current results
+    if (!is.null(results$import$metadata$hla_data)) {
+      hla_data <- results$import$metadata$hla_data
+    }
+
+    # If not found, try loading from cache
+    if (is.null(hla_data)) {
+      import_cache <- file.path(cfg$paths$data_dir, "import_results.rds")
+      if (file.exists(import_cache)) {
+        log_message("Loading HLA data from cached import results...")
+        import_results <- readRDS(import_cache)
+        hla_data <- import_results$metadata$hla_data
+      }
+    }
+
+    # If still not found, check if HLA columns are already in unified_df
+    if (is.null(hla_data) && any(grepl("^(recip|donor)[ab]", names(unified_df)))) {
+      log_message("Extracting HLA data from unified dataframe...")
+      hla_cols <- c("sample_id", grep("^(recip|donor)", names(unified_df), value = TRUE),
+                    grep("hla", names(unified_df), value = TRUE, ignore.case = TRUE))
+      hla_cols <- intersect(hla_cols, names(unified_df))
+      if (length(hla_cols) > 1) {
+        hla_data <- unified_df %>%
+          dplyr::select(dplyr::all_of(hla_cols)) %>%
+          dplyr::distinct(sample_id, .keep_all = TRUE)
+      }
+    }
+
+    if (!is.null(hla_data) && nrow(hla_data) > 0) {
+      results$hla <- run_hla_analysis(cfg, unified_df, hla_data)
+
+      # Run advanced HLA analysis (allele-specific, longitudinal mixed models)
+      if (results$hla$status == "completed") {
+        log_message("")
+        log_message("STEP 7b: ADVANCED HLA ANALYSIS")
+        log_message("------------------------------")
+        results$hla_advanced <- tryCatch({
+          run_hla_advanced_analysis(cfg, unified_df, results$hla)
+        }, error = function(e) {
+          log_warning(sprintf("Advanced HLA analysis failed: %s", e$message))
+          list(status = "failed", reason = e$message)
+        })
+
+        # Evaluate HLA contribution to predictive model (if benchmarking was run)
+        if (!is.null(results$benchmarking) && results$benchmarking$status == "completed") {
+          log_message("")
+          log_message("STEP 7c: HLA FEATURE CONTRIBUTION")
+          log_message("----------------------------------")
+          results$hla_contribution <- tryCatch({
+            evaluate_hla_contribution(cfg, unified_df, results$hla, results$benchmarking)
+          }, error = function(e) {
+            log_warning(sprintf("HLA contribution evaluation failed: %s", e$message))
+            list(status = "failed", reason = e$message)
+          })
+        }
+      }
+    } else {
+      log_warning("HLA data not available - skipping HLA analysis")
+      results$hla <- list(status = "skipped", reason = "No HLA data available")
+    }
+  }
+
+  # ==========================================================================
+  # STEP 8: VISUALIZATIONS
   # ==========================================================================
 
   if ("visualizations" %in% run_steps) {
     log_message("")
-    log_message("STEP 7: VISUALIZATIONS")
+    log_message("STEP 8: VISUALIZATIONS")
     log_message("----------------------")
 
     unified_df <- get_unified_df(results, cfg)
@@ -292,6 +380,35 @@ run_pipeline <- function(
 
     # Run standard visualizations (with prediction results)
     results$visualizations <- run_visualizations(cfg, unified_df, stat_results, prediction_results)
+
+    # Generate benchmarking visualizations (if available)
+    if (!is.null(results$benchmarking) && results$benchmarking$status == "completed") {
+      log_message("  Generating model benchmarking visualizations...")
+      bench_viz_dir <- file.path(cfg$paths$viz_dir, "benchmarking")
+      results$visualizations$benchmarking <- tryCatch({
+        generate_benchmarking_figures(results$benchmarking, bench_viz_dir)
+      }, error = function(e) {
+        log_warning(sprintf("Benchmarking visualizations failed: %s", e$message))
+        list()
+      })
+    }
+
+    # Generate advanced HLA visualizations (if available)
+    if (!is.null(results$hla_advanced) && results$hla_advanced$status == "completed") {
+      log_message("  Generating advanced HLA visualizations...")
+      hla_adv_viz_dir <- file.path(cfg$paths$viz_dir, "hla_analysis", "advanced_viz")
+      results$visualizations$hla_advanced <- tryCatch({
+        generate_advanced_hla_figures(
+          results$hla,
+          results$hla_advanced,
+          results$hla_contribution,
+          hla_adv_viz_dir
+        )
+      }, error = function(e) {
+        log_warning(sprintf("Advanced HLA visualizations failed: %s", e$message))
+        list()
+      })
+    }
 
   }
 
@@ -375,17 +492,28 @@ run_complete_analysis <- function(config_path = "config/config.yml") {
 list_steps <- function() {
   cat("\nAvailable pipeline steps:\n")
   cat("-------------------------\n")
-  cat("  import        - Import and preprocess TCR repertoire files\n")
-  cat("  networks      - Build stratified networks (per patient-timepoint-tissue)\n")
-  cat("  quantify      - Calculate network metrics (30+ features)\n")
-  cat("  unify         - Create unified analysis dataframe + tissue overlap\n")
-  cat("  statistics    - Run statistical comparisons + sensitivity analysis\n")
-  cat("  predictions   - Train predictive models (elastic net, CV-validated)\n")
+  cat("  import         - Import and preprocess TCR repertoire files\n")
+  cat("  networks       - Build stratified networks (per patient-timepoint-tissue)\n")
+  cat("  quantify       - Calculate network metrics (30+ features)\n")
+  cat("  unify          - Create unified analysis dataframe + tissue overlap\n")
+  cat("  statistics     - Run statistical comparisons + sensitivity analysis\n")
+  cat("  predictions    - Train predictive models including:\n")
+  cat("                   * Elastic net with LOOCV\n")
+  cat("                   * Robustness analysis (induction-controlled)\n")
+  cat("                   * Model benchmarking (RF, XGBoost, Elastic Net via tidymodels)\n")
+  cat("                   * Bayesian hyperparameter optimization\n")
+  cat("  hla            - HLA mismatch analysis including:\n")
+  cat("                   * Zygosity effects on TCR diversity\n")
+  cat("                   * Locus-specific mismatch effects\n")
+  cat("                   * Advanced: Allele-specific analysis\n")
+  cat("                   * Advanced: Longitudinal mixed-effects models\n")
+  cat("                   * HLA feature contribution evaluation\n")
   cat("  visualizations - Generate comprehensive visualizations\n")
   cat("\n")
   cat("Usage examples:\n")
   cat("  run_pipeline('config/config.yml')                      # All steps\n")
   cat("  run_pipeline('config/config.yml', steps = c('import', 'statistics'))\n")
+  cat("  run_pipeline('config/config.yml', steps = 'hla')       # HLA analysis only\n")
   cat("  run_quick_analysis('config/config.yml')                # Quick workflow\n")
   cat("\n")
 }
