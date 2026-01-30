@@ -299,30 +299,55 @@ prepare_hla_data <- function(hla_data) {
   hla_df <- hla_df %>%
     dplyr::rowwise() %>%
     dplyr::mutate(
-      # HLA-A mismatches (donor alleles not in recipient)
+      # HLA-A mismatches (donor alleles not in recipient) - CLASS I
       donor_a1_mismatch = !(donora1 %in% c(recipa1, recipa2)),
       donor_a2_mismatch = !(donora2 %in% c(recipa1, recipa2)),
       a_mismatches = as.integer(donor_a1_mismatch) + as.integer(donor_a2_mismatch),
 
-      # HLA-B mismatches
+      # HLA-B mismatches - CLASS I
       donor_b1_mismatch = !(donorb1 %in% c(recipb1, recipb2)),
       donor_b2_mismatch = !(donorb2 %in% c(recipb1, recipb2)),
       b_mismatches = as.integer(donor_b1_mismatch) + as.integer(donor_b2_mismatch),
 
-      # HLA-DR mismatches (if available - check for non-NA values)
+      # HLA-DR mismatches (if available) - CLASS II
       dr_mismatches = dplyr::if_else(
         !is.na(donordr1) & !is.na(donordr2) & !is.na(recipdr1) & !is.na(recipdr2),
         as.integer(!(donordr1 %in% c(recipdr1, recipdr2))) +
           as.integer(!(donordr2 %in% c(recipdr1, recipdr2))),
         NA_integer_
+      ),
+
+      # HLA-DQ mismatches (if available) - CLASS II
+      # Check if DQ columns exist first
+      dq_mismatches = dplyr::if_else(
+        exists("donordq1") && exists("donordq2") && exists("recipdq1") && exists("recipdq2") &&
+        !is.na(donordq1) & !is.na(donordq2) & !is.na(recipdq1) & !is.na(recipdq2),
+        as.integer(!(donordq1 %in% c(recipdq1, recipdq2))) +
+          as.integer(!(donordq2 %in% c(recipdq1, recipdq2))),
+        NA_integer_
       )
     ) %>%
     dplyr::ungroup()
 
-  # Calculate total mismatches
+  # Handle case where DQ columns don't exist
+  if (!"dq_mismatches" %in% names(hla_df)) {
+    hla_df$dq_mismatches <- NA_integer_
+  }
+
+  # Calculate total mismatches AND Class I vs Class II split
+  # Class I: HLA-A and HLA-B (involved in CD8+ T cell responses)
+  # Class II: HLA-DR and HLA-DQ (involved in CD4+ T cell responses, chronic rejection)
   hla_df <- hla_df %>%
     dplyr::mutate(
-      total_mismatches = a_mismatches + b_mismatches + dplyr::coalesce(dr_mismatches, 0L),
+      # Class I mismatches (A + B)
+      class_I_mismatches = a_mismatches + b_mismatches,
+
+      # Class II mismatches (DR + DQ if available)
+      class_II_mismatches = dplyr::coalesce(dr_mismatches, 0L) +
+                            dplyr::coalesce(dq_mismatches, 0L),
+
+      # Total mismatches (for backward compatibility)
+      total_mismatches = class_I_mismatches + class_II_mismatches,
 
       # Mismatch categories for analysis
       mismatch_category = dplyr::case_when(
@@ -334,6 +359,19 @@ prepare_hla_data <- function(hla_data) {
       mismatch_category = factor(mismatch_category,
                                   levels = c("Perfect Match (0)", "Low (1-2)",
                                              "Moderate (3-4)", "High (5-6)")),
+
+      # Class-specific categories
+      class_I_category = dplyr::case_when(
+        class_I_mismatches == 0 ~ "0",
+        class_I_mismatches <= 2 ~ "1-2",
+        TRUE ~ "3-4"
+      ) %>% factor(levels = c("0", "1-2", "3-4")),
+
+      class_II_category = dplyr::case_when(
+        class_II_mismatches == 0 ~ "0",
+        class_II_mismatches == 1 ~ "1",
+        TRUE ~ "2+"
+      ) %>% factor(levels = c("0", "1", "2+")),
 
       # Per-locus mismatch categories (0, 1, or 2)
       a_mismatch_cat = factor(a_mismatches, levels = c(0, 1, 2)),
@@ -385,6 +423,14 @@ prepare_hla_data <- function(hla_data) {
                       median(hla_df$total_mismatches, na.rm = TRUE),
                       min(hla_df$total_mismatches, na.rm = TRUE),
                       max(hla_df$total_mismatches, na.rm = TRUE)))
+  log_message(sprintf("      Class I (A+B): median = %.0f, range = %.0f-%.0f",
+                      median(hla_df$class_I_mismatches, na.rm = TRUE),
+                      min(hla_df$class_I_mismatches, na.rm = TRUE),
+                      max(hla_df$class_I_mismatches, na.rm = TRUE)))
+  log_message(sprintf("      Class II (DR+DQ): median = %.0f, range = %.0f-%.0f",
+                      median(hla_df$class_II_mismatches, na.rm = TRUE),
+                      min(hla_df$class_II_mismatches, na.rm = TRUE),
+                      max(hla_df$class_II_mismatches, na.rm = TRUE)))
 
   hla_df
 }
@@ -807,6 +853,149 @@ analyze_mismatch_effects <- function(analysis_df, hla_processed, output_dir) {
     results$figures$outcome_interaction <- path
 
   }, error = function(e) NULL)
+
+  # ===========================================================================
+  # 4. CLASS I vs CLASS II COMPARISON
+  # Class I (HLA-A, B): CD8+ T cell responses
+  # Class II (HLA-DR, DQ): CD4+ T cell responses, chronic rejection driver
+  # ===========================================================================
+
+  log_message("  Comparing Class I vs Class II mismatch effects...")
+
+  if ("class_I_mismatches" %in% names(analysis_df) && "class_II_mismatches" %in% names(analysis_df)) {
+    for (metric in available_metrics[1:min(3, length(available_metrics))]) {
+      tryCatch({
+        # Model with both Class I and Class II (to compare effect sizes)
+        class_formula <- as.formula(paste(
+          metric, "~ class_I_mismatches + class_II_mismatches + tissue + timepoint + (1|sample_id)"
+        ))
+
+        class_model <- tryCatch({
+          lme4::lmer(class_formula, data = analysis_df, REML = FALSE)
+        }, error = function(e) NULL)
+
+        if (!is.null(class_model)) {
+          # Extract coefficients
+          if (requireNamespace("lmerTest", quietly = TRUE)) {
+            model_summary <- summary(lmerTest::as_lmerModLmerTest(class_model))
+            coef_table <- as.data.frame(model_summary$coefficients)
+
+            class_I_effect <- coef_table["class_I_mismatches", "Estimate"]
+            class_I_p <- coef_table["class_I_mismatches", "Pr(>|t|)"]
+            class_II_effect <- coef_table["class_II_mismatches", "Estimate"]
+            class_II_p <- coef_table["class_II_mismatches", "Pr(>|t|)"]
+          } else {
+            model_summary <- summary(class_model)
+            coef_table <- as.data.frame(model_summary$coefficients)
+            class_I_effect <- coef_table["class_I_mismatches", "Estimate"]
+            class_II_effect <- coef_table["class_II_mismatches", "Estimate"]
+            class_I_p <- class_II_p <- NA
+          }
+
+          results$statistics[[paste0("class_comparison_", metric)]] <- list(
+            test = "Mixed model: Class I vs Class II",
+            class_I_effect = class_I_effect,
+            class_I_p = class_I_p,
+            class_II_effect = class_II_effect,
+            class_II_p = class_II_p,
+            ratio = abs(class_II_effect / class_I_effect)
+          )
+
+          log_message(sprintf("      %s: Class I effect=%.4f (p=%.4f), Class II effect=%.4f (p=%.4f)",
+                              metric, class_I_effect, class_I_p %||% NA,
+                              class_II_effect, class_II_p %||% NA))
+        }
+
+        # Correlation comparison
+        cor_I <- cor.test(analysis_df$class_I_mismatches, analysis_df[[metric]],
+                          method = "spearman", use = "complete.obs")
+        cor_II <- cor.test(analysis_df$class_II_mismatches, analysis_df[[metric]],
+                           method = "spearman", use = "complete.obs")
+
+        # Create comparison plot
+        class_long <- analysis_df %>%
+          dplyr::select(sample_id, tissue, status_3mo,
+                        dplyr::all_of(metric),
+                        class_I_mismatches, class_II_mismatches) %>%
+          tidyr::pivot_longer(
+            cols = c(class_I_mismatches, class_II_mismatches),
+            names_to = "class",
+            values_to = "n_mismatches"
+          ) %>%
+          dplyr::mutate(
+            class = dplyr::case_when(
+              class == "class_I_mismatches" ~ "Class I (A+B)",
+              class == "class_II_mismatches" ~ "Class II (DR+DQ)"
+            )
+          )
+
+        p_class <- ggplot2::ggplot(class_long,
+                                    ggplot2::aes(x = n_mismatches, y = .data[[metric]])) +
+          ggplot2::geom_jitter(ggplot2::aes(color = status_3mo),
+                               width = 0.15, alpha = 0.4, size = 1.5) +
+          ggplot2::geom_smooth(method = "lm", se = TRUE, color = "black", linewidth = 1) +
+          ggplot2::scale_color_manual(values = OUTCOME_COLORS) +
+          ggplot2::facet_grid(tissue ~ class, scales = "free_x") +
+          ggplot2::labs(
+            title = sprintf("Class I vs Class II HLA Mismatch Effects on %s",
+                            gsub("_", " ", tools::toTitleCase(metric))),
+            subtitle = sprintf("Class I ρ=%.3f (p=%.3f) | Class II ρ=%.3f (p=%.3f)",
+                               cor_I$estimate, cor_I$p.value,
+                               cor_II$estimate, cor_II$p.value),
+            x = "Number of Mismatches",
+            y = gsub("_", " ", tools::toTitleCase(metric)),
+            color = "Outcome"
+          ) +
+          theme_tcr()
+
+        path <- file.path(output_dir, sprintf("class_I_vs_II_%s.pdf", metric))
+        save_plot(path, p_class, width = 12, height = 8)
+        results$figures[[paste0("class_comparison_", metric)]] <- path
+
+      }, error = function(e) {
+        log_warning(sprintf("    Class comparison for %s failed: %s", metric, e$message))
+      })
+    }
+
+    # Summary effect size comparison plot
+    tryCatch({
+      effect_data <- purrr::map_dfr(names(results$statistics), function(stat_name) {
+        if (!grepl("^class_comparison_", stat_name)) return(NULL)
+        stat <- results$statistics[[stat_name]]
+        metric <- gsub("class_comparison_", "", stat_name)
+
+        tibble::tibble(
+          metric = metric,
+          class = c("Class I (A+B)", "Class II (DR+DQ)"),
+          effect = c(stat$class_I_effect, stat$class_II_effect),
+          p_value = c(stat$class_I_p, stat$class_II_p)
+        )
+      })
+
+      if (nrow(effect_data) > 0) {
+        p_effect_summary <- ggplot2::ggplot(effect_data,
+                                             ggplot2::aes(x = metric, y = effect,
+                                                         fill = class)) +
+          ggplot2::geom_col(position = "dodge", alpha = 0.8) +
+          ggplot2::geom_hline(yintercept = 0, linetype = "dashed") +
+          ggplot2::scale_fill_manual(values = c("Class I (A+B)" = "#3498DB",
+                                                "Class II (DR+DQ)" = "#E74C3C")) +
+          ggplot2::coord_flip() +
+          ggplot2::labs(
+            title = "HLA Class I vs Class II Effects on Network Metrics",
+            subtitle = "Class II (DR+DQ) often has stronger effects on chronic rejection",
+            x = "Network Metric",
+            y = "Effect Size (regression coefficient)",
+            fill = "HLA Class"
+          ) +
+          theme_tcr()
+
+        path <- file.path(output_dir, "class_I_vs_II_summary.pdf")
+        save_plot(path, p_effect_summary, width = 10, height = 6)
+        results$figures$class_summary <- path
+      }
+    }, error = function(e) NULL)
+  }
 
   # Store key p-value for summary
   if ("total_mm_modularity" %in% names(results$statistics)) {

@@ -191,7 +191,7 @@ hla:
   resolution: 2
   
   # Loci to analyze
-  loci: ["A", "B", "C", "DR", "DQ"]
+  loci: ["A", "B", "DR"]
 
 # ------------------------------------------------------------------------------
 # SIZE NORMALIZATION
