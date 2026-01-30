@@ -160,7 +160,11 @@ run_steps:
   sensitivity: TRUE
   visualize: TRUE
   predict: TRUE
+  predict_benchmark: TRUE       # Model benchmarking with tidymodels
   hla: TRUE
+  hla_advanced: TRUE            # Advanced HLA analysis with mixed models
+  sample_summary: TRUE          # Sample tracking and Sankey diagrams
+  representative_networks: TRUE  # Example network visualizations
   report: TRUE
 
 # ------------------------------------------------------------------------------
@@ -209,7 +213,7 @@ size_normalization:
   # Number of size bins for stratified analyses
   n_size_bins: 5
 
-  # Metrics to normalize for size
+  # Metrics to normalize for size (using residualization)
   metrics_to_normalize:
     - modularity
     - mean_degree
@@ -218,6 +222,38 @@ size_normalization:
     - giant_comp_frac
     - betweenness_mean
     - degree_entropy
+
+  # Generate diagnostic plots to verify corrections are working
+  generate_diagnostics: TRUE
+
+# ------------------------------------------------------------------------------
+# NULL MODEL Z-SCORES
+# Alternative/complementary size normalization via comparison to random networks
+# Z = (Observed - Mean_Random) / SD_Random
+# ------------------------------------------------------------------------------
+null_model:
+  # Enable null model Z-score computation
+  enabled: TRUE
+
+  # Number of random networks to generate per observed network
+  n_simulations: 100
+
+  # Null model type:
+  #   - "erdos_renyi": Random network with same N and E (G(n,m))
+  #   - "degree_preserving": Random network with same degree sequence
+  null_model_type: "erdos_renyi"
+
+  # Metrics to compute Z-scores for
+  metrics:
+    - modularity
+    - transitivity
+    - mean_path_length
+    - mean_local_clustering
+    - n_communities
+    - giant_comp_frac
+
+  # Minimum network size for Z-score computation
+  min_nodes: 10
 
 # ------------------------------------------------------------------------------
 # ADVANCED METRICS
@@ -239,15 +275,155 @@ advanced_metrics:
   compute_degree_cv: TRUE
 
 # ------------------------------------------------------------------------------
+# MODEL BENCHMARKING PARAMETERS (tidymodels framework)
+# ------------------------------------------------------------------------------
+benchmarking:
+  # Whether to run model benchmarking
+  enabled: TRUE
+
+  # Models to benchmark
+  models:
+    - random_forest
+    - xgboost
+    - elastic_net
+
+  # Random Forest parameters
+  rf_trees: 500
+  rf_mtry_range: [2, 6]
+  rf_min_n_range: [2, 10]
+
+  # XGBoost parameters
+  xgb_trees: 500
+  xgb_tree_depth_range: [2, 6]
+  xgb_learn_rate_range: [0.01, 0.1]
+  xgb_min_n_range: [2, 10]
+
+  # Elastic Net parameters
+  en_penalty_range: [-3, 0]  # log10 scale
+  en_mixture_range: [0, 1]
+
+  # Hyperparameter tuning
+  tuning_method: "bayes"  # "grid" or "bayes"
+  n_grid: 10              # Grid search points (if using grid)
+  bayes_iter: 20          # Bayesian optimization iterations
+
+  # Performance metric for model selection
+  metric: "roc_auc"       # Options: roc_auc, accuracy, sens, spec
+
+# ------------------------------------------------------------------------------
+# ADVANCED HLA ANALYSIS PARAMETERS
+# ------------------------------------------------------------------------------
+hla_advanced:
+  # Whether to run advanced HLA analysis
+  enabled: TRUE
+
+  # Mixed-effects model settings
+  use_mixed_models: TRUE
+  random_effects: "sample_id"  # Patient-level random intercept
+
+  # Longitudinal analysis settings
+  longitudinal_tissue: "PBMC"  # Tissue for longitudinal analysis
+  longitudinal_timepoints: [3, 6, 12]  # Timepoints to analyze (months)
+
+  # Allele-specific analysis settings
+  min_allele_frequency: 5     # Minimum count to test allele associations
+  baseline_timepoint: 0       # Timepoint for baseline diversity analysis
+
+  # Feature extraction for modeling
+  create_interaction_terms: TRUE
+  create_dosage_categories: TRUE
+
+# ------------------------------------------------------------------------------
+# SAMPLE SUMMARY AND TRACKING
+# ------------------------------------------------------------------------------
+sample_summary:
+  # Whether to generate sample summary
+  enabled: TRUE
+
+  # Sankey/flow diagram settings
+  generate_sankey: TRUE
+  sankey_colors:
+    PBMC: "#3498DB"
+    Kidney: "#E74C3C"
+    Stable: "#27AE60"
+    Borderline: "#F39C12"
+    Reject: "#E74C3C"
+
+  # Cross-tabulation summaries to generate
+  cross_tabs:
+    - ["tissue", "timepoint"]
+    - ["tissue", "status_3mo"]
+    - ["timepoint", "status_3mo"]
+    - ["tissue", "timepoint", "status_3mo"]
+
+  # Patient tracking
+  track_completeness: TRUE
+  min_timepoints_complete: 3
+  min_tissues_complete: 2
+
+# ------------------------------------------------------------------------------
+# NETWORK VISUALIZATION PARAMETERS
+# ------------------------------------------------------------------------------
+network_visualization:
+  # Representative network example plots
+  generate_examples: TRUE
+
+  # Node count for consistent visualization (uses global minimum if < this)
+  max_nodes_for_viz: 10000
+
+  # Edge visibility settings
+  edge_alpha:
+    # Alpha values based on edge count thresholds
+    very_large: 0.08    # > 100,000 edges
+    large: 0.15         # 50,000-100,000 edges
+    medium: 0.30        # 10,000-50,000 edges
+    small: 0.45         # 1,000-10,000 edges
+    very_small: 0.60    # < 1,000 edges
+
+  edge_width:
+    # Width values based on edge count thresholds
+    very_large: 0.3     # > 50,000 edges
+    large: 0.5          # 10,000-50,000 edges
+    medium: 0.8         # 1,000-10,000 edges
+    small: 1.2          # < 1,000 edges
+
+  # Edge weight scaling (makes stronger connections thicker)
+  scale_by_weight: TRUE
+  weight_scale_min: 0.5  # Minimum weight multiplier
+  weight_scale_max: 2.0  # Maximum weight multiplier
+
+  # Node appearance
+  node_color: "#2C3E50"
+  node_size: 2.5
+  node_frame_color: "#34495E"
+  node_frame_width: 0.6
+
+  # Layout algorithm
+  layout_algorithm: "fr"  # Fruchterman-Reingold
+
+# ------------------------------------------------------------------------------
+# TISSUE OVERLAP ANALYSIS
+# ------------------------------------------------------------------------------
+tissue_overlap:
+  # Overlap metrics to calculate
+  metrics:
+    - jaccard_similarity
+    - sorensen_dice
+    - overlap_coefficient
+
+  # Minimum nodes required for overlap analysis
+  min_nodes_per_tissue: 10
+
+# ------------------------------------------------------------------------------
 # LOGGING AND OUTPUT
 # ------------------------------------------------------------------------------
 logging:
   # Verbosity level: 0=quiet, 1=normal, 2=verbose
   verbosity: 1
-  
+
   # Log to file
   log_to_file: TRUE
   log_file: "output/pipeline.log"
-  
+
   # Progress reporting interval (number of items)
   progress_interval: 10
