@@ -6,10 +6,12 @@
 # - Building unified analysis dataframe from all metrics
 # - Adding size-normalized metrics
 # - Analyzing PBMC-Kidney tissue clone overlap
+# - Sample tracking and summarization
+# - Sankey diagrams for sample flow visualization
 #
-# Depends on: R/core/utils.R
+# Depends on: R/core/utils.R, ggsankey (optional)
 # Inputs: Metrics .rds files
-# Outputs: unified_graph_metrics.csv, tissue_overlap_metrics.csv
+# Outputs: unified_graph_metrics.csv, tissue_overlap_metrics.csv, sample_summary
 #
 # ==============================================================================
 
@@ -31,16 +33,21 @@ run_unify <- function(cfg, import_results) {
   log_message("═══════════════════════════════════════════════════════")
 
   # Build unified dataframe
-  log_message("[1/2] Building unified analysis dataframe...")
+  log_message("[1/3] Building unified analysis dataframe...")
   unified_df <- build_unified_dataframe(cfg, import_results)
 
   # Analyze tissue overlap
-  log_message("[2/2] Analyzing PBMC-Kidney clone overlap...")
+  log_message("[2/3] Analyzing PBMC-Kidney clone overlap...")
   overlap_results <- analyze_tissue_overlap(cfg, unified_df)
+
+  # Generate sample summary and Sankey diagrams
+  log_message("[3/3] Generating sample summary and flow diagrams...")
+  sample_summary <- generate_sample_summary(cfg, unified_df)
 
   list(
     unified_df = unified_df,
-    overlap_results = overlap_results
+    overlap_results = overlap_results,
+    sample_summary = sample_summary
   )
 }
 
@@ -110,7 +117,70 @@ build_unified_dataframe <- function(cfg, import_results) {
     log_warning("status_3mo column not found - clinical status information unavailable")
   }
 
-  # Fix HLA mismatch categories
+  # ===========================================================================
+  # MERGE HLA DATA FROM IMPORT RESULTS
+  # ===========================================================================
+  if (!is.null(import_results$metadata$hla_data)) {
+    hla_data <- import_results$metadata$hla_data
+
+    # Standardize column names
+    hla_df <- hla_data %>%
+      dplyr::rename_with(tolower) %>%
+      dplyr::rename_with(~gsub(" ", "_", .x))
+
+    # Check if sample_id exists
+    if ("sample_id" %in% names(hla_df)) {
+      log_message("  Merging HLA data...")
+
+      # Check for hla_mismatch column (may have quotes or different formats)
+      hla_mm_col <- grep("hla.*mismatch|mismatch", names(hla_df), value = TRUE, ignore.case = TRUE)[1]
+
+      if (!is.na(hla_mm_col)) {
+        # Extract numeric mismatch value (handle various formats like "\"5/6\"")
+        hla_df <- hla_df %>%
+          dplyr::mutate(
+            hla_mismatch_num = suppressWarnings({
+              # Remove quotes, extract first number or X/6 format
+              raw_val <- gsub('[\\"\\s]', '', .data[[hla_mm_col]])
+              # Handle "5/6" format - extract the first number
+              if (any(grepl("/", raw_val))) {
+                as.numeric(gsub("/.*", "", raw_val))
+              } else {
+                as.numeric(raw_val)
+              }
+            })
+          )
+
+        # Select relevant columns for merge
+        hla_merge_cols <- c("sample_id", "hla_mismatch_num")
+
+        # Add individual HLA typing columns if available
+        hla_typing_cols <- c("recipa1", "recipa2", "recipb1", "recipb2",
+                             "recipdr1", "recipdr2", "donora1", "donora2",
+                             "donorb1", "donorb2", "donordr1", "donordr2")
+        available_typing <- intersect(hla_typing_cols, names(hla_df))
+        hla_merge_cols <- c(hla_merge_cols, available_typing)
+
+        hla_for_merge <- hla_df %>%
+          dplyr::select(dplyr::any_of(hla_merge_cols)) %>%
+          dplyr::distinct(sample_id, .keep_all = TRUE)
+
+        # Merge with main dataframe
+        all_graph_metrics <- all_graph_metrics %>%
+          dplyr::left_join(hla_for_merge, by = "sample_id")
+
+        n_with_hla <- sum(!is.na(all_graph_metrics$hla_mismatch_num))
+        log_message(sprintf("    HLA data merged: %d/%d observations have HLA mismatch data",
+                            n_with_hla, nrow(all_graph_metrics)))
+      } else {
+        log_message("  HLA data found but no mismatch column identified")
+      }
+    } else {
+      log_warning("HLA data found but missing sample_id column")
+    }
+  }
+
+  # Fix HLA mismatch categories (now should work after merge)
   if ("hla_mismatch_num" %in% colnames(all_graph_metrics)) {
     hla_levels <- cfg$factors$hla_mismatch_levels %||% c("0", "1-2", "3-4", "5-6")
 
@@ -125,6 +195,9 @@ build_unified_dataframe <- function(cfg, import_results) {
         ),
         hla_mismatch_cat = factor(hla_mismatch_cat, levels = hla_levels)
       )
+
+    log_message(sprintf("    HLA mismatch categories: %s",
+                        paste(table(all_graph_metrics$hla_mismatch_cat), collapse = ", ")))
   }
 
   # Add size-normalized metrics
@@ -148,6 +221,58 @@ build_unified_dataframe <- function(cfg, import_results) {
     log_message(sprintf("    Residualized metrics: %d columns", length(resid_cols)))
     log_message(sprintf("    Size categories: %s",
                         paste(levels(all_graph_metrics$size_category), collapse = ", ")))
+  }
+
+  # ===========================================================================
+  # GENERATE RESIDUALIZATION DIAGNOSTICS (if enabled)
+  # ===========================================================================
+  generate_diagnostics <- cfg$size_normalization$generate_diagnostics %||% TRUE
+
+  if (generate_diagnostics) {
+    log_message("  Generating size normalization diagnostics...")
+    diagnostics <- tryCatch({
+      generate_residualization_diagnostics(
+        df = all_graph_metrics,
+        metrics = metrics_to_normalize,
+        cfg = cfg
+      )
+    }, error = function(e) {
+      log_warning(sprintf("Diagnostic generation failed: %s", e$message))
+      NULL
+    })
+
+    if (!is.null(diagnostics$summary)) {
+      log_message("    Residualization effectiveness summary:")
+      effective_count <- sum(diagnostics$summary$residualization_effective, na.rm = TRUE)
+      total_count <- nrow(diagnostics$summary)
+      log_message(sprintf("      %d/%d metrics effectively normalized", effective_count, total_count))
+    }
+  }
+
+  # ===========================================================================
+  # COMPUTE NULL MODEL Z-SCORES (if enabled)
+  # ===========================================================================
+  null_model_cfg <- cfg$null_model
+  compute_zscores <- null_model_cfg$enabled %||% FALSE
+
+  if (compute_zscores) {
+    log_message("  Computing null model Z-scores...")
+    all_graph_metrics <- tryCatch({
+      add_null_model_zscores(
+        unified_df = all_graph_metrics,
+        cfg = cfg,
+        n_sim = null_model_cfg$n_simulations %||% 100,
+        null_model = null_model_cfg$null_model_type %||% "erdos_renyi"
+      )
+    }, error = function(e) {
+      log_warning(sprintf("Null model Z-score computation failed: %s", e$message))
+      all_graph_metrics
+    })
+
+    z_cols <- grep("^z_", colnames(all_graph_metrics), value = TRUE)
+    if (length(z_cols) > 0) {
+      log_message(sprintf("    Added %d Z-score columns", length(z_cols)))
+    }
   }
 
   # Save unified dataframe
@@ -328,4 +453,355 @@ generate_overlap_summary <- function(overlap_results, output_dir) {
     by_timepoint = timepoint_summary,
     by_status = status_summary
   )
+}
+
+
+# ==============================================================================
+# SAMPLE TRACKING AND SUMMARY
+# ==============================================================================
+
+#' Generate comprehensive sample summary with visualizations
+#'
+#' Creates sample tracking tables and Sankey diagrams showing sample flow
+#' by tissue, diagnosis, and timepoint.
+#'
+#' @param cfg Configuration
+#' @param unified_df Unified metrics dataframe
+#' @return List with summary tables and figure paths
+#' @export
+generate_sample_summary <- function(cfg, unified_df) {
+
+  output_dir <- file.path(cfg$paths$summary_dir, "SampleSummary")
+  dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
+
+  results <- list(tables = list(), figures = list())
+
+  # Get sample summary config parameters
+  summary_cfg <- cfg$sample_summary
+  generate_sankey <- summary_cfg$generate_sankey %||% TRUE
+  min_timepoints_complete <- summary_cfg$min_timepoints_complete %||% 3
+  min_tissues_complete <- summary_cfg$min_tissues_complete %||% 2
+
+  # ===========================================================================
+  # 1. Basic Sample Counts
+  # ===========================================================================
+
+  # By Tissue
+  tissue_summary <- unified_df %>%
+    dplyr::group_by(tissue) %>%
+    dplyr::summarise(
+      n_observations = dplyr::n(),
+      n_patients = dplyr::n_distinct(sample_id),
+      .groups = "drop"
+    )
+
+  results$tables$by_tissue <- tissue_summary
+  write.csv(tissue_summary, file.path(output_dir, "summary_by_tissue.csv"), row.names = FALSE)
+  log_message(sprintf("    Tissue summary: %s",
+                      paste(sprintf("%s=%d", tissue_summary$tissue, tissue_summary$n_observations),
+                            collapse = ", ")))
+
+  # By Timepoint
+  timepoint_summary <- unified_df %>%
+    dplyr::group_by(timepoint) %>%
+    dplyr::summarise(
+      n_observations = dplyr::n(),
+      n_patients = dplyr::n_distinct(sample_id),
+      .groups = "drop"
+    )
+
+  results$tables$by_timepoint <- timepoint_summary
+  write.csv(timepoint_summary, file.path(output_dir, "summary_by_timepoint.csv"), row.names = FALSE)
+
+  # By Diagnosis (status_3mo)
+  if ("status_3mo" %in% names(unified_df)) {
+    diagnosis_summary <- unified_df %>%
+      dplyr::filter(!is.na(status_3mo)) %>%
+      dplyr::group_by(status_3mo) %>%
+      dplyr::summarise(
+        n_observations = dplyr::n(),
+        n_patients = dplyr::n_distinct(sample_id),
+        .groups = "drop"
+      )
+
+    results$tables$by_diagnosis <- diagnosis_summary
+    write.csv(diagnosis_summary, file.path(output_dir, "summary_by_diagnosis.csv"), row.names = FALSE)
+  }
+
+  # ===========================================================================
+  # 2. Cross-tabulations
+  # ===========================================================================
+
+  # Tissue x Timepoint
+  tissue_timepoint <- unified_df %>%
+    dplyr::group_by(tissue, timepoint) %>%
+    dplyr::summarise(
+      n_observations = dplyr::n(),
+      n_patients = dplyr::n_distinct(sample_id),
+      .groups = "drop"
+    )
+
+  results$tables$tissue_x_timepoint <- tissue_timepoint
+  write.csv(tissue_timepoint, file.path(output_dir, "summary_tissue_x_timepoint.csv"), row.names = FALSE)
+
+  # Tissue x Diagnosis
+  if ("status_3mo" %in% names(unified_df)) {
+    tissue_diagnosis <- unified_df %>%
+      dplyr::filter(!is.na(status_3mo)) %>%
+      dplyr::group_by(tissue, status_3mo) %>%
+      dplyr::summarise(
+        n_observations = dplyr::n(),
+        n_patients = dplyr::n_distinct(sample_id),
+        .groups = "drop"
+      )
+
+    results$tables$tissue_x_diagnosis <- tissue_diagnosis
+    write.csv(tissue_diagnosis, file.path(output_dir, "summary_tissue_x_diagnosis.csv"), row.names = FALSE)
+  }
+
+  # Timepoint x Diagnosis
+  if ("status_3mo" %in% names(unified_df)) {
+    timepoint_diagnosis <- unified_df %>%
+      dplyr::filter(!is.na(status_3mo)) %>%
+      dplyr::group_by(timepoint, status_3mo) %>%
+      dplyr::summarise(
+        n_observations = dplyr::n(),
+        n_patients = dplyr::n_distinct(sample_id),
+        .groups = "drop"
+      )
+
+    results$tables$timepoint_x_diagnosis <- timepoint_diagnosis
+    write.csv(timepoint_diagnosis, file.path(output_dir, "summary_timepoint_x_diagnosis.csv"), row.names = FALSE)
+  }
+
+  # ===========================================================================
+  # 3. Summary Visualizations
+  # ===========================================================================
+
+  # Heatmap: Tissue x Timepoint
+  tryCatch({
+    p_heatmap <- ggplot2::ggplot(tissue_timepoint,
+                                   ggplot2::aes(x = factor(timepoint),
+                                                y = tissue,
+                                                fill = n_patients)) +
+      ggplot2::geom_tile(color = "white", linewidth = 0.5) +
+      ggplot2::geom_text(ggplot2::aes(label = sprintf("n=%d", n_patients)),
+                         size = 4, color = "white") +
+      ggplot2::scale_fill_viridis_c(option = "D") +
+      ggplot2::labs(
+        title = "Sample Distribution: Tissue × Timepoint",
+        subtitle = "Number of patients per combination",
+        x = "Timepoint (months post-transplant)",
+        y = "Tissue",
+        fill = "Patients"
+      ) +
+      theme_tcr()
+
+    path <- file.path(output_dir, "sample_heatmap_tissue_timepoint.pdf")
+    save_plot(path, p_heatmap, width = 10, height = 6)
+    results$figures$heatmap_tissue_tp <- path
+
+  }, error = function(e) {
+    log_warning(sprintf("Could not generate tissue x timepoint heatmap: %s", e$message))
+  })
+
+  # Bar plot: Samples by Diagnosis
+  if ("status_3mo" %in% names(unified_df)) {
+    tryCatch({
+      p_diag <- ggplot2::ggplot(diagnosis_summary,
+                                 ggplot2::aes(x = status_3mo,
+                                              y = n_patients,
+                                              fill = status_3mo)) +
+        ggplot2::geom_col(alpha = 0.8) +
+        ggplot2::geom_text(ggplot2::aes(label = n_patients),
+                           vjust = -0.5, size = 5) +
+        ggplot2::scale_fill_manual(values = OUTCOME_COLORS) +
+        ggplot2::labs(
+          title = "Patient Distribution by Clinical Outcome",
+          subtitle = "3-month post-transplant diagnosis",
+          x = "Clinical Outcome",
+          y = "Number of Patients"
+        ) +
+        theme_tcr() +
+        ggplot2::theme(legend.position = "none")
+
+      path <- file.path(output_dir, "sample_barplot_diagnosis.pdf")
+      save_plot(path, p_diag, width = 8, height = 6)
+      results$figures$barplot_diagnosis <- path
+
+    }, error = function(e) NULL)
+  }
+
+  # ===========================================================================
+  # 4. Sankey Diagram (Sample Flow)
+  # ===========================================================================
+
+  if (generate_sankey) {
+    results$figures$sankey <- generate_sankey_diagram(unified_df, output_dir, cfg)
+  }
+
+  # ===========================================================================
+  # 5. Complete Sample Tracking Table
+  # ===========================================================================
+
+  # Per-patient summary
+  patient_summary <- unified_df %>%
+    dplyr::group_by(sample_id) %>%
+    dplyr::summarise(
+      n_timepoints = dplyr::n_distinct(timepoint),
+      timepoints = paste(sort(unique(timepoint)), collapse = ", "),
+      n_tissues = dplyr::n_distinct(tissue),
+      tissues = paste(sort(unique(tissue)), collapse = ", "),
+      status_3mo = dplyr::first(status_3mo),
+      induction = dplyr::first(induction),
+      hla_mismatch = dplyr::first(hla_mismatch_num),
+      .groups = "drop"
+    )
+
+  results$tables$patient_summary <- patient_summary
+  write.csv(patient_summary, file.path(output_dir, "patient_tracking.csv"), row.names = FALSE)
+
+  # Use config parameters for completeness check
+  log_message(sprintf("    Patient tracking: %d patients, %d complete records",
+                      nrow(patient_summary),
+                      sum(patient_summary$n_timepoints >= min_timepoints_complete &
+                          patient_summary$n_tissues >= min_tissues_complete)))
+
+  results
+}
+
+
+#' Generate Sankey diagram showing sample flow
+#'
+#' Creates a Sankey/alluvial diagram showing how samples flow through
+#' tissue, timepoint, and diagnosis categories.
+#'
+#' @param unified_df Unified metrics dataframe
+#' @param output_dir Output directory
+#' @param cfg Configuration list (optional, for custom colors)
+#' @return Path to saved figure or NULL
+#' @export
+generate_sankey_diagram <- function(unified_df, output_dir, cfg = NULL) {
+
+  # Check if ggsankey is available
+  if (!requireNamespace("ggsankey", quietly = TRUE)) {
+    log_message("    Note: ggsankey not installed - using alternative flow visualization")
+    return(generate_alluvial_alternative(unified_df, output_dir, cfg))
+  }
+
+  tryCatch({
+    # Prepare data for Sankey
+    # Flow: Tissue → Timepoint → Diagnosis
+
+    sankey_data <- unified_df %>%
+      dplyr::filter(!is.na(status_3mo)) %>%
+      dplyr::mutate(
+        timepoint_label = paste0("Month ", timepoint)
+      ) %>%
+      dplyr::count(tissue, timepoint_label, status_3mo, name = "n")
+
+    # Convert to long format for ggsankey
+    sankey_long <- sankey_data %>%
+      ggsankey::make_long(tissue, timepoint_label, status_3mo, value = n)
+
+    # Get custom colors from config or use defaults
+    sankey_cfg <- cfg$sample_summary$sankey_colors
+
+    # Define colors (use config colors if available)
+    sankey_colors <- c(
+      # Tissues
+      "PBMC" = sankey_cfg$PBMC %||% "#3498DB",
+      "Kidney" = sankey_cfg$Kidney %||% "#E74C3C",
+      # Timepoints
+      "Month 0" = "#95A5A6",
+      "Month 3" = "#7F8C8D",
+      "Month 6" = "#566573",
+      "Month 12" = "#2C3E50",
+      # Diagnoses
+      "Stable" = sankey_cfg$Stable %||% "#27AE60",
+      "Borderline" = sankey_cfg$Borderline %||% "#F39C12",
+      "Reject" = sankey_cfg$Reject %||% "#C0392B"
+    )
+
+    p_sankey <- ggplot2::ggplot(sankey_long,
+                                 ggplot2::aes(x = x,
+                                              next_x = next_x,
+                                              node = node,
+                                              next_node = next_node,
+                                              fill = factor(node),
+                                              label = node)) +
+      ggsankey::geom_sankey(flow.alpha = 0.6, node.color = "gray30") +
+      ggsankey::geom_sankey_label(size = 3, color = "white", fill = "gray40") +
+      ggplot2::scale_fill_manual(values = sankey_colors) +
+      ggplot2::labs(
+        title = "Sample Flow: Tissue → Timepoint → Clinical Outcome",
+        subtitle = "TCR repertoire sample tracking through analysis pipeline",
+        x = NULL
+      ) +
+      theme_tcr() +
+      ggplot2::theme(
+        legend.position = "none",
+        axis.text.y = ggplot2::element_blank(),
+        axis.ticks = ggplot2::element_blank(),
+        panel.grid = ggplot2::element_blank()
+      )
+
+    path <- file.path(output_dir, "sample_flow_sankey.pdf")
+    save_plot(path, p_sankey, width = 14, height = 10)
+    log_message("    Generated Sankey diagram")
+
+    return(path)
+
+  }, error = function(e) {
+    log_warning(sprintf("Sankey diagram generation failed: %s", e$message))
+    return(generate_alluvial_alternative(unified_df, output_dir, cfg))
+  })
+}
+
+
+#' Alternative flow visualization without ggsankey
+#'
+#' Creates an alternative visualization when ggsankey is not available.
+#'
+#' @param unified_df Unified metrics dataframe
+#' @param output_dir Output directory
+#' @param cfg Configuration list (optional, for custom colors)
+#' @return Path to saved figure or NULL
+generate_alluvial_alternative <- function(unified_df, output_dir, cfg = NULL) {
+
+  tryCatch({
+    # Create grouped bar chart as alternative
+
+    flow_data <- unified_df %>%
+      dplyr::filter(!is.na(status_3mo)) %>%
+      dplyr::group_by(tissue, timepoint, status_3mo) %>%
+      dplyr::summarise(n = dplyr::n_distinct(sample_id), .groups = "drop") %>%
+      dplyr::mutate(timepoint_label = paste0("Month ", timepoint))
+
+    p_flow <- ggplot2::ggplot(flow_data,
+                               ggplot2::aes(x = timepoint_label,
+                                            y = n,
+                                            fill = status_3mo)) +
+      ggplot2::geom_col(position = "dodge", alpha = 0.8) +
+      ggplot2::facet_wrap(~tissue, ncol = 1) +
+      ggplot2::scale_fill_manual(values = OUTCOME_COLORS) +
+      ggplot2::labs(
+        title = "Sample Distribution: Tissue × Timepoint × Outcome",
+        subtitle = "Number of patients in each category",
+        x = "Timepoint",
+        y = "Number of Patients",
+        fill = "Outcome"
+      ) +
+      theme_tcr()
+
+    path <- file.path(output_dir, "sample_flow_barplot.pdf")
+    save_plot(path, p_flow, width = 12, height = 10)
+    log_message("    Generated alternative flow visualization (grouped bar chart)")
+
+    return(path)
+
+  }, error = function(e) {
+    log_warning(sprintf("Alternative flow visualization failed: %s", e$message))
+    return(NULL)
+  })
 }
