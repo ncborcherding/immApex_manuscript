@@ -1,17 +1,20 @@
 # ==============================================================================
-# PIPELINE STEP 06: PREDICTIVE MODELING
+# PIPELINE STEP 06: PREDICTIVE MODELING AND BENCHMARKING
 # ==============================================================================
 #
 # This module handles:
 # - Feature selection with EPV (Events Per Variable) constraints
 # - Elastic net regularization for small n prediction
-# - Leave-one-patient-out cross-validation
+# - Leave-one-patient-out cross-validation (LOPO)
 # - ROC analysis and calibration assessment
 # - Feature importance ranking
+# - Model benchmarking with tidymodels (Random Forest, XGBoost, Elastic Net)
+# - Bayesian hyperparameter optimization
+# - HLA feature contribution evaluation
 #
-# Depends on: R/core/utils.R, caret, glmnet, pROC
+# Depends on: R/core/utils.R, glmnet, pROC, tidymodels, ranger, xgboost
 # Inputs: unified_graph_metrics.rds
-# Outputs: Model objects, ROC curves, feature importance
+# Outputs: Model objects, ROC curves, feature importance, benchmarking results
 #
 # ==============================================================================
 
@@ -50,21 +53,22 @@ run_predictions <- function(cfg, unified_df) {
     return(list(error = "Insufficient data"))
   }
 
-  # Feature selection with EPV constraint
-  log_message("[2/4] Selecting features (EPV constraint)...")
-  features <- select_features_epv(model_data, cfg)
+  # Get candidate features (feature selection now happens INSIDE CV loop)
+  log_message("[2/4] Identifying candidate features...")
+  candidate_features <- get_candidate_features(model_data, cfg)
 
-  if (length(features) < 2) {
-    log_warning("Too few features available for modeling")
+  if (length(candidate_features) < 2) {
+    log_warning("Too few candidate features available for modeling")
     return(list(error = "Insufficient features"))
   }
 
-  log_message(sprintf("  Selected %d features: %s",
-                      length(features), paste(features, collapse = ", ")))
+  log_message(sprintf("  %d candidate features available for selection within CV folds",
+                      length(candidate_features)))
 
-  # Train model with cross-validation
-  log_message("[3/4] Training elastic net model with LOOCV...")
-  model_results <- train_elastic_net(model_data, features, cfg)
+  # Train model with cross-validation (FEATURE SELECTION INSIDE LOOP - NO LEAKAGE)
+  log_message("[3/4] Training elastic net model with LOOCV (proper nested CV)...")
+  log_message("  NOTE: Feature selection occurs INSIDE each CV fold to prevent leakage")
+  model_results <- train_elastic_net(model_data, candidate_features, cfg)
 
   # Evaluate and save
   log_message("[4/4] Evaluating model performance...")
@@ -159,11 +163,10 @@ prepare_model_data <- function(cfg, unified_df) {
   model_df
 }
 
-#' Select features using EPV (Events Per Variable) rule
+#' Get candidate features for model selection
 #'
-#' EPV rule: Use at most min_events / 5 features to avoid overfitting.
-#' With binary Stable vs Non-Stable outcome, we have more events (~21)
-#' allowing up to 4 features.
+#' Returns all candidate features that could be selected during CV.
+#' Actual selection happens INSIDE each CV fold to prevent leakage.
 #'
 #' IMPORTANT: Uses SIZE-NORMALIZED metrics only to avoid sequencing artifacts.
 #' Raw n_nodes, log_n_nodes, and n_communities are EXCLUDED as they reflect
@@ -171,19 +174,10 @@ prepare_model_data <- function(cfg, unified_df) {
 #'
 #' @param model_df Modeling dataframe
 #' @param cfg Configuration
-#' @return Vector of selected feature names
-select_features_epv <- function(model_df, cfg) {
-  # Count events (minority class) - using new binary outcome
-  n_stable <- sum(model_df$outcome == "Stable")
-  n_nonstable <- sum(model_df$outcome == "NonStable")
-  n_events <- min(n_stable, n_nonstable)
+#' @return Vector of candidate feature names
+get_candidate_features <- function(model_df, cfg) {
 
-  # EPV rule: Conservative ratio of 5 events per variable
-  # With ~21 non-stable events, we can use up to 4 features
-  max_features <- max(2, floor(n_events / 5))
-
-  log_message(sprintf("  EPV constraint: %d events (min class) allows max %d features",
-                      n_events, max_features))
+  log_message("  Identifying candidate features (size-normalized only)...")
 
   # ==========================================================================
   # CRITICAL: Only use SIZE-NORMALIZED metrics
@@ -203,8 +197,6 @@ select_features_epv <- function(model_df, cfg) {
     "mean_betweenness_resid",
 
     # Proportion-based metrics (less size-dependent)
-    "giant_comp_frac",  # Already a fraction
-    "density",          # Already normalized by possible edges
     "global_clust_coef", # Local property, less size-dependent
 
     # DRTC fractions (biological signal, not size-dependent)
@@ -251,31 +243,15 @@ select_features_epv <- function(model_df, cfg) {
   })]
 
   if (length(available) == 0) {
-    log_warning("  No valid features after filtering!")
+    log_warning("  No valid candidate features after filtering!")
     return(character(0))
   }
 
-  # Select top features by univariate association
-  if (length(available) > max_features) {
-    univariate_p <- sapply(available, function(f) {
-      test <- tryCatch({
-        wilcox.test(model_df[[f]] ~ model_df$outcome)$p.value
-      }, error = function(e) 1)
-      test
-    })
+  # NOTE: We DO NOT select features here anymore!
+  # Feature selection happens INSIDE each CV fold to prevent leakage.
+  # This function just returns ALL valid candidate features.
 
-    # Report all p-values for transparency
-    p_df <- data.frame(feature = available, p_value = univariate_p) %>%
-      arrange(p_value)
-    log_message("  Univariate associations (Wilcoxon):")
-    for (i in 1:min(5, nrow(p_df))) {
-      log_message(sprintf("    %s: p = %.4f", p_df$feature[i], p_df$p_value[i]))
-    }
-
-    available <- available[order(univariate_p)][1:max_features]
-  }
-
-  log_message(sprintf("  Selected features: %s", paste(available, collapse = ", ")))
+  log_message(sprintf("  Candidate features: %s", paste(available, collapse = ", ")))
 
   available
 }
@@ -284,39 +260,75 @@ select_features_epv <- function(model_df, cfg) {
 # MODEL TRAINING
 # ==============================================================================
 
-#' Train elastic net model with cross-validation
+#' Train elastic net model with PROPER cross-validation
 #'
 #' Predicts Non-Stable (Borderline + Reject) vs Stable
 #'
+#' CRITICAL FIX: Feature selection now occurs INSIDE each CV fold to prevent
+#' information leakage. For each held-out patient, features are selected using
+#' ONLY the training data (remaining patients).
+#'
 #' @param model_df Modeling dataframe
-#' @param features Feature names
+#' @param candidate_features All candidate feature names (not pre-selected)
 #' @param cfg Configuration
 #' @return List with model and CV predictions
-train_elastic_net <- function(model_df, features, cfg) {
-  # Prepare matrices
-  X <- model_df %>%
-    select(all_of(features)) %>%
-    as.matrix()
+train_elastic_net <- function(model_df, candidate_features, cfg) {
 
   # Binary outcome: 1 = NonStable (Borderline + Reject), 0 = Stable
   y <- as.integer(model_df$outcome == "NonStable")
 
-  # Impute missing values with median
-  for (j in 1:ncol(X)) {
-    X[is.na(X[, j]), j] <- median(X[, j], na.rm = TRUE)
-  }
-
   # Store sample IDs for LOOCV
   sample_ids <- model_df$sample_id
 
-  # Leave-one-out CV predictions
-  cv_predictions <- numeric(nrow(X))
-  cv_fold_models <- list()
+  # EPV constraint
+  n_events <- min(sum(y == 0), sum(y == 1))
+  max_features <- max(2, floor(n_events / 5))
 
-  for (i in 1:nrow(X)) {
-    # Train on all but one
-    X_train <- X[-i, , drop = FALSE]
-    y_train <- y[-i]
+  log_message(sprintf("  EPV constraint: max %d features per fold", max_features))
+  log_message("  CRITICAL: Feature selection now occurs INSIDE each CV fold")
+
+  # Leave-one-out CV predictions
+  cv_predictions <- numeric(nrow(model_df))
+  cv_fold_models <- list()
+  cv_fold_features <- list()  # Track which features used in each fold
+
+  for (i in 1:nrow(model_df)) {
+    # Training data (all but patient i)
+    train_idx <- setdiff(1:nrow(model_df), i)
+    train_df <- model_df[train_idx, ]
+    y_train <- y[train_idx]
+
+    # =========================================================================
+    # FEATURE SELECTION INSIDE CV FOLD (NO LEAKAGE)
+    # =========================================================================
+    fold_features <- select_features_in_fold(
+      train_df = train_df,
+      candidate_features = candidate_features,
+      max_features = max_features,
+      cfg = cfg
+    )
+
+    if (length(fold_features) < 2) {
+      # Fallback: use first max_features available
+      fold_features <- candidate_features[1:min(max_features, length(candidate_features))]
+    }
+
+    cv_fold_features[[i]] <- fold_features
+
+    # Prepare matrices for this fold
+    X_train <- train_df %>%
+      dplyr::select(dplyr::all_of(fold_features)) %>%
+      as.matrix()
+
+    X_test <- model_df[i, fold_features, drop = FALSE] %>%
+      as.matrix()
+
+    # Impute missing with TRAINING median (no leakage from test)
+    train_medians <- apply(X_train, 2, median, na.rm = TRUE)
+    for (j in 1:ncol(X_train)) {
+      X_train[is.na(X_train[, j]), j] <- train_medians[j]
+      X_test[is.na(X_test[, j]), j] <- train_medians[j]
+    }
 
     # Fit elastic net (alpha = 0.5 for elastic net)
     set.seed(PREDICTION_SEED + i)  # Different seed per fold for reproducibility
@@ -330,7 +342,7 @@ train_elastic_net <- function(model_df, features, cfg) {
     }, error = function(e) NULL)
 
     if (!is.null(fit)) {
-      cv_predictions[i] <- predict(fit, newx = X[i, , drop = FALSE],
+      cv_predictions[i] <- predict(fit, newx = X_test,
                                    s = "lambda.min", type = "response")[1]
       cv_fold_models[[i]] <- fit
     } else {
@@ -338,11 +350,38 @@ train_elastic_net <- function(model_df, features, cfg) {
     }
   }
 
-  # Final model on all data
+  # Report feature selection consistency across folds
+  feature_counts <- table(unlist(cv_fold_features))
+  log_message("  Feature selection frequency across CV folds:")
+  for (f in names(sort(feature_counts, decreasing = TRUE))[1:min(5, length(feature_counts))]) {
+    log_message(sprintf("    %s: selected in %d/%d folds (%.0f%%)",
+                        f, feature_counts[f], length(cv_fold_features),
+                        100 * feature_counts[f] / length(cv_fold_features)))
+  }
+
+  # Final model on all data (using most frequently selected features)
+  # Select features that appeared in >50% of folds for final model
+  stable_features <- names(feature_counts[feature_counts >= length(cv_fold_features) * 0.5])
+  if (length(stable_features) < 2) {
+    stable_features <- names(sort(feature_counts, decreasing = TRUE))[1:min(max_features, length(feature_counts))]
+  }
+
+  log_message(sprintf("  Final model features (appeared in >50%% of folds): %s",
+                      paste(stable_features, collapse = ", ")))
+
+  # Prepare final feature matrix
+  X_final <- model_df %>%
+    dplyr::select(dplyr::all_of(stable_features)) %>%
+    as.matrix()
+
+  for (j in 1:ncol(X_final)) {
+    X_final[is.na(X_final[, j]), j] <- median(X_final[, j], na.rm = TRUE)
+  }
+
   set.seed(PREDICTION_SEED)
   final_model <- tryCatch({
     glmnet::cv.glmnet(
-      X, y,
+      X_final, y,
       family = "binomial",
       alpha = 0.5,
       nfolds = 5
@@ -352,14 +391,14 @@ train_elastic_net <- function(model_df, features, cfg) {
   # Extract coefficients
   if (!is.null(final_model)) {
     coefs <- as.matrix(coef(final_model, s = "lambda.min"))
-    coef_df <- tibble(
+    coef_df <- tibble::tibble(
       feature = rownames(coefs),
       coefficient = as.vector(coefs)
     ) %>%
-      filter(feature != "(Intercept)", coefficient != 0) %>%
-      arrange(desc(abs(coefficient)))
+      dplyr::filter(feature != "(Intercept)", coefficient != 0) %>%
+      dplyr::arrange(dplyr::desc(abs(coefficient)))
   } else {
-    coef_df <- tibble(feature = character(), coefficient = numeric())
+    coef_df <- tibble::tibble(feature = character(), coefficient = numeric())
   }
 
   list(
@@ -367,10 +406,58 @@ train_elastic_net <- function(model_df, features, cfg) {
     cv_predictions = cv_predictions,
     y_true = y,
     sample_ids = sample_ids,
-    feature_matrix = X,
-    features = features,
+    feature_matrix = X_final,
+    features = stable_features,
+    fold_features = cv_fold_features,
+    feature_stability = feature_counts,
     coefficients = coef_df
   )
+}
+
+
+#' Select features within a single CV fold (NO LEAKAGE)
+#'
+#' This function performs feature selection using ONLY the training data,
+#' ensuring no information from the held-out test sample leaks into the process.
+#'
+#' @param train_df Training dataframe (excludes held-out patient)
+#' @param candidate_features Vector of candidate feature names
+#' @param max_features Maximum features to select (EPV constraint)
+#' @param cfg Configuration
+#' @return Vector of selected feature names
+select_features_in_fold <- function(train_df, candidate_features, max_features, cfg) {
+
+  # Filter to available features with sufficient data
+  available <- candidate_features[candidate_features %in% names(train_df)]
+
+  # Remove features with too many NAs
+max_na <- cfg$modeling$max_na_fraction %||% 0.30
+  available <- available[sapply(available, function(f) {
+    mean(is.na(train_df[[f]])) <= max_na
+  })]
+
+  # Remove features with zero variance IN TRAINING DATA
+  available <- available[sapply(available, function(f) {
+    v <- var(train_df[[f]], na.rm = TRUE)
+    !is.na(v) && v > 1e-10
+  })]
+
+  if (length(available) == 0) {
+    return(character(0))
+  }
+
+  # Select top features by univariate association IN TRAINING DATA ONLY
+  if (length(available) > max_features) {
+    univariate_p <- sapply(available, function(f) {
+      tryCatch({
+        wilcox.test(train_df[[f]] ~ train_df$outcome)$p.value
+      }, error = function(e) 1)
+    })
+
+    available <- available[order(univariate_p)][1:max_features]
+  }
+
+  available
 }
 
 # ==============================================================================
@@ -1640,4 +1727,1020 @@ save_prediction_results <- function(model_results, evaluation, output_dir) {
   )
 
   writeLines(report_lines, file.path(output_dir, "model_report.txt"))
+}
+
+
+# ==============================================================================
+# ==============================================================================
+# PREDICTIVE MODEL BENCHMARKING (tidymodels framework)
+# ==============================================================================
+# ==============================================================================
+#
+# Comprehensive model comparison framework using tidymodels with:
+# - Multiple model types (Random Forest, XGBoost, Elastic Net)
+# - Leave-One-Patient-Out cross-validation
+# - Bayesian hyperparameter optimization
+# - Size-normalized metrics only
+# - PR curves and Variable Importance
+#
+# ==============================================================================
+
+#' Load required packages for benchmarking
+#' @return NULL (invisible)
+load_benchmarking_packages <- function() {
+  required_pkgs <- c("tidymodels", "ranger", "xgboost", "glmnet", "vip",
+                     "probably", "finetune", "workflowsets", "broom")
+
+  for (pkg in required_pkgs) {
+    if (!requireNamespace(pkg, quietly = TRUE)) {
+      log_warning(sprintf("Package %s not available - some features may be limited", pkg))
+    } else {
+      suppressPackageStartupMessages(library(pkg, character.only = TRUE))
+    }
+  }
+
+  invisible(NULL)
+}
+
+
+#' Run comprehensive predictive model benchmarking
+#'
+#' Compares Random Forest, XGBoost, and Elastic Net models using
+#' Leave-One-Patient-Out cross-validation with size-normalized features.
+#'
+#' @param cfg Configuration list
+#' @param unified_df Unified metrics dataframe
+#' @param hla_results Optional HLA analysis results to include HLA features
+#' @return List containing model comparisons, best model, and evaluation metrics
+#' @export
+run_predictive_benchmarking <- function(cfg, unified_df, hla_results = NULL) {
+
+  log_message("")
+  log_message("═══════════════════════════════════════════════════════════════")
+  log_message("PREDICTIVE MODEL BENCHMARKING (tidymodels)")
+  log_message("═══════════════════════════════════════════════════════════════")
+
+  load_benchmarking_packages()
+
+  # Create output directory
+  output_dir <- file.path(cfg$paths$summary_dir, "ModelBenchmarking")
+  dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
+
+  results <- list(
+    status = "completed",
+    models = list(),
+    comparisons = list(),
+    best_model = NULL,
+    evaluation = list(),
+    figures = list()
+  )
+
+  # ===========================================================================
+  # 1. PREPARE MODELING DATA
+  # ===========================================================================
+  log_message("[1/6] Preparing modeling data...")
+
+  model_data <- prepare_benchmarking_data(unified_df, hla_results, cfg)
+
+  if (is.null(model_data) || nrow(model_data$data) < 30) {
+    log_warning("Insufficient data for model benchmarking")
+    return(list(status = "failed", reason = "Insufficient data"))
+  }
+
+  results$model_data <- model_data
+  log_message(sprintf("  Prepared %d samples with %d features",
+                      nrow(model_data$data), length(model_data$features)))
+
+  # ===========================================================================
+  # 2. DEFINE MODEL SPECIFICATIONS
+  # ===========================================================================
+  log_message("[2/6] Defining model specifications...")
+
+  model_specs <- define_model_specifications(cfg)
+  results$model_specs <- model_specs
+
+  # ===========================================================================
+  # 3. CREATE CROSS-VALIDATION FOLDS (Leave-One-Patient-Out)
+  # ===========================================================================
+  log_message("[3/6] Creating Leave-One-Patient-Out CV folds...")
+
+  cv_folds <- create_lopo_folds(model_data$data, model_data$group_var)
+  results$cv_folds <- cv_folds
+  log_message(sprintf("  Created %d CV folds", cv_folds$n_folds))
+
+  # ===========================================================================
+  # 4. FIT AND COMPARE MODELS
+  # ===========================================================================
+  log_message("[4/6] Fitting and comparing models...")
+
+  comparison_results <- compare_benchmark_models(
+    data = model_data$data,
+    outcome = model_data$outcome,
+    features = model_data$features,
+    model_specs = model_specs,
+    cv_folds = cv_folds,
+    output_dir = output_dir
+  )
+
+  results$comparisons <- comparison_results
+
+  # ===========================================================================
+  # 5. TUNE BEST MODEL WITH BAYESIAN OPTIMIZATION
+  # ===========================================================================
+  log_message("[5/6] Tuning best model with Bayesian optimization...")
+
+  best_model_name <- comparison_results$best_model_name
+  log_message(sprintf("  Best model: %s (AUC = %.3f)",
+                      best_model_name, comparison_results$best_auc))
+
+  tuned_model <- tune_best_model(
+    data = model_data$data,
+    outcome = model_data$outcome,
+    features = model_data$features,
+    best_model_name = best_model_name,
+    cv_folds = cv_folds,
+    output_dir = output_dir,
+    cfg = cfg
+  )
+
+  results$best_model <- tuned_model
+
+  # ===========================================================================
+  # 6. COMPREHENSIVE EVALUATION
+  # ===========================================================================
+  log_message("[6/6] Generating comprehensive evaluation...")
+
+  evaluation <- evaluate_benchmarked_model(
+    tuned_model = tuned_model,
+    data = model_data$data,
+    outcome = model_data$outcome,
+    features = model_data$features,
+    cv_folds = cv_folds,
+    output_dir = output_dir
+  )
+
+  results$evaluation <- evaluation
+  results$figures <- evaluation$figures
+
+  # ===========================================================================
+  # SAVE RESULTS
+  # ===========================================================================
+
+  saveRDS(results, file.path(output_dir, "benchmarking_results.rds"))
+
+  log_message("─────────────────────────────────────────────────────────────────")
+  log_message("Model Benchmarking Summary:")
+  log_message(sprintf("  Best model: %s", best_model_name))
+  log_message(sprintf("  Tuned AUC: %.3f (95%% CI: %.3f - %.3f)",
+                      evaluation$metrics$auc,
+                      evaluation$metrics$auc_ci_lower,
+                      evaluation$metrics$auc_ci_upper))
+  log_message(sprintf("  Figures generated: %d", length(results$figures)))
+  log_message("═══════════════════════════════════════════════════════════════")
+
+  results
+}
+
+
+#' Prepare data for benchmarking
+#'
+#' Selects size-normalized metrics and clinical variables, handles missing
+#' data, and creates binary outcome variable.
+#'
+#' @param unified_df Unified metrics dataframe
+#' @param hla_results Optional HLA analysis results
+#' @param cfg Configuration list
+#' @return List with prepared data, features, and metadata
+prepare_benchmarking_data <- function(unified_df, hla_results = NULL, cfg = NULL) {
+
+  # Define size-normalized features (avoiding raw network metrics)
+  size_norm_features <- c(
+    # Residualized metrics (size-adjusted)
+    "modularity_resid", "density_resid", "mean_degree_resid",
+    "n_communities_resid", "giant_comp_frac_resid", "degree_entropy_resid",
+    "global_clust_coef_resid", "mean_local_clust_resid", "mean_betweenness_resid",
+
+    # Size-scaled metrics
+    "modularity_scaled_by_size", "mean_degree_scaled_by_size",
+    "n_communities_scaled_by_size", "giant_comp_frac_scaled_by_size",
+    "degree_entropy_scaled_by_size",
+
+    # Normalized metrics (if available)
+    "degree_cv", "strength_cv", "degree_entropy"
+  )
+
+  # Clinical/demographic features
+  clinical_features <- c(
+    "hla_mismatch_num", "induction"
+  )
+
+  # DRTC features (if available)
+  drtc_features <- c(
+    "CD4_DRTC_fraction", "CD8_DRTC_fraction",
+    "CD4_DRTC_connectivity", "CD8_DRTC_connectivity",
+    "DRTC_assortativity", "mix_drtc_drtc", "mix_drtc_nond"
+  )
+
+  # Combine all potential features
+  all_potential_features <- c(size_norm_features, clinical_features, drtc_features)
+
+  # Filter to available features
+  available_features <- intersect(all_potential_features, names(unified_df))
+
+  if (length(available_features) < 3) {
+    log_warning("Insufficient size-normalized features available")
+    # Fall back to key metrics with log transformation
+    fallback_features <- c("modularity", "density", "mean_degree", "n_communities")
+    available_features <- intersect(fallback_features, names(unified_df))
+  }
+
+  log_message(sprintf("    Selected %d features for modeling", length(available_features)))
+
+  # Prepare outcome variable
+  if (!"status_3mo" %in% names(unified_df)) {
+    log_warning("Outcome variable 'status_3mo' not found")
+    return(NULL)
+  }
+
+  # Create binary outcome (Stable vs Non-Stable)
+  model_df <- unified_df %>%
+    dplyr::filter(!is.na(status_3mo)) %>%
+    dplyr::mutate(
+      outcome = factor(
+        dplyr::if_else(status_3mo == "Stable", "Stable", "NonStable"),
+        levels = c("Stable", "NonStable")
+      )
+    )
+
+  # Aggregate to patient level (mean of repeated measures)
+  # This ensures proper handling of longitudinal data
+  patient_df <- model_df %>%
+    dplyr::group_by(sample_id, outcome) %>%
+    dplyr::summarise(
+      dplyr::across(dplyr::all_of(available_features), ~mean(.x, na.rm = TRUE)),
+      n_observations = dplyr::n(),
+      .groups = "drop"
+    )
+
+  # Remove patients with too many missing values
+  patient_df <- patient_df %>%
+    dplyr::mutate(
+      n_missing = rowSums(is.na(dplyr::select(., dplyr::all_of(available_features))))
+    ) %>%
+    dplyr::filter(n_missing < length(available_features) * 0.5) %>%
+    dplyr::select(-n_missing)
+
+  # Handle remaining missing values with median imputation
+  for (feat in available_features) {
+    if (any(is.na(patient_df[[feat]]))) {
+      med_val <- median(patient_df[[feat]], na.rm = TRUE)
+      patient_df[[feat]][is.na(patient_df[[feat]])] <- med_val
+    }
+  }
+
+  # Add HLA features if available
+  if (!is.null(hla_results) && !is.null(hla_results$hla_processed)) {
+    hla_features <- c("total_mismatches", "a_mismatches", "b_mismatches",
+                      "recip_homozygous_count")
+    hla_for_merge <- hla_results$hla_processed %>%
+      dplyr::select(sample_id, dplyr::any_of(hla_features)) %>%
+      dplyr::distinct(sample_id, .keep_all = TRUE)
+
+    patient_df <- patient_df %>%
+      dplyr::left_join(hla_for_merge, by = "sample_id")
+
+    # Add HLA features to available features list
+    new_hla_features <- intersect(hla_features, names(patient_df))
+    available_features <- c(available_features, new_hla_features)
+    log_message(sprintf("    Added %d HLA features", length(new_hla_features)))
+  }
+
+  # Final feature selection (remove any with zero variance)
+  feature_vars <- sapply(available_features, function(f) {
+    if (f %in% names(patient_df)) var(patient_df[[f]], na.rm = TRUE) else 0
+  })
+  available_features <- available_features[feature_vars > 1e-10]
+
+  log_message(sprintf("    Final dataset: %d patients, %d features",
+                      nrow(patient_df), length(available_features)))
+  log_message(sprintf("    Outcome distribution: Stable=%d, NonStable=%d",
+                      sum(patient_df$outcome == "Stable"),
+                      sum(patient_df$outcome == "NonStable")))
+
+  list(
+    data = patient_df,
+    features = available_features,
+    outcome = "outcome",
+    group_var = "sample_id"
+  )
+}
+
+
+#' Define model specifications for benchmarking
+#'
+#' Creates tidymodels specifications for Random Forest, XGBoost, and Elastic Net.
+#' Uses parameters from config if provided, otherwise uses sensible defaults.
+#'
+#' @param cfg Optional configuration list with benchmarking parameters
+#' @return List of model specifications
+define_model_specifications <- function(cfg = NULL) {
+
+  specs <- list()
+
+  # Get config parameters or use defaults
+  bench_cfg <- cfg$benchmarking
+
+  # Random Forest parameters
+  rf_trees <- bench_cfg$rf_trees %||% 500
+  rf_mtry_range <- bench_cfg$rf_mtry_range %||% c(2, 10)
+  rf_min_n_range <- bench_cfg$rf_min_n_range %||% c(2, 20)
+
+  # XGBoost parameters
+  xgb_trees <- bench_cfg$xgb_trees %||% 500
+  xgb_tree_depth_range <- bench_cfg$xgb_tree_depth_range %||% c(3, 8)
+  xgb_learn_rate_range <- bench_cfg$xgb_learn_rate_range %||% c(-3, -1)  # log10 scale
+  xgb_min_n_range <- bench_cfg$xgb_min_n_range %||% c(2, 15)
+
+  # Elastic Net parameters
+  en_penalty_range <- bench_cfg$en_penalty_range %||% c(-4, 0)  # log10 scale
+  en_mixture_range <- bench_cfg$en_mixture_range %||% c(0, 1)
+
+  # Random Forest (ranger)
+  specs$random_forest <- list(
+    name = "Random Forest",
+    spec = parsnip::rand_forest(
+      mtry = tune::tune(),
+      min_n = tune::tune(),
+      trees = rf_trees
+    ) %>%
+      parsnip::set_engine("ranger", importance = "impurity") %>%
+      parsnip::set_mode("classification"),
+
+    # Tuning parameters
+    params = dials::parameters(
+      dials::mtry(range = c(as.integer(rf_mtry_range[1]), as.integer(rf_mtry_range[2]))),
+      dials::min_n(range = c(as.integer(rf_min_n_range[1]), as.integer(rf_min_n_range[2])))
+    )
+  )
+
+  # XGBoost
+  specs$xgboost <- list(
+    name = "XGBoost",
+    spec = parsnip::boost_tree(
+      mtry = tune::tune(),
+      min_n = tune::tune(),
+      trees = tune::tune(),
+      learn_rate = tune::tune(),
+      tree_depth = tune::tune()
+    ) %>%
+      parsnip::set_engine("xgboost") %>%
+      parsnip::set_mode("classification"),
+
+    params = dials::parameters(
+      dials::mtry(range = c(as.integer(rf_mtry_range[1]), as.integer(rf_mtry_range[2]))),
+      dials::min_n(range = c(as.integer(xgb_min_n_range[1]), as.integer(xgb_min_n_range[2]))),
+      dials::trees(range = c(50L, as.integer(xgb_trees))),
+      dials::learn_rate(range = c(xgb_learn_rate_range[1], xgb_learn_rate_range[2])),
+      dials::tree_depth(range = c(as.integer(xgb_tree_depth_range[1]), as.integer(xgb_tree_depth_range[2])))
+    )
+  )
+
+  # Elastic Net (glmnet)
+  specs$elastic_net <- list(
+    name = "Elastic Net",
+    spec = parsnip::logistic_reg(
+      penalty = tune::tune(),
+      mixture = tune::tune()
+    ) %>%
+      parsnip::set_engine("glmnet") %>%
+      parsnip::set_mode("classification"),
+
+    params = dials::parameters(
+      dials::penalty(range = c(en_penalty_range[1], en_penalty_range[2])),  # log10 scale
+      dials::mixture(range = c(en_mixture_range[1], en_mixture_range[2]))
+    )
+  )
+
+  log_message(sprintf("    Defined %d model specifications", length(specs)))
+
+  specs
+}
+
+
+#' Create Leave-One-Patient-Out CV folds
+#'
+#' Creates cross-validation folds where each patient is held out once,
+#' ensuring proper handling of repeated measures.
+#'
+#' @param data Prepared modeling data
+#' @param group_var Name of grouping variable (patient ID)
+#' @return List with CV fold information
+create_lopo_folds <- function(data, group_var) {
+
+  # Use rsample's group_vfold_cv for leave-one-group-out
+  patients <- unique(data[[group_var]])
+  n_patients <- length(patients)
+
+  # For very small datasets, use leave-one-out
+  # For larger datasets, use k-fold with patient groups
+  if (n_patients <= 30) {
+    # True leave-one-patient-out
+    folds <- rsample::group_vfold_cv(
+      data,
+      group = !!rlang::sym(group_var),
+      v = n_patients
+    )
+  } else {
+    # Group k-fold (approximately 10 folds)
+    n_folds <- min(10, n_patients)
+    folds <- rsample::group_vfold_cv(
+      data,
+      group = !!rlang::sym(group_var),
+      v = n_folds
+    )
+  }
+
+  list(
+    folds = folds,
+    n_folds = nrow(folds),
+    n_patients = n_patients,
+    group_var = group_var
+  )
+}
+
+
+#' Compare multiple models using cross-validation
+#'
+#' Fits all model specifications using the same CV folds and compares
+#' performance using AUC-ROC.
+#'
+#' @param data Prepared modeling data
+#' @param outcome Outcome variable name
+#' @param features Feature names
+#' @param model_specs Model specifications
+#' @param cv_folds Cross-validation folds
+#' @param output_dir Output directory
+#' @return List with comparison results
+compare_benchmark_models <- function(data, outcome, features, model_specs, cv_folds, output_dir) {
+
+  # Create recipe
+  recipe <- recipes::recipe(
+    formula = as.formula(paste(outcome, "~ .")),
+    data = data %>% dplyr::select(dplyr::all_of(c(outcome, features)))
+  ) %>%
+    recipes::step_normalize(recipes::all_numeric_predictors()) %>%
+    recipes::step_zv(recipes::all_predictors())
+
+  # Create workflow set
+  model_list <- lapply(names(model_specs), function(name) {
+    model_specs[[name]]$spec
+  })
+  names(model_list) <- names(model_specs)
+
+  # Define metrics
+  metrics <- yardstick::metric_set(
+    yardstick::roc_auc,
+    yardstick::pr_auc,
+    yardstick::accuracy,
+    yardstick::sens,
+    yardstick::spec
+  )
+
+  # Fit each model with initial tuning
+  results_list <- list()
+
+  for (model_name in names(model_specs)) {
+    log_message(sprintf("    Fitting %s...", model_specs[[model_name]]$name))
+
+    tryCatch({
+      # Create workflow
+      wf <- workflows::workflow() %>%
+        workflows::add_recipe(recipe) %>%
+        workflows::add_model(model_specs[[model_name]]$spec)
+
+      # Initial grid search (small grid for comparison)
+      initial_grid <- dials::grid_latin_hypercube(
+        model_specs[[model_name]]$params,
+        size = 10
+      )
+
+      # Tune
+      tune_results <- tune::tune_grid(
+        wf,
+        resamples = cv_folds$folds,
+        grid = initial_grid,
+        metrics = metrics,
+        control = tune::control_grid(
+          verbose = FALSE,
+          save_pred = TRUE
+        )
+      )
+
+      # Get best results
+      best_params <- tune::select_best(tune_results, metric = "roc_auc")
+      best_auc <- tune::show_best(tune_results, metric = "roc_auc", n = 1)$mean
+
+      results_list[[model_name]] <- list(
+        name = model_specs[[model_name]]$name,
+        tune_results = tune_results,
+        best_params = best_params,
+        best_auc = best_auc,
+        all_metrics = tune::collect_metrics(tune_results)
+      )
+
+      log_message(sprintf("      Best AUC: %.3f", best_auc))
+
+    }, error = function(e) {
+      log_warning(sprintf("      Model %s failed: %s", model_name, e$message))
+      results_list[[model_name]] <- list(
+        name = model_specs[[model_name]]$name,
+        error = e$message,
+        best_auc = 0
+      )
+    })
+  }
+
+  # Find best model
+  aucs <- sapply(results_list, function(x) x$best_auc %||% 0)
+  best_model_name <- names(which.max(aucs))
+
+  # Create comparison summary
+  comparison_df <- do.call(rbind, lapply(names(results_list), function(name) {
+    res <- results_list[[name]]
+    if (!is.null(res$error)) {
+      data.frame(
+        model = res$name,
+        auc = NA,
+        pr_auc = NA,
+        accuracy = NA,
+        status = "failed"
+      )
+    } else {
+      metrics_summary <- res$all_metrics %>%
+        dplyr::filter(.config == res$best_params$.config[1]) %>%
+        dplyr::select(.metric, mean) %>%
+        tidyr::pivot_wider(names_from = .metric, values_from = mean)
+
+      data.frame(
+        model = res$name,
+        auc = metrics_summary$roc_auc %||% NA,
+        pr_auc = metrics_summary$pr_auc %||% NA,
+        accuracy = metrics_summary$accuracy %||% NA,
+        status = "success"
+      )
+    }
+  }))
+
+  # Save comparison
+  write.csv(comparison_df, file.path(output_dir, "model_comparison.csv"), row.names = FALSE)
+
+  list(
+    results = results_list,
+    comparison = comparison_df,
+    best_model_name = best_model_name,
+    best_auc = max(aucs),
+    recipe = recipe
+  )
+}
+
+
+#' Tune best model using Bayesian optimization
+#'
+#' Performs extensive hyperparameter tuning on the best-performing model
+#' using Bayesian optimization.
+#'
+#' @param data Prepared modeling data
+#' @param outcome Outcome variable name
+#' @param features Feature names
+#' @param best_model_name Name of best model from comparison
+#' @param cv_folds Cross-validation folds
+#' @param output_dir Output directory
+#' @param cfg Configuration list (optional, for model parameters)
+#' @return Tuned model object
+tune_best_model <- function(data, outcome, features, best_model_name, cv_folds, output_dir, cfg = NULL) {
+
+  # Get model specification
+  model_specs <- define_model_specifications(cfg)
+  model_spec <- model_specs[[best_model_name]]
+
+  # Create recipe
+  recipe <- recipes::recipe(
+    formula = as.formula(paste(outcome, "~ .")),
+    data = data %>% dplyr::select(dplyr::all_of(c(outcome, features)))
+  ) %>%
+    recipes::step_normalize(recipes::all_numeric_predictors()) %>%
+    recipes::step_zv(recipes::all_predictors())
+
+  # Create workflow
+  wf <- workflows::workflow() %>%
+    workflows::add_recipe(recipe) %>%
+    workflows::add_model(model_spec$spec)
+
+  # Get tuning parameters from config
+  bench_cfg <- cfg$benchmarking
+  bayes_iter <- bench_cfg$bayes_iter %||% 25
+  n_grid <- bench_cfg$n_grid %||% 30
+  tuning_method <- bench_cfg$tuning_method %||% "bayes"
+  perf_metric <- bench_cfg$metric %||% "roc_auc"
+
+  # Bayesian optimization
+  log_message(sprintf("    Running %s optimization for %s...",
+                      ifelse(tuning_method == "bayes", "Bayesian", "grid"),
+                      model_spec$name))
+
+  bayes_results <- NULL
+
+  # Check if finetune is available for Bayesian optimization
+  if (tuning_method == "bayes" && requireNamespace("finetune", quietly = TRUE)) {
+    tryCatch({
+      bayes_results <- finetune::tune_bayes(
+        wf,
+        resamples = cv_folds$folds,
+        param_info = model_spec$params,
+        initial = 10,
+        iter = bayes_iter,
+        metrics = yardstick::metric_set(yardstick::roc_auc, yardstick::pr_auc),
+        control = finetune::control_bayes(
+          verbose = FALSE,
+          no_improve = 10,
+          save_pred = TRUE
+        )
+      )
+
+      best_params <- tune::select_best(bayes_results, metric = perf_metric)
+
+    }, error = function(e) {
+      log_warning(sprintf("    Bayesian optimization failed: %s. Falling back to grid search.", e$message))
+      bayes_results <- NULL
+    })
+  }
+
+  # Fallback to grid search if Bayesian fails or not requested
+  if (is.null(bayes_results)) {
+    grid <- dials::grid_latin_hypercube(model_spec$params, size = n_grid)
+
+    bayes_results <- tune::tune_grid(
+      wf,
+      resamples = cv_folds$folds,
+      grid = grid,
+      metrics = yardstick::metric_set(yardstick::roc_auc, yardstick::pr_auc),
+      control = tune::control_grid(verbose = FALSE, save_pred = TRUE)
+    )
+
+    best_params <- tune::select_best(bayes_results, metric = "roc_auc")
+  }
+
+  # Finalize workflow with best parameters
+  final_wf <- tune::finalize_workflow(wf, best_params)
+
+  # Fit final model on all data
+  final_fit <- parsnip::fit(final_wf, data = data %>% dplyr::select(dplyr::all_of(c(outcome, features))))
+
+  # Get CV predictions for evaluation
+  cv_predictions <- tune::collect_predictions(bayes_results) %>%
+    dplyr::filter(.config == best_params$.config[1])
+
+  list(
+    model_name = model_spec$name,
+    workflow = final_wf,
+    final_fit = final_fit,
+    tune_results = bayes_results,
+    best_params = best_params,
+    cv_predictions = cv_predictions,
+    recipe = recipe
+  )
+}
+
+
+#' Comprehensive evaluation of benchmarked model
+#'
+#' Generates evaluation metrics, PR curves, and variable importance.
+#'
+#' @param tuned_model Tuned model object
+#' @param data Prepared modeling data
+#' @param outcome Outcome variable name
+#' @param features Feature names
+#' @param cv_folds Cross-validation folds
+#' @param output_dir Output directory
+#' @return List with evaluation results and figures
+evaluate_benchmarked_model <- function(tuned_model, data, outcome, features, cv_folds, output_dir) {
+
+  results <- list(metrics = list(), figures = list())
+
+  cv_preds <- tuned_model$cv_predictions
+
+  # ===========================================================================
+  # 1. Performance Metrics
+  # ===========================================================================
+
+  # ROC-AUC
+  roc_obj <- pROC::roc(
+    response = cv_preds[[outcome]],
+    predictor = cv_preds$.pred_NonStable,
+    levels = c("Stable", "NonStable"),
+    direction = "<"
+  )
+
+  auc_val <- as.numeric(pROC::auc(roc_obj))
+  auc_ci <- pROC::ci.auc(roc_obj)
+
+  # PR-AUC
+  pr_auc <- yardstick::pr_auc_vec(
+    truth = cv_preds[[outcome]],
+    estimate = cv_preds$.pred_NonStable,
+    event_level = "second"
+  )
+
+  # Optimal threshold (Youden's J)
+  coords <- pROC::coords(roc_obj, "best", best.method = "youden")
+  optimal_threshold <- coords$threshold
+
+  # Classification metrics at optimal threshold
+  cv_preds <- cv_preds %>%
+    dplyr::mutate(
+      .pred_class_optimal = factor(
+        dplyr::if_else(.pred_NonStable >= optimal_threshold, "NonStable", "Stable"),
+        levels = c("Stable", "NonStable")
+      )
+    )
+
+  conf_mat <- yardstick::conf_mat(cv_preds, truth = !!rlang::sym(outcome), estimate = .pred_class_optimal)
+
+  results$metrics <- list(
+    auc = auc_val,
+    auc_ci_lower = auc_ci[1],
+    auc_ci_upper = auc_ci[3],
+    pr_auc = pr_auc,
+    sensitivity = coords$sensitivity,
+    specificity = coords$specificity,
+    optimal_threshold = optimal_threshold,
+    confusion_matrix = conf_mat
+  )
+
+  log_message(sprintf("    AUC: %.3f (95%% CI: %.3f - %.3f)",
+                      auc_val, auc_ci[1], auc_ci[3]))
+  log_message(sprintf("    PR-AUC: %.3f", pr_auc))
+
+  # ===========================================================================
+  # 2. Variable Importance
+  # ===========================================================================
+
+  log_message("    Calculating variable importance...")
+
+  tryCatch({
+    # Extract fitted model
+    fitted_model <- tuned_model$final_fit %>%
+      workflows::extract_fit_parsnip()
+
+    # Get VIP scores
+    vip_scores <- vip::vi(fitted_model)
+
+    results$variable_importance <- vip_scores
+
+    # Save VIP
+    write.csv(vip_scores, file.path(output_dir, "variable_importance.csv"), row.names = FALSE)
+
+    # Generate VIP plot
+    p_vip <- vip::vip(fitted_model, num_features = min(15, nrow(vip_scores))) +
+      ggplot2::labs(
+        title = sprintf("Variable Importance: %s", tuned_model$model_name),
+        subtitle = "Top predictive features"
+      ) +
+      theme_tcr()
+
+    path <- file.path(output_dir, "variable_importance_plot.pdf")
+    save_plot(path, p_vip, width = 10, height = 8)
+    results$figures$vip <- path
+
+  }, error = function(e) {
+    log_warning(sprintf("    Variable importance calculation failed: %s", e$message))
+  })
+
+  # ===========================================================================
+  # 3. ROC and PR Curve Plots
+  # ===========================================================================
+
+  # ROC Curve
+  roc_df <- data.frame(
+    sensitivity = roc_obj$sensitivities,
+    specificity = roc_obj$specificities,
+    threshold = roc_obj$thresholds
+  )
+
+  p_roc <- ggplot2::ggplot(roc_df, ggplot2::aes(x = 1 - specificity, y = sensitivity)) +
+    ggplot2::geom_line(color = "#2C3E50", linewidth = 1.2) +
+    ggplot2::geom_abline(intercept = 0, slope = 1, linetype = "dashed", color = "gray50") +
+    ggplot2::annotate("text", x = 0.7, y = 0.2,
+                      label = sprintf("AUC = %.3f\n(95%% CI: %.3f - %.3f)",
+                                      auc_val, auc_ci[1], auc_ci[3]),
+                      size = 5) +
+    ggplot2::labs(
+      title = sprintf("ROC Curve: %s", tuned_model$model_name),
+      subtitle = "Leave-One-Patient-Out Cross-Validation",
+      x = "1 - Specificity (False Positive Rate)",
+      y = "Sensitivity (True Positive Rate)"
+    ) +
+    theme_tcr() +
+    ggplot2::coord_equal()
+
+  path <- file.path(output_dir, "roc_curve_benchmarked.pdf")
+  save_plot(path, p_roc, width = 8, height = 8)
+  results$figures$roc <- path
+
+  # PR Curve
+  pr_df <- cv_preds %>%
+    dplyr::arrange(dplyr::desc(.pred_NonStable)) %>%
+    dplyr::mutate(
+      tp = cumsum(!!rlang::sym(outcome) == "NonStable"),
+      fp = cumsum(!!rlang::sym(outcome) == "Stable"),
+      precision = tp / (tp + fp),
+      recall = tp / sum(!!rlang::sym(outcome) == "NonStable")
+    )
+
+  p_pr <- ggplot2::ggplot(pr_df, ggplot2::aes(x = recall, y = precision)) +
+    ggplot2::geom_line(color = "#E74C3C", linewidth = 1.2) +
+    ggplot2::annotate("text", x = 0.7, y = 0.2,
+                      label = sprintf("PR-AUC = %.3f", pr_auc),
+                      size = 5) +
+    ggplot2::labs(
+      title = sprintf("Precision-Recall Curve: %s", tuned_model$model_name),
+      subtitle = "Leave-One-Patient-Out Cross-Validation",
+      x = "Recall (Sensitivity)",
+      y = "Precision"
+    ) +
+    theme_tcr()
+
+  path <- file.path(output_dir, "pr_curve_benchmarked.pdf")
+  save_plot(path, p_pr, width = 8, height = 8)
+  results$figures$pr <- path
+
+  # ===========================================================================
+  # 4. Predictions for Alluvial Plot
+  # ===========================================================================
+
+  # Create predictions dataframe for alluvial visualization
+  results$predictions_df <- cv_preds %>%
+    dplyr::mutate(
+      actual = as.character(!!rlang::sym(outcome)),
+      predicted = as.character(.pred_class_optimal),
+      predicted_prob = .pred_NonStable
+    ) %>%
+    dplyr::select(.row, actual, predicted, predicted_prob)
+
+  # Add sample information
+  results$predictions_df <- results$predictions_df %>%
+    dplyr::left_join(
+      data %>%
+        dplyr::mutate(.row = dplyr::row_number()) %>%
+        dplyr::select(.row, sample_id),
+      by = ".row"
+    )
+
+  # Save predictions
+  write.csv(results$predictions_df, file.path(output_dir, "cv_predictions_benchmarked.csv"), row.names = FALSE)
+
+  results$roc_data <- roc_df
+  results$pr_data <- pr_df
+
+  results
+}
+
+
+#' Evaluate HLA feature contribution to model
+#'
+#' Tests whether adding HLA features improves model performance using
+#' DeLong test for comparing ROC curves.
+#'
+#' @param cfg Configuration list
+#' @param unified_df Unified metrics dataframe
+#' @param hla_results HLA analysis results
+#' @param benchmark_results Benchmarking results without HLA
+#' @return List with comparison results
+#' @export
+evaluate_hla_contribution <- function(cfg, unified_df, hla_results, benchmark_results) {
+
+  log_message("Evaluating HLA feature contribution...")
+
+  # Prepare data with HLA features
+  model_data_with_hla <- prepare_benchmarking_data(unified_df, hla_results, cfg)
+
+  # Prepare data without HLA features
+  model_data_no_hla <- prepare_benchmarking_data(unified_df, NULL, cfg)
+
+  # Identify HLA-specific features
+  hla_features <- setdiff(model_data_with_hla$features, model_data_no_hla$features)
+
+  if (length(hla_features) == 0) {
+    log_message("  No HLA-specific features available for comparison")
+    return(list(
+      status = "no_hla_features",
+      hla_features = character(0)
+    ))
+  }
+
+  log_message(sprintf("  HLA features: %s", paste(hla_features, collapse = ", ")))
+
+  # Get best model specification (use cfg for consistent parameters)
+  model_specs <- define_model_specifications(cfg)
+  best_model_name <- benchmark_results$best_model$model_name
+
+  # Determine which spec to use (convert display name back to key)
+  spec_key <- names(model_specs)[sapply(model_specs, function(x) x$name == best_model_name)]
+  if (length(spec_key) == 0) spec_key <- "elastic_net"  # Default
+
+  # Create CV folds
+  cv_folds <- create_lopo_folds(model_data_with_hla$data, model_data_with_hla$group_var)
+
+  # Fit model WITH HLA features
+  log_message("  Fitting model with HLA features...")
+
+  recipe_with <- recipes::recipe(
+    formula = as.formula(paste(model_data_with_hla$outcome, "~ .")),
+    data = model_data_with_hla$data %>%
+      dplyr::select(dplyr::all_of(c(model_data_with_hla$outcome, model_data_with_hla$features)))
+  ) %>%
+    recipes::step_normalize(recipes::all_numeric_predictors()) %>%
+    recipes::step_zv(recipes::all_predictors())
+
+  wf_with <- workflows::workflow() %>%
+    workflows::add_recipe(recipe_with) %>%
+    workflows::add_model(model_specs[[spec_key]]$spec)
+
+  # Quick tune
+  grid <- dials::grid_latin_hypercube(model_specs[[spec_key]]$params, size = 15)
+
+  results_with <- tune::tune_grid(
+    wf_with,
+    resamples = cv_folds$folds,
+    grid = grid,
+    metrics = yardstick::metric_set(yardstick::roc_auc),
+    control = tune::control_grid(verbose = FALSE)
+  )
+
+  auc_with <- tune::show_best(results_with, metric = "roc_auc", n = 1)$mean
+
+  # Fit model WITHOUT HLA features
+  log_message("  Fitting model without HLA features...")
+
+  features_no_hla <- setdiff(model_data_with_hla$features, hla_features)
+
+  recipe_without <- recipes::recipe(
+    formula = as.formula(paste(model_data_no_hla$outcome, "~ .")),
+    data = model_data_with_hla$data %>%
+      dplyr::select(dplyr::all_of(c(model_data_no_hla$outcome, features_no_hla)))
+  ) %>%
+    recipes::step_normalize(recipes::all_numeric_predictors()) %>%
+    recipes::step_zv(recipes::all_predictors())
+
+  wf_without <- workflows::workflow() %>%
+    workflows::add_recipe(recipe_without) %>%
+    workflows::add_model(model_specs[[spec_key]]$spec)
+
+  results_without <- tune::tune_grid(
+    wf_without,
+    resamples = cv_folds$folds,
+    grid = grid,
+    metrics = yardstick::metric_set(yardstick::roc_auc),
+    control = tune::control_grid(verbose = FALSE)
+  )
+
+  auc_without <- tune::show_best(results_without, metric = "roc_auc", n = 1)$mean
+
+  # Compare using DeLong test
+  delong_p <- NA
+  tryCatch({
+    cv_preds_with <- tune::collect_predictions(results_with)
+    cv_preds_without <- tune::collect_predictions(results_without)
+
+    roc_with <- pROC::roc(cv_preds_with[[model_data_with_hla$outcome]],
+                          cv_preds_with$.pred_NonStable,
+                          levels = c("Stable", "NonStable"), direction = "<")
+    roc_without <- pROC::roc(cv_preds_without[[model_data_no_hla$outcome]],
+                              cv_preds_without$.pred_NonStable,
+                              levels = c("Stable", "NonStable"), direction = "<")
+
+    delong_test <- pROC::roc.test(roc_with, roc_without, method = "delong")
+    delong_p <- delong_test$p.value
+
+  }, error = function(e) {
+    log_warning(sprintf("  DeLong test failed: %s", e$message))
+  })
+
+  # Summary
+  log_message(sprintf("  AUC with HLA: %.3f", auc_with))
+  log_message(sprintf("  AUC without HLA: %.3f", auc_without))
+  log_message(sprintf("  Improvement: %.3f", auc_with - auc_without))
+  if (!is.na(delong_p)) {
+    log_message(sprintf("  DeLong test p-value: %.4f", delong_p))
+  }
+
+  list(
+    status = "completed",
+    hla_features = hla_features,
+    auc_with_hla = auc_with,
+    auc_without_hla = auc_without,
+    auc_improvement = auc_with - auc_without,
+    delong_p_value = delong_p,
+    significant = !is.na(delong_p) && delong_p < 0.05
+  )
 }
