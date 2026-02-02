@@ -1916,3 +1916,665 @@ generate_residualization_diagnostics <- function(
   results
 }
 
+
+# ==============================================================================
+# 12. CACHED NULL MODEL COMPUTATION WITH PARALLEL PROCESSING
+# ==============================================================================
+
+#' Compute null model Z-scores with caching and optional parallel processing
+#'
+#' This function improves on add_null_model_zscores by:
+#' 1. Caching null model results per network to disk (avoids re-computation)
+#' 2. Supporting parallel processing via future/furrr
+#' 3. Providing progress tracking and resumability
+#' 4. Adaptive handling of large networks (reduced metrics, subsampling)
+#'
+#' For large networks (> large_network_threshold):
+#' - Uses subsampling to create representative smaller networks
+#' - Skips expensive O(V^2) metrics like mean_path_length
+#' - Uses fewer simulations for stability
+#'
+#' @param unified_df Unified metrics dataframe
+#' @param cfg Configuration list
+#' @param network_dir Directory containing network RDS files
+#' @param cache_dir Directory to cache null model results
+#' @param n_sim Number of simulations per network (default 30, sufficient for stable Z-scores)
+#' @param null_model Null model type ("erdos_renyi" or "degree_preserving")
+#' @param parallel Use parallel processing (requires future/furrr packages)
+#' @param n_workers Number of parallel workers (defaults to availableCores() - 1)
+#' @param large_network_threshold Networks above this use adaptive strategy (default 5000)
+#' @param subsample_target_nodes Target node count when subsampling large networks (default 5000)
+#' @param seed Random seed for reproducibility
+#' @return Updated dataframe with Z-score columns
+#' @export
+add_null_model_zscores_cached <- function(
+    unified_df,
+    cfg,
+    network_dir = NULL,
+    cache_dir = NULL,
+    n_sim = 30,
+    null_model = "erdos_renyi",
+    parallel = FALSE,
+    n_workers = NULL,
+    large_network_threshold = 5000,
+    subsample_target_nodes = 5000,
+    seed = 42
+) {
+
+  if (is.null(network_dir)) {
+    network_dir <- file.path(cfg$paths$processed_dir, "Networks")
+  }
+
+  if (is.null(cache_dir)) {
+    cache_dir <- file.path(cfg$paths$processed_dir, "NullModelCache")
+  }
+  dir.create(cache_dir, recursive = TRUE, showWarnings = FALSE)
+
+  log_message("Computing null model Z-scores (with caching)...")
+  log_message(sprintf("  Null model: %s, n_sim: %d", null_model, n_sim))
+  log_message(sprintf("  Large network threshold: %d nodes", large_network_threshold))
+  log_message(sprintf("  Subsample target for large networks: %d nodes", subsample_target_nodes))
+  log_message(sprintf("  Cache directory: %s", cache_dir))
+
+  # Full metrics for small/medium networks
+  z_metrics_full <- c("modularity", "transitivity", "mean_path_length",
+                      "mean_local_clustering", "n_communities", "giant_comp_frac")
+
+  # Fast metrics for large networks (skip O(V^2) mean_path_length)
+  z_metrics_fast <- c("modularity", "transitivity", "mean_local_clustering",
+                      "n_communities", "giant_comp_frac")
+
+  # Initialize all Z-score columns
+  all_metrics <- unique(c(z_metrics_full, z_metrics_fast))
+
+  # Initialize Z-score columns for all possible metrics
+  for (m in all_metrics) {
+    unified_df[[paste0("z_", m)]] <- NA_real_
+    unified_df[[paste0("p_", m)]] <- NA_real_
+  }
+
+  # Get unique networks to process
+  unique_networks <- unified_df %>%
+    dplyr::distinct(sample_id, timepoint, tissue) %>%
+    dplyr::mutate(
+      net_file = sprintf("%s_tp%02d_%s_Network.rds", sample_id, timepoint, tissue),
+      cache_file = sprintf("%s_tp%02d_%s_NullModel.rds", sample_id, timepoint, tissue)
+    )
+
+  n_networks <- nrow(unique_networks)
+  log_message(sprintf("  Processing %d unique networks", n_networks))
+
+  # Check which are already cached
+  cached_count <- sum(file.exists(file.path(cache_dir, unique_networks$cache_file)))
+  log_message(sprintf("  Already cached: %d/%d", cached_count, n_networks))
+
+  # Set up parallel processing if requested
+  if (parallel) {
+    if (!requireNamespace("future", quietly = TRUE) ||
+        !requireNamespace("furrr", quietly = TRUE)) {
+      log_warning("Parallel processing requires 'future' and 'furrr' packages. Falling back to sequential.")
+      parallel <- FALSE
+    } else {
+      if (is.null(n_workers)) {
+        n_workers <- max(1, future::availableCores() - 1)
+      }
+      log_message(sprintf("  Using parallel processing with %d workers", n_workers))
+
+      # Use multicore on macOS/Linux (better for M1/M2 Macs), multisession on Windows
+      if (.Platform$OS.type == "unix") {
+        # macOS (including M1/M2) and Linux - use forked processes
+        future::plan(future::multicore, workers = n_workers)
+        log_message("  Backend: multicore (forked processes - optimal for macOS/Apple Silicon)")
+      } else {
+        # Windows - use socket-based sessions
+        future::plan(future::multisession, workers = n_workers)
+        log_message("  Backend: multisession (socket-based)")
+      }
+    }
+  }
+
+  # Function to compute or load cached null model for single network
+  compute_single_network <- function(row_idx, seed_base) {
+    row <- unique_networks[row_idx, ]
+    net_path <- file.path(network_dir, row$net_file)
+    cache_path <- file.path(cache_dir, row$cache_file)
+
+    # Check cache first
+    if (file.exists(cache_path)) {
+      return(tryCatch(readRDS(cache_path), error = function(e) NULL))
+    }
+
+    # Load network
+    if (!file.exists(net_path)) return(NULL)
+
+    network_obj <- tryCatch(readRDS(net_path), error = function(e) NULL)
+    if (is.null(network_obj)) return(NULL)
+
+    # Build igraph
+    g <- tryCatch({
+      igraph::graph_from_data_frame(network_obj$edges, directed = FALSE)
+    }, error = function(e) NULL)
+
+    if (is.null(g)) return(NULL)
+
+    n_nodes_original <- igraph::vcount(g)
+
+    # Skip if too small
+    if (n_nodes_original < 10) {
+      result <- list(
+        status = "network_too_small",
+        n_nodes = n_nodes_original,
+        sample_id = row$sample_id,
+        timepoint = row$timepoint,
+        tissue = row$tissue
+      )
+      saveRDS(result, cache_path)
+      return(result)
+    }
+
+    # Determine strategy based on network size
+    is_large_network <- n_nodes_original > large_network_threshold
+
+    if (is_large_network) {
+      # ADAPTIVE STRATEGY FOR LARGE NETWORKS
+      # 1. Subsample to create representative smaller network
+      # 2. Use fast metrics only (skip mean_path_length)
+
+      set.seed(seed_base + row_idx)
+
+      # Subsample nodes (stratified by degree to preserve structure)
+      degrees <- igraph::degree(g)
+      n_sample <- min(subsample_target_nodes, n_nodes_original)
+
+      # Stratified sampling: proportionally sample from degree bins
+      degree_bins <- cut(degrees, breaks = quantile(degrees, probs = seq(0, 1, 0.2)),
+                         include.lowest = TRUE, labels = FALSE)
+
+      sampled_nodes <- unlist(lapply(1:5, function(bin) {
+        bin_nodes <- which(degree_bins == bin)
+        n_from_bin <- ceiling(n_sample * length(bin_nodes) / n_nodes_original)
+        if (length(bin_nodes) > 0 && n_from_bin > 0) {
+          sample(bin_nodes, min(n_from_bin, length(bin_nodes)))
+        } else {
+          integer(0)
+        }
+      }))
+
+      # Ensure we have enough nodes
+      if (length(sampled_nodes) < 100) {
+        sampled_nodes <- sample(seq_len(n_nodes_original), min(n_sample, n_nodes_original))
+      }
+
+      # Create subgraph
+      g_sub <- igraph::induced_subgraph(g, sampled_nodes)
+
+      # Use fast metrics for large networks
+      z_results <- calculate_comprehensive_null_zscores(
+        g_sub,
+        n_sim = n_sim,
+        null_model = null_model,
+        metrics = z_metrics_fast,
+        seed = seed_base + row_idx
+      )
+
+      z_results$strategy <- "subsampled"
+      z_results$n_nodes_subsampled <- igraph::vcount(g_sub)
+      z_results$subsample_fraction <- igraph::vcount(g_sub) / n_nodes_original
+
+    } else {
+      # STANDARD STRATEGY FOR SMALL/MEDIUM NETWORKS
+      # Use full metrics including mean_path_length
+
+      z_results <- calculate_comprehensive_null_zscores(
+        g,
+        n_sim = n_sim,
+        null_model = null_model,
+        metrics = z_metrics_full,
+        seed = seed_base + row_idx
+      )
+
+      z_results$strategy <- "full"
+    }
+
+    # Add metadata
+    z_results$sample_id <- row$sample_id
+    z_results$timepoint <- row$timepoint
+    z_results$tissue <- row$tissue
+    z_results$n_nodes <- n_nodes_original
+
+    # Cache results
+    saveRDS(z_results, cache_path)
+
+    z_results
+  }
+
+  # Process networks (parallel or sequential)
+  if (parallel) {
+    # Use furrr for parallel processing with progress
+    results_list <- furrr::future_map(
+      seq_len(n_networks),
+      function(i) compute_single_network(i, seed),
+      .progress = TRUE,
+      .options = furrr::furrr_options(seed = TRUE)
+    )
+  } else {
+    # Sequential with progress
+    results_list <- vector("list", n_networks)
+    pb_interval <- max(1, floor(n_networks / 20))
+
+    for (i in seq_len(n_networks)) {
+      results_list[[i]] <- compute_single_network(i, seed)
+
+      if (i %% pb_interval == 0) {
+        log_message(sprintf("    Processed %d/%d networks (%.0f%%)",
+                            i, n_networks, 100 * i / n_networks))
+      }
+    }
+  }
+
+  # Reset parallel plan if used
+  if (parallel) {
+    future::plan(future::sequential)
+  }
+
+  # Summarize processing
+  statuses <- sapply(results_list, function(x) x$status %||% "error")
+  strategies <- sapply(results_list, function(x) x$strategy %||% NA_character_)
+
+  log_message(sprintf("  Status summary:"))
+  log_message(sprintf("    Completed: %d", sum(statuses == "completed")))
+  log_message(sprintf("      - Full metrics (small/medium networks): %d",
+                      sum(statuses == "completed" & strategies == "full", na.rm = TRUE)))
+  log_message(sprintf("      - Subsampled (large networks): %d",
+                      sum(statuses == "completed" & strategies == "subsampled", na.rm = TRUE)))
+  log_message(sprintf("    Too small (<10 nodes): %d", sum(statuses == "network_too_small")))
+  log_message(sprintf("    Errors: %d", sum(statuses == "error" | is.na(statuses))))
+
+  # Merge results back into unified_df
+  for (result in results_list) {
+    if (is.null(result) || result$status != "completed") next
+
+    mask <- unified_df$sample_id == result$sample_id &
+      unified_df$timepoint == result$timepoint &
+      unified_df$tissue == result$tissue
+
+    # Use all_metrics to cover both full and fast metric sets
+    for (m in all_metrics) {
+      z_col <- paste0("z_", m)
+      p_col <- paste0("p_", m)
+
+      if (z_col %in% names(result$z_scores)) {
+        unified_df[[z_col]][mask] <- result$z_scores[[z_col]]
+      }
+      if (p_col %in% names(result$p_values)) {
+        unified_df[[p_col]][mask] <- result$p_values[[p_col]]
+      }
+    }
+  }
+
+  log_message("  Z-score computation complete")
+
+  unified_df
+}
+
+
+#' Clear null model cache
+#'
+#' Removes all cached null model results
+#'
+#' @param cfg Configuration list
+#' @param cache_dir Directory containing cache (defaults to config setting)
+#' @return Invisible NULL
+#' @export
+clear_null_model_cache <- function(cfg = NULL, cache_dir = NULL) {
+  if (is.null(cache_dir) && !is.null(cfg)) {
+    cache_dir <- file.path(cfg$paths$processed_dir, "NullModelCache")
+  }
+
+  if (!is.null(cache_dir) && dir.exists(cache_dir)) {
+    files <- list.files(cache_dir, pattern = "_NullModel\\.rds$", full.names = TRUE)
+    if (length(files) > 0) {
+      file.remove(files)
+      log_message(sprintf("Cleared %d cached null model files", length(files)))
+    }
+  }
+
+  invisible(NULL)
+}
+
+
+#' Get null model cache status
+#'
+#' Reports on the current state of null model caching
+#'
+#' @param cfg Configuration list
+#' @param cache_dir Directory containing cache
+#' @return Data frame with cache status
+#' @export
+get_null_model_cache_status <- function(cfg = NULL, cache_dir = NULL) {
+  if (is.null(cache_dir) && !is.null(cfg)) {
+    cache_dir <- file.path(cfg$paths$processed_dir, "NullModelCache")
+  }
+
+
+  if (!dir.exists(cache_dir)) {
+    return(tibble::tibble(
+      n_cached = 0,
+      total_size_mb = 0,
+      statuses = list()
+    ))
+  }
+
+  files <- list.files(cache_dir, pattern = "_NullModel\\.rds$", full.names = TRUE)
+
+  if (length(files) == 0) {
+    return(tibble::tibble(
+      n_cached = 0,
+      total_size_mb = 0,
+      statuses = list()
+    ))
+  }
+
+  # Summarize cached results
+  statuses <- sapply(files, function(f) {
+    tryCatch({
+      res <- readRDS(f)
+      res$status %||% "unknown"
+    }, error = function(e) "corrupt")
+  })
+
+  tibble::tibble(
+    n_cached = length(files),
+    total_size_mb = sum(file.size(files)) / 1e6,
+    status_completed = sum(statuses == "completed"),
+    status_too_small = sum(statuses == "network_too_small"),
+    status_too_large = sum(statuses == "network_too_large"),
+    status_other = sum(!statuses %in% c("completed", "network_too_small", "network_too_large"))
+  )
+}
+
+
+# ==============================================================================
+# 13. COMPREHENSIVE RESIDUAL METRICS VISUALIZATION
+# ==============================================================================
+
+#' Generate comprehensive residual effectiveness visualization
+#'
+#' Creates a multi-panel figure showing all metrics being residualized
+#' with before/after comparisons and effectiveness assessment
+#'
+#' @param df Data frame with raw and residualized metrics
+#' @param output_dir Output directory for figures
+#' @param metrics Vector of metric names (will look for both raw and _resid versions)
+#' @param cfg Configuration list (optional)
+#' @return List with figure paths and summary statistics
+#' @export
+visualize_all_residual_metrics <- function(
+    df,
+    output_dir = NULL,
+    metrics = NULL,
+    cfg = NULL
+) {
+
+  log_message("Generating comprehensive residual metrics visualization...")
+
+  if (is.null(output_dir)) {
+    output_dir <- file.path(cfg$paths$summary_dir, "SizeNormalization")
+  }
+  dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
+
+  # Auto-detect metrics with residualized versions
+  if (is.null(metrics)) {
+    resid_cols <- grep("_resid$", colnames(df), value = TRUE)
+    metrics <- gsub("_resid$", "", resid_cols)
+  }
+
+  # Filter to metrics that exist in both raw and residualized form
+  available_metrics <- metrics[metrics %in% colnames(df) &
+                                 paste0(metrics, "_resid") %in% colnames(df)]
+
+  if (length(available_metrics) == 0) {
+    log_warning("No residualized metrics found for visualization")
+    return(list(figures = list(), summary = NULL))
+  }
+
+  log_message(sprintf("  Found %d metrics with residualized versions", length(available_metrics)))
+
+  # Ensure log_n_nodes exists
+  if (!"log_n_nodes" %in% colnames(df)) {
+    if ("n_nodes" %in% colnames(df)) {
+      df$log_n_nodes <- log10(df$n_nodes + 1)
+    } else {
+      log_warning("No size column available")
+      return(list(figures = list(), summary = NULL))
+    }
+  }
+
+  results <- list(figures = list(), summary = NULL)
+
+  # ===========================================================================
+  # SUMMARY STATISTICS
+  # ===========================================================================
+
+  summary_stats <- purrr::map_dfr(available_metrics, function(metric) {
+    resid_col <- paste0(metric, "_resid")
+
+    cor_before <- cor(df[[metric]], df$log_n_nodes, use = "complete.obs")
+    cor_after <- cor(df[[resid_col]], df$log_n_nodes, use = "complete.obs")
+
+    model <- lm(as.formula(paste(metric, "~ log_n_nodes")), data = df, na.action = na.exclude)
+
+    tibble::tibble(
+      metric = metric,
+      r_raw = cor_before,
+      r_residualized = cor_after,
+      r2_explained_by_size = summary(model)$r.squared,
+      pct_variance_size = summary(model)$r.squared * 100,
+      correction_effective = abs(cor_after) < 0.1,
+      cor_reduction_pct = (1 - abs(cor_after) / abs(cor_before)) * 100
+    )
+  })
+
+  results$summary <- summary_stats
+
+  write.csv(summary_stats,
+            file.path(output_dir, "all_residual_metrics_summary.csv"),
+            row.names = FALSE)
+
+  # ===========================================================================
+  # FIGURE 1: Correlation Reduction Bar Chart
+  # ===========================================================================
+
+  tryCatch({
+    plot_data <- summary_stats %>%
+      dplyr::select(metric, r_raw, r_residualized) %>%
+      tidyr::pivot_longer(cols = c(r_raw, r_residualized),
+                          names_to = "type", values_to = "correlation") %>%
+      dplyr::mutate(
+        type = factor(type, levels = c("r_raw", "r_residualized"),
+                      labels = c("Original", "Residualized")),
+        metric = factor(metric, levels = summary_stats$metric[order(abs(summary_stats$r_raw), decreasing = TRUE)])
+      )
+
+    p_correlation_bars <- ggplot2::ggplot(plot_data,
+                                           ggplot2::aes(x = metric, y = correlation, fill = type)) +
+      ggplot2::geom_bar(stat = "identity", position = "dodge", alpha = 0.8) +
+      ggplot2::geom_hline(yintercept = c(-0.1, 0.1), linetype = "dashed", color = "gray50") +
+      ggplot2::scale_fill_manual(values = c("Original" = "#E74C3C", "Residualized" = "#27AE60"),
+                                  name = "Metric Type") +
+      ggplot2::coord_flip() +
+      ggplot2::labs(
+        title = "Correlation with Network Size: Before vs After Residualization",
+        subtitle = "Dashed lines show ±0.1 threshold for effective correction",
+        x = "Metric",
+        y = "Correlation with log10(n_nodes)"
+      ) +
+      theme_tcr() +
+      ggplot2::theme(legend.position = "bottom")
+
+    path <- file.path(output_dir, "residual_correlation_comparison.pdf")
+    save_plot(path, p_correlation_bars, width = 10, height = max(6, 0.4 * length(available_metrics)))
+    results$figures$correlation_bars <- path
+
+  }, error = function(e) {
+    log_warning(sprintf("Could not generate correlation bar chart: %s", e$message))
+  })
+
+  # ===========================================================================
+  # FIGURE 2: Scatter Plot Grid (Before/After for All Metrics)
+  # ===========================================================================
+
+  tryCatch({
+    # Prepare long-format data for all metrics
+    scatter_data <- purrr::map_dfr(available_metrics, function(metric) {
+      resid_col <- paste0(metric, "_resid")
+
+      df %>%
+        dplyr::select(log_n_nodes, raw = !!rlang::sym(metric), residualized = !!rlang::sym(resid_col)) %>%
+        dplyr::mutate(metric = metric) %>%
+        tidyr::pivot_longer(cols = c(raw, residualized),
+                            names_to = "type", values_to = "value") %>%
+        dplyr::mutate(type = factor(type, levels = c("raw", "residualized"),
+                                    labels = c("Original", "Residualized")))
+    })
+
+    # Calculate optimal number of rows/columns
+    n_metrics <- length(available_metrics)
+    n_cols <- min(4, n_metrics)
+    n_rows <- ceiling(n_metrics / n_cols)
+
+    p_scatter_grid <- ggplot2::ggplot(scatter_data,
+                                       ggplot2::aes(x = log_n_nodes, y = value, color = type)) +
+      ggplot2::geom_point(alpha = 0.2, size = 0.5) +
+      ggplot2::geom_smooth(method = "lm", se = FALSE, linewidth = 1) +
+      ggplot2::facet_wrap(~ metric, scales = "free_y", ncol = n_cols) +
+      ggplot2::scale_color_manual(values = c("Original" = "#E74C3C", "Residualized" = "#27AE60"),
+                                   name = "Metric Type") +
+      ggplot2::labs(
+        title = "Size Normalization Effect Across All Metrics",
+        subtitle = "Original metrics (red) show size dependence; Residualized (green) should be flat",
+        x = "log10(Number of Nodes)",
+        y = "Metric Value"
+      ) +
+      theme_tcr() +
+      ggplot2::theme(
+        legend.position = "bottom",
+        strip.text = ggplot2::element_text(size = 8)
+      )
+
+    path <- file.path(output_dir, "residual_scatter_grid.pdf")
+    save_plot(path, p_scatter_grid, width = 12, height = max(8, n_rows * 2.5))
+    results$figures$scatter_grid <- path
+
+  }, error = function(e) {
+    log_warning(sprintf("Could not generate scatter grid: %s", e$message))
+  })
+
+  # ===========================================================================
+  # FIGURE 3: Effectiveness Summary Heatmap
+  # ===========================================================================
+
+  tryCatch({
+    heatmap_data <- summary_stats %>%
+      dplyr::select(metric, pct_variance_size, cor_reduction_pct, correction_effective) %>%
+      dplyr::mutate(
+        effectiveness_score = dplyr::case_when(
+          correction_effective & pct_variance_size > 25 ~ "Effective (needed)",
+          correction_effective & pct_variance_size <= 25 ~ "Effective (minor effect)",
+          !correction_effective & pct_variance_size > 25 ~ "Needs attention",
+          TRUE ~ "Low impact"
+        ),
+        metric = factor(metric, levels = metric[order(pct_variance_size, decreasing = TRUE)])
+      )
+
+    p_effectiveness <- ggplot2::ggplot(heatmap_data,
+                                        ggplot2::aes(x = 1, y = metric, fill = effectiveness_score)) +
+      ggplot2::geom_tile(color = "white", linewidth = 0.5) +
+      ggplot2::geom_text(ggplot2::aes(label = sprintf("%.1f%%\nvar", pct_variance_size)),
+                          size = 3) +
+      ggplot2::scale_fill_manual(
+        values = c(
+          "Effective (needed)" = "#27AE60",
+          "Effective (minor effect)" = "#85C1E9",
+          "Needs attention" = "#E74C3C",
+          "Low impact" = "#D5D8DC"
+        ),
+        name = "Correction Status"
+      ) +
+      ggplot2::labs(
+        title = "Residualization Effectiveness Summary",
+        subtitle = "% variance explained by size shown in each cell",
+        x = "",
+        y = "Metric"
+      ) +
+      theme_tcr() +
+      ggplot2::theme(
+        axis.text.x = ggplot2::element_blank(),
+        axis.ticks.x = ggplot2::element_blank(),
+        legend.position = "bottom"
+      )
+
+    path <- file.path(output_dir, "residual_effectiveness_heatmap.pdf")
+    save_plot(path, p_effectiveness, width = 6, height = max(5, 0.3 * length(available_metrics)))
+    results$figures$effectiveness <- path
+
+  }, error = function(e) {
+    log_warning(sprintf("Could not generate effectiveness heatmap: %s", e$message))
+  })
+
+  # ===========================================================================
+  # FIGURE 4: Variance Explained by Size (Detailed)
+  # ===========================================================================
+
+  tryCatch({
+    variance_data <- summary_stats %>%
+      dplyr::mutate(
+        metric = factor(metric, levels = metric[order(pct_variance_size)]),
+        fill_color = dplyr::case_when(
+          pct_variance_size > 50 ~ "Critical (>50%)",
+          pct_variance_size > 25 ~ "High (25-50%)",
+          pct_variance_size > 10 ~ "Moderate (10-25%)",
+          TRUE ~ "Low (<10%)"
+        ),
+        fill_color = factor(fill_color,
+                             levels = c("Low (<10%)", "Moderate (10-25%)",
+                                        "High (25-50%)", "Critical (>50%)"))
+      )
+
+    p_variance <- ggplot2::ggplot(variance_data,
+                                   ggplot2::aes(x = metric, y = pct_variance_size, fill = fill_color)) +
+      ggplot2::geom_bar(stat = "identity", alpha = 0.85) +
+      ggplot2::geom_hline(yintercept = c(10, 25, 50), linetype = "dashed", color = "gray40", alpha = 0.7) +
+      ggplot2::scale_fill_manual(
+        values = c(
+          "Low (<10%)" = "#27AE60",
+          "Moderate (10-25%)" = "#F1C40F",
+          "High (25-50%)" = "#E67E22",
+          "Critical (>50%)" = "#E74C3C"
+        ),
+        name = "Size Dependence"
+      ) +
+      ggplot2::coord_flip() +
+      ggplot2::labs(
+        title = "Variance Explained by Network Size",
+        subtitle = "Higher values indicate stronger size confounding requiring correction",
+        x = "Metric",
+        y = "% Variance Explained by log(n_nodes)"
+      ) +
+      theme_tcr() +
+      ggplot2::theme(legend.position = "bottom")
+
+    path <- file.path(output_dir, "variance_explained_by_size.pdf")
+    save_plot(path, p_variance, width = 9, height = max(6, 0.4 * length(available_metrics)))
+    results$figures$variance <- path
+
+  }, error = function(e) {
+    log_warning(sprintf("Could not generate variance plot: %s", e$message))
+  })
+
+  log_message("  Residual visualization complete")
+  log_message(sprintf("  Generated %d figures in: %s", length(results$figures), output_dir))
+
+  results
+}
+

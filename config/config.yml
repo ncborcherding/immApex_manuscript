@@ -214,14 +214,55 @@ size_normalization:
   n_size_bins: 5
 
   # Metrics to normalize for size (using residualization)
+  # Include all metrics that could be confounded by network size
   metrics_to_normalize:
-    - modularity
+    # Basic structure metrics
+    - density
     - mean_degree
-    - global_clustering
+    - sd_degree
+    - modularity
     - n_communities
+    - n_components
     - giant_comp_frac
-    - betweenness_mean
+
+    # Clustering metrics
+    - global_clust_coef
+    - mean_local_clust
+    - mean_local_clust_weighted
+
+    # Centrality metrics
+    - mean_betweenness
+    - max_betweenness
+    - betweenness_centralization
+    - global_efficiency
+
+    # K-core metrics
+    - max_kcore
+    - mean_kcore
+    - frac_in_max_core
+
+    # Path metrics
+    - avg_path_length
+    - diameter
+
+    # Degree distribution metrics
+    - degree_variance
+    - degree_cv
     - degree_entropy
+
+    # Strength metrics (if using weighted networks)
+    - mean_strength
+    - sd_strength
+    - mean_edge_weight
+    - strength_variance
+    - strength_cv
+
+    # DRTC metrics (may scale with network size)
+    - CD8_DRTC_fraction
+    - CD8_DRTC_connectivity
+    - CD4_DRTC_fraction
+    - CD4_DRTC_connectivity
+    - assortativity_drtc
 
   # Generate diagnostic plots to verify corrections are working
   generate_diagnostics: TRUE
@@ -236,14 +277,17 @@ null_model:
   enabled: TRUE
 
   # Number of random networks to generate per observed network
-  n_simulations: 100
+  # 30 simulations is sufficient for stable Z-scores (SD stabilizes quickly)
+  # Increase to 100 for publication-quality if time permits
+  n_simulations: 30
 
   # Null model type:
   #   - "erdos_renyi": Random network with same N and E (G(n,m))
   #   - "degree_preserving": Random network with same degree sequence
   null_model_type: "erdos_renyi"
 
-  # Metrics to compute Z-scores for
+  # Metrics to compute Z-scores for (small/medium networks get all metrics)
+  # Large networks skip mean_path_length (O(V^2) complexity)
   metrics:
     - modularity
     - transitivity
@@ -254,6 +298,23 @@ null_model:
 
   # Minimum network size for Z-score computation
   min_nodes: 10
+
+  # Large network threshold - networks above this use adaptive strategy:
+  # 1. Degree-stratified subsampling to create representative smaller network
+  # 2. Skip expensive O(V^2) metrics (mean_path_length)
+  # This ensures ALL networks get null model comparisons, including large PBMCs
+  large_network_threshold: 5000
+
+  # Target node count when subsampling large networks
+  # Larger = more accurate but slower; 5000 is a good balance
+  subsample_target_nodes: 5000
+
+  # Enable parallel processing (recommended for M1/M2 Macs)
+  # Uses multicore (forked processes) on macOS - optimal for Apple Silicon
+  parallel: TRUE
+
+  # Number of parallel workers (NULL = auto-detect, leaving 1 core free)
+  n_workers: NULL
 
 # ------------------------------------------------------------------------------
 # ADVANCED METRICS

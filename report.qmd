@@ -1,0 +1,248 @@
+---
+title: "Untitled"
+format: html
+editor: visual
+---
+
+## 
+
+```{r}
+library(igraph)
+library(stringdist)
+library(ggraph)
+library(tidyverse)
+```
+
+```{r}
+
+
+# 1. Helper Function to generate synthetic clusters
+make_cluster_data <- function(center_seq, v_gene_label, n_leaves, n_hubs=1) {
+  
+  hubs <- rep(center_seq, n_hubs)
+  leaves <- character(n_leaves)
+  chars <- c("A", "C", "D", "E", "F", "G", "H", "I", "K", "L")
+  
+  for(i in 1:n_leaves) {
+    s <- strsplit(center_seq, "")[[1]]
+    pos <- sample(1:length(s), 1)
+    s[pos] <- sample(chars, 1) # Mutate
+    leaves[i] <- paste(s, collapse="")
+  }
+  
+  return(data.frame(sequence = c(hubs, leaves), v_gene = v_gene_label))
+}
+
+# 2. Generate Data: 3 Distinct V-Gene Groups 
+set.seed(123)
+data_group1 <- make_cluster_data("CASSLIGVYE", "TRBV5", n_leaves=15, n_hubs=5)
+data_group2 <- make_cluster_data("CSARDTVFF",  "TRBV7", n_leaves=25, n_hubs=8)
+data_group3 <- make_cluster_data("CQQYEFGPG",  "TRBV19", n_leaves=10, n_hubs=3)
+
+# Combine and process
+all_data <- rbind(data_group1, data_group2, data_group3)
+
+nodes <- all_data %>%
+  group_by(sequence, v_gene) %>%
+  summarise(count = n(), .groups = 'drop') %>%
+  mutate(id = row_number()) %>%
+  select(id, everything())
+
+# 3. Calculate Distances & Edges
+dist_mat <- stringdistmatrix(nodes$sequence, nodes$sequence, method = "lv")
+
+# Connect only if Edit Distance == 1
+edges <- which(dist_mat == 1, arr.ind = TRUE)
+edges_df <- data.frame(from = edges[,1], to = edges[,2]) %>% filter(from < to)
+
+# 4. Create Graph
+g <- graph_from_data_frame(edges_df, vertices = nodes, directed = FALSE)
+
+# 5. Plotting: Abstract & Aesthetically Pleasing
+ggraph(g, layout = 'graphopt', charge = 0.02) + 
+  geom_edge_fan(color = "grey85", width = 0.8, alpha = 0.5) +
+  geom_node_point(aes(fill = v_gene, size = count), 
+                  shape = 21,         
+                  color = "white",     
+                  stroke = 1.5) +    
+  scale_fill_manual(values = c(
+    "TRBV5" = "#4E79A7",   # Deep Blue
+    "TRBV7" = "#F28E2B",   # Soft Orange
+    "TRBV19" = "#59A14F"   # Muted Green
+  )) +
+  scale_size_continuous(range = c(4, 12)) + 
+  
+  theme_void() +
+  theme(legend.position = "none") 
+ggsave("Figure1A_NetworkCreation.pdf", height = 4, width = 4)
+```
+
+```{r}
+library(ggplot2)
+library(dplyr)
+library(tibble)
+library(ggforce)
+
+# --- 1. Layout Configuration ---
+# X-positions for Pre, 3m, 6m, 12m
+x_times <- c(2, 5, 8, 11) 
+names(x_times) <- c("Pre", "3m", "6m", "12m")
+
+# Y-positions
+y_blood_sample <- 9   
+y_kidney_sample <- 7  
+y_blood_net <- 3.5    
+y_kidney_net <- 1.5   
+
+# Refined Palette (Distinct, bright colors for V-genes)
+cols_vgenes <- c("#4E79A7", "#F28E2B", "#59A14F", "#E15759", "#76B7B2")
+col_neutral <- "grey70" 
+
+# --- 2. Data Generation ---
+
+# A. Timelines & Text
+labels_time <- tribble(
+  ~x, ~y, ~label,
+  x_times["Pre"], 10.5, "Pre-Transplant",
+  x_times["3m"],  10.5, "3 Months",
+  x_times["6m"],  10.5, "6 Months",
+  x_times["12m"], 10.5, "12 Months"
+)
+
+labels_row <- tribble(
+  ~x, ~y, ~label, ~fontface,
+  0, y_blood_sample, "Peripheral\nBlood", "bold",
+  0, y_kidney_sample, "Kidney\nBiopsy", "bold",
+  0, y_blood_net, "Blood TCR\nNetwork", "italic",
+  0, y_kidney_net, "Kidney TCR\nNetwork", "italic"
+)
+
+timelines <- tribble(
+  ~x, ~xend, ~y, ~yend,
+  1, 12, y_blood_sample, y_blood_sample,
+  1, 12, y_kidney_sample, y_kidney_sample
+)
+
+# B. Sampling Points (Top Rows)
+samples <- expand.grid(x = x_times, type = c("Blood", "Kidney")) %>%
+  mutate(
+    y = ifelse(type == "Blood", y_blood_sample, y_kidney_sample),
+    shape = ifelse(type == "Blood", 21, 22), # 21=Circle, 22=Square
+    size = 10 
+  )
+
+# C. Flow Arrows - FIXED TO REMOVE OVERLAP
+# I adjusted y_end to stop ABOVE the network cluster rather than inside it
+arrows <- tibble(
+  x = rep(x_times, 2),
+  y_start = rep(c(y_blood_sample - 0.6, y_kidney_sample - 0.6), each=4),
+  # Shortened arrow length: stopping at +0.8 above the center point
+  y_end = rep(c(y_blood_net + 0.8, y_kidney_net + 0.8), each=4)
+)
+
+# D. Variable Network Generation 
+generate_variable_net <- function(cx, cy, shape_val, complexity="medium") {
+  set.seed(cx * cy * 123) 
+  
+  if(complexity == "low") {
+    n_leaves <- 3
+    radius_mod <- 0.5
+  } else if (complexity == "high") {
+    n_leaves <- 8
+    radius_mod <- 0.9
+  } else { # medium
+    n_leaves <- 5
+    radius_mod <- 0.7
+  }
+  
+  # Central Hub Node
+  hub_color <- sample(cols_vgenes, 1)
+  nodes <- tibble(x = cx, y = cy, size = 2.5, fill = hub_color)
+  
+  # Generate Leaf Nodes
+  for(i in 1:n_leaves) {
+    angle <- runif(1, 0, 2*pi)
+    dist <- runif(1, 0.4, radius_mod)
+    leaf_fill <- ifelse(runif(1) < 0.3, hub_color, sample(cols_vgenes, 1))
+    
+    nodes <- bind_rows(nodes, tibble(
+      x = cx + cos(angle)*dist,
+      y = cy + sin(angle)*dist,
+      size = runif(1, 1.0, 1.8), 
+      fill = leaf_fill
+    ))
+  }
+  
+  edges <- tibble(
+    x = cx, y = cy,
+    xend = nodes$x[-1], yend = nodes$y[-1]
+  )
+  
+  list(nodes = nodes %>% mutate(shape = shape_val), edges = edges)
+}
+
+# Generate Networks
+net_nodes_all <- tibble()
+net_edges_all <- tibble()
+
+complexities <- c("low", "high", "medium", "low") 
+
+for(i in 1:4) {
+  t <- x_times[i]
+  comp <- complexities[i]
+  
+  # Blood Network
+  b_net <- generate_variable_net(t, y_blood_net, 21, complexity = comp)
+  net_nodes_all <- bind_rows(net_nodes_all, b_net$nodes)
+  net_edges_all <- bind_rows(net_edges_all, b_net$edges)
+  
+  # Kidney Network
+  k_comp <- ifelse(comp == "high", "medium", "high") 
+  k_net <- generate_variable_net(t, y_kidney_net, 22, complexity = k_comp)
+  net_nodes_all <- bind_rows(net_nodes_all, k_net$nodes)
+  net_edges_all <- bind_rows(net_edges_all, k_net$edges)
+}
+
+# --- 3. Plotting ---
+
+ggplot() +
+  coord_fixed(xlim = c(-1, 13), ylim = c(0, 11), clip = "off") +
+  
+  # 1. Background Timelines
+  geom_segment(data = timelines, aes(x=x, xend=xend, y=y, yend=yend),
+               color = "grey85", size = 4, lineend = "round") +
+  
+  # 2. Flow Arrows (Shortened)
+  geom_segment(data = arrows, aes(x=x, xend=x, y=y_start, yend=y_end),
+               arrow = arrow(length = unit(0.3, "cm"), type = "closed"),
+               color = "grey80", size = 1.2) +
+  
+  # 3. Sampling Nodes
+  geom_point(data = samples, aes(x=x, y=y, shape=shape),
+             fill = col_neutral, color = "white", size = 11, stroke = 2) +
+  
+  # 4. Network Edges 
+  geom_segment(data = net_edges_all, aes(x=x, xend=xend, y=y, yend=yend),
+               color = "grey60", size = 0.8) +
+  
+  # 5. Network Nodes 
+  geom_point(data = net_nodes_all, aes(x=x, y=y, size=size, fill=fill, shape=shape),
+             color = "white", stroke = 0.8) +
+  
+  # 6. Labels
+  geom_text(data = labels_time, aes(x=x, y=y, label=label), 
+            color = "grey40", size = 4.5, fontface = "bold") +
+  geom_text(data = labels_row, aes(x=x, y=y, label=label, fontface=fontface), 
+            hjust = 1, lineheight = 0.9, color = "grey30", size = 5) +
+  
+  # --- Theme & Scales ---
+  scale_shape_identity() + 
+  scale_fill_identity() +  
+  scale_size_identity(guide = "none") + 
+  theme_void() +
+  theme(
+    plot.margin = margin(30, 30, 30, 30),
+    plot.background = element_rect(fill = "white", color = NA)
+  )
+ggsave("Figure1A_NetworkCreation.pdf", height = 4, width = 6)
+```

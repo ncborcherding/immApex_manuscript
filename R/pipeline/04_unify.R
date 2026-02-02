@@ -230,6 +230,8 @@ build_unified_dataframe <- function(cfg, import_results) {
 
   if (generate_diagnostics) {
     log_message("  Generating size normalization diagnostics...")
+
+    # Original diagnostic function
     diagnostics <- tryCatch({
       generate_residualization_diagnostics(
         df = all_graph_metrics,
@@ -247,22 +249,44 @@ build_unified_dataframe <- function(cfg, import_results) {
       total_count <- nrow(diagnostics$summary)
       log_message(sprintf("      %d/%d metrics effectively normalized", effective_count, total_count))
     }
+
+    # Comprehensive visualization of ALL residualized metrics
+    log_message("  Generating comprehensive residual metrics visualization...")
+    resid_viz <- tryCatch({
+      visualize_all_residual_metrics(
+        df = all_graph_metrics,
+        cfg = cfg
+      )
+    }, error = function(e) {
+      log_warning(sprintf("Residual visualization failed: %s", e$message))
+      NULL
+    })
+
+    if (!is.null(resid_viz$figures)) {
+      log_message(sprintf("    Generated %d visualization figures", length(resid_viz$figures)))
+    }
   }
 
   # ===========================================================================
   # COMPUTE NULL MODEL Z-SCORES (if enabled)
+  # Uses cached version with optional parallel processing
   # ===========================================================================
   null_model_cfg <- cfg$null_model
   compute_zscores <- null_model_cfg$enabled %||% FALSE
 
   if (compute_zscores) {
-    log_message("  Computing null model Z-scores...")
+    log_message("  Computing null model Z-scores (with caching)...")
     all_graph_metrics <- tryCatch({
-      add_null_model_zscores(
+      add_null_model_zscores_cached(
         unified_df = all_graph_metrics,
         cfg = cfg,
-        n_sim = null_model_cfg$n_simulations %||% 100,
-        null_model = null_model_cfg$null_model_type %||% "erdos_renyi"
+        n_sim = null_model_cfg$n_simulations %||% 30,
+        null_model = null_model_cfg$null_model_type %||% "erdos_renyi",
+        parallel = null_model_cfg$parallel %||% FALSE,
+        n_workers = null_model_cfg$n_workers,
+        large_network_threshold = null_model_cfg$large_network_threshold %||% 5000,
+        subsample_target_nodes = null_model_cfg$subsample_target_nodes %||% 5000,
+        seed = cfg$modeling$seed %||% 42
       )
     }, error = function(e) {
       log_warning(sprintf("Null model Z-score computation failed: %s", e$message))
