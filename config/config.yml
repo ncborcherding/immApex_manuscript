@@ -341,10 +341,10 @@ null_model:
   min_nodes: 10
 
   # Large network threshold - networks above this use adaptive strategy:
-  large_network_threshold: 10000
+  large_network_threshold: 20000
 
   # Target node count when subsampling large networks
-  subsample_target_nodes: 10000
+  subsample_target_nodes: 20000
 
   # Enable parallel processing 
   parallel: TRUE
