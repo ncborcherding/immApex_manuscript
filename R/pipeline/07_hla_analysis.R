@@ -296,6 +296,9 @@ prepare_hla_data <- function(hla_data) {
   #             donor_a2 vs (recip_a1 AND recip_a2)
   # ===========================================================================
 
+  # Check if DQ columns exist BEFORE the mutate (exists() doesn't work inside dplyr)
+  has_dq_columns <- all(c("donordq1", "donordq2", "recipdq1", "recipdq2") %in% names(hla_df))
+
   hla_df <- hla_df %>%
     dplyr::rowwise() %>%
     dplyr::mutate(
@@ -315,22 +318,26 @@ prepare_hla_data <- function(hla_data) {
         as.integer(!(donordr1 %in% c(recipdr1, recipdr2))) +
           as.integer(!(donordr2 %in% c(recipdr1, recipdr2))),
         NA_integer_
-      ),
-
-      # HLA-DQ mismatches (if available) - CLASS II
-      # Check if DQ columns exist first
-      dq_mismatches = dplyr::if_else(
-        exists("donordq1") && exists("donordq2") && exists("recipdq1") && exists("recipdq2") &&
-        !is.na(donordq1) & !is.na(donordq2) & !is.na(recipdq1) & !is.na(recipdq2),
-        as.integer(!(donordq1 %in% c(recipdq1, recipdq2))) +
-          as.integer(!(donordq2 %in% c(recipdq1, recipdq2))),
-        NA_integer_
       )
     ) %>%
     dplyr::ungroup()
 
-  # Handle case where DQ columns don't exist
-  if (!"dq_mismatches" %in% names(hla_df)) {
+  # Handle HLA-DQ mismatches separately (columns may not exist)
+  if (has_dq_columns) {
+    log_message("    HLA-DQ columns found - calculating DQ mismatches")
+    hla_df <- hla_df %>%
+      dplyr::rowwise() %>%
+      dplyr::mutate(
+        dq_mismatches = dplyr::if_else(
+          !is.na(donordq1) & !is.na(donordq2) & !is.na(recipdq1) & !is.na(recipdq2),
+          as.integer(!(donordq1 %in% c(recipdq1, recipdq2))) +
+            as.integer(!(donordq2 %in% c(recipdq1, recipdq2))),
+          NA_integer_
+        )
+      ) %>%
+      dplyr::ungroup()
+  } else {
+    log_message("    HLA-DQ columns not found - DQ mismatches set to NA")
     hla_df$dq_mismatches <- NA_integer_
   }
 
