@@ -526,18 +526,29 @@ bootstrap_graph_metrics <- function(g, B = 200, seed = 1) {
 #' @param metrics Vector of metric column names to normalize
 #' @param size_col Column name for network size (default: "n_nodes")
 #' @param n_bins Number of size bins for stratified normalization
+#' @param method Residualization method: "linear", "gam" (spline), or "auto"
+#' @param gam_k Number of knots for GAM spline (default: 5)
 #' @return Data frame with additional normalized columns
 add_size_normalized_metrics <- function(
     df,
     metrics = c("modularity", "mean_degree", "global_clustering",
                 "n_communities", "giant_comp_frac"),
     size_col = "n_nodes",
-    n_bins = 5
+    n_bins = 5,
+    method = "auto",
+    gam_k = 5
 ) {
 
   if (!size_col %in% colnames(df)) {
     warning(sprintf("Size column '%s' not found", size_col))
     return(df)
+  }
+
+  # Check if mgcv is available for GAM
+  has_mgcv <- requireNamespace("mgcv", quietly = TRUE)
+  if (method %in% c("gam", "auto") && !has_mgcv) {
+    warning("Package 'mgcv' not available. Falling back to linear residualization.")
+    method <- "linear"
   }
 
   # Add log-transformed size
@@ -569,20 +580,62 @@ add_size_normalized_metrics <- function(
     if (sum(!is.na(df[[metric]])) < 10) next
 
     resid_col <- paste0(metric, "_resid")
+
     tryCatch({
-      model <- lm(
-        as.formula(paste(metric, "~ log_n_nodes")),
-        data = df,
-        na.action = na.exclude
-      )
-      df[[resid_col]] <- residuals(model)
-      r2 <- summary(model)$r.squared
-      attr(df, paste0(metric, "_size_r2")) <- r2
+      # Determine which method to use
+      use_method <- method
+
+      if (method == "auto") {
+        # Test linearity: compare linear vs quadratic fit
+        # If quadratic significantly better, use GAM
+        lm_linear <- lm(as.formula(paste(metric, "~ log_n_nodes")),
+                        data = df, na.action = na.exclude)
+        lm_quad <- lm(as.formula(paste(metric, "~ log_n_nodes + I(log_n_nodes^2)")),
+                      data = df, na.action = na.exclude)
+
+        # Use F-test to compare models
+        anova_result <- tryCatch(anova(lm_linear, lm_quad), error = function(e) NULL)
+
+        if (!is.null(anova_result) && anova_result$`Pr(>F)`[2] < 0.01) {
+          # Quadratic significantly better -> relationship is non-linear -> use GAM
+          use_method <- "gam"
+        } else {
+          use_method <- "linear"
+        }
+      }
+
+      if (use_method == "gam" && has_mgcv) {
+        # Use GAM with smoothing spline for non-linear correction
+        # s() creates a smooth function, k controls flexibility
+        model <- mgcv::gam(
+          as.formula(paste(metric, "~ s(log_n_nodes, k =", gam_k, ")")),
+          data = df,
+          na.action = na.exclude
+        )
+        df[[resid_col]] <- residuals(model)
+        r2 <- summary(model)$r.sq
+        attr(df, paste0(metric, "_size_r2")) <- r2
+        attr(df, paste0(metric, "_method")) <- "gam"
+
+      } else {
+        # Linear residualization (original method)
+        model <- lm(
+          as.formula(paste(metric, "~ log_n_nodes")),
+          data = df,
+          na.action = na.exclude
+        )
+        df[[resid_col]] <- residuals(model)
+        r2 <- summary(model)$r.squared
+        attr(df, paste0(metric, "_size_r2")) <- r2
+        attr(df, paste0(metric, "_method")) <- "linear"
+      }
+
     }, error = function(e) {
       warning(sprintf("Could not residualize %s: %s", metric, e$message))
       df[[resid_col]] <<- NA_real_
     })
 
+    # Also create scaled version within size bins
     scaled_col <- paste0(metric, "_scaled_by_size")
     df <- df %>%
       group_by(size_bin) %>%
@@ -1501,46 +1554,166 @@ calculate_comprehensive_null_zscores <- function(
 
 
 #' Calculate specific metrics for null model comparison
+#'
+#' Computes network metrics on a graph for comparison with null models.
+#' Supports a wide range of metrics to match residualization approach.
+#'
 #' @param g igraph object
 #' @param metrics Vector of metric names
 #' @return Named list of metric values
 calculate_null_model_metrics <- function(g, metrics) {
   results <- list()
 
+  # Pre-compute expensive things only once if needed
+  n_nodes <- igraph::vcount(g)
+  degrees <- NULL
+  comm <- NULL
+
   for (metric in metrics) {
     results[[metric]] <- tryCatch({
       switch(metric,
+        # =======================================================================
+        # MODULARITY & COMMUNITY STRUCTURE
+        # =======================================================================
         "modularity" = {
-          comm <- igraph::cluster_louvain(g)
+          if (is.null(comm)) comm <<- igraph::cluster_louvain(g)
           igraph::modularity(comm)
         },
+        "n_communities" = {
+          if (is.null(comm)) comm <<- igraph::cluster_louvain(g)
+          length(unique(igraph::membership(comm)))
+        },
+
+        # =======================================================================
+        # CLUSTERING / TRANSITIVITY
+        # =======================================================================
         "transitivity" = {
           igraph::transitivity(g, type = "global")
         },
-        "mean_path_length" = {
-          igraph::mean_distance(g, directed = FALSE, unconnected = TRUE)
+        "global_clust_coef" = {
+          igraph::transitivity(g, type = "global")
         },
         "mean_local_clustering" = {
           mean(igraph::transitivity(g, type = "local"), na.rm = TRUE)
         },
-        "assortativity" = {
-          igraph::assortativity_degree(g, directed = FALSE)
+        "mean_local_clust" = {
+          mean(igraph::transitivity(g, type = "local"), na.rm = TRUE)
         },
-        "n_communities" = {
-          comm <- igraph::cluster_louvain(g)
-          length(unique(igraph::membership(comm)))
+
+        # =======================================================================
+        # PATH METRICS (expensive - O(V^2))
+        # =======================================================================
+        "mean_path_length" = {
+          igraph::mean_distance(g, directed = FALSE, unconnected = TRUE)
         },
+        "avg_path_length" = {
+          igraph::mean_distance(g, directed = FALSE, unconnected = TRUE)
+        },
+        "diameter" = {
+          igraph::diameter(g, directed = FALSE, unconnected = TRUE)
+        },
+
+        # =======================================================================
+        # COMPONENT STRUCTURE
+        # =======================================================================
         "giant_comp_frac" = {
           comp <- igraph::components(g)
-          max(comp$csize) / igraph::vcount(g)
+          max(comp$csize) / n_nodes
+        },
+        "n_components" = {
+          igraph::components(g)$no
+        },
+
+        # =======================================================================
+        # DEGREE DISTRIBUTION
+        # =======================================================================
+        "mean_degree" = {
+          if (is.null(degrees)) degrees <<- igraph::degree(g)
+          mean(degrees)
+        },
+        "sd_degree" = {
+          if (is.null(degrees)) degrees <<- igraph::degree(g)
+          sd(degrees)
         },
         "degree_cv" = {
-          d <- igraph::degree(g)
-          sd(d) / mean(d)
+          if (is.null(degrees)) degrees <<- igraph::degree(g)
+          sd(degrees) / mean(degrees)
         },
+        "degree_variance" = {
+          if (is.null(degrees)) degrees <<- igraph::degree(g)
+          var(degrees)
+        },
+        "degree_entropy" = {
+          if (is.null(degrees)) degrees <<- igraph::degree(g)
+          # Shannon entropy of degree distribution
+          p <- table(degrees) / length(degrees)
+          -sum(p * log(p + 1e-10))
+        },
+        "max_degree" = {
+          if (is.null(degrees)) degrees <<- igraph::degree(g)
+          max(degrees)
+        },
+
+        # =======================================================================
+        # DENSITY
+        # =======================================================================
         "density" = {
           igraph::edge_density(g)
         },
+
+        # =======================================================================
+        # ASSORTATIVITY
+        # =======================================================================
+        "assortativity" = {
+          igraph::assortativity_degree(g, directed = FALSE)
+        },
+        "assortativity_degree" = {
+          igraph::assortativity_degree(g, directed = FALSE)
+        },
+
+        # =======================================================================
+        # K-CORE (moderately expensive)
+        # =======================================================================
+        "max_kcore" = {
+          max(igraph::coreness(g))
+        },
+        "mean_kcore" = {
+          mean(igraph::coreness(g))
+        },
+        "frac_in_max_core" = {
+          kcore <- igraph::coreness(g)
+          sum(kcore == max(kcore)) / n_nodes
+        },
+
+        # =======================================================================
+        # CENTRALITY (expensive for large networks)
+        # =======================================================================
+        "mean_betweenness" = {
+          mean(igraph::betweenness(g, directed = FALSE, normalized = TRUE))
+        },
+        "max_betweenness" = {
+          max(igraph::betweenness(g, directed = FALSE, normalized = TRUE))
+        },
+        "betweenness_centralization" = {
+          igraph::centr_betw(g, directed = FALSE)$centralization
+        },
+
+        # =======================================================================
+        # EFFICIENCY (expensive - requires distance matrix)
+        # =======================================================================
+        "global_efficiency" = {
+          # E = 1/(N*(N-1)) * sum(1/d_ij)
+          if (n_nodes > 500) {
+            NA_real_  # Skip for large networks
+          } else {
+            dist_mat <- igraph::distances(g)
+            dist_mat[dist_mat == Inf] <- NA
+            dist_mat[dist_mat == 0] <- NA
+            mean(1/dist_mat, na.rm = TRUE)
+          }
+        },
+
+        # Default: return NA for unknown metrics
         NA_real_
       )
     }, error = function(e) NA_real_)
@@ -1976,13 +2149,39 @@ add_null_model_zscores_cached <- function(
   log_message(sprintf("  Subsample target for large networks: %d nodes", subsample_target_nodes))
   log_message(sprintf("  Cache directory: %s", cache_dir))
 
-  # Full metrics for small/medium networks
-  z_metrics_full <- c("modularity", "transitivity", "mean_path_length",
-                      "mean_local_clustering", "n_communities", "giant_comp_frac")
+  # Full metrics for small/medium networks (includes expensive O(V^2) metrics)
+  z_metrics_full <- c(
+    # Community/modularity
+    "modularity", "n_communities",
+    # Clustering
+    "transitivity", "mean_local_clustering",
+    # Component structure
+    "giant_comp_frac", "n_components",
+    # Degree distribution
+    "mean_degree", "degree_cv", "degree_entropy", "max_degree",
+    # Density & assortativity
+    "density", "assortativity",
+    # K-core
+    "max_kcore", "mean_kcore", "frac_in_max_core",
+    # Path metrics (expensive)
+    "mean_path_length", "diameter"
+  )
 
-  # Fast metrics for large networks (skip O(V^2) mean_path_length)
-  z_metrics_fast <- c("modularity", "transitivity", "mean_local_clustering",
-                      "n_communities", "giant_comp_frac")
+  # Fast metrics for large networks (skip O(V^2) path metrics)
+  z_metrics_fast <- c(
+    # Community/modularity
+    "modularity", "n_communities",
+    # Clustering
+    "transitivity", "mean_local_clustering",
+    # Component structure
+    "giant_comp_frac", "n_components",
+    # Degree distribution
+    "mean_degree", "degree_cv", "degree_entropy", "max_degree",
+    # Density & assortativity
+    "density", "assortativity",
+    # K-core
+    "max_kcore", "mean_kcore", "frac_in_max_core"
+  )
 
   # Initialize all Z-score columns
   all_metrics <- unique(c(z_metrics_full, z_metrics_fast))
@@ -2362,16 +2561,34 @@ visualize_all_residual_metrics <- function(
     cor_before <- cor(df[[metric]], df$log_n_nodes, use = "complete.obs")
     cor_after <- cor(df[[resid_col]], df$log_n_nodes, use = "complete.obs")
 
-    model <- lm(as.formula(paste(metric, "~ log_n_nodes")), data = df, na.action = na.exclude)
+    # Get the method used (stored as attribute)
+    method_used <- attr(df, paste0(metric, "_method")) %||% "unknown"
+
+    # Linear model for baseline R2
+    model_linear <- lm(as.formula(paste(metric, "~ log_n_nodes")), data = df, na.action = na.exclude)
+    r2_linear <- summary(model_linear)$r.squared
+
+    # Also fit quadratic to assess non-linearity
+    model_quad <- tryCatch({
+      lm(as.formula(paste(metric, "~ log_n_nodes + I(log_n_nodes^2)")), data = df, na.action = na.exclude)
+    }, error = function(e) NULL)
+    r2_quad <- if (!is.null(model_quad)) summary(model_quad)$r.squared else NA_real_
+
+    # Non-linearity indicator: how much better is quadratic vs linear?
+    nonlinearity <- if (!is.na(r2_quad)) (r2_quad - r2_linear) / r2_linear * 100 else NA_real_
 
     tibble::tibble(
       metric = metric,
+      method = method_used,
       r_raw = cor_before,
       r_residualized = cor_after,
-      r2_explained_by_size = summary(model)$r.squared,
-      pct_variance_size = summary(model)$r.squared * 100,
+      r2_linear = r2_linear,
+      r2_quadratic = r2_quad,
+      pct_nonlinearity = nonlinearity,  # % improvement from quadratic term
+      pct_variance_size = r2_linear * 100,
       correction_effective = abs(cor_after) < 0.1,
-      cor_reduction_pct = (1 - abs(cor_after) / abs(cor_before)) * 100
+      cor_reduction_pct = if (abs(cor_before) > 0.001)
+        (1 - abs(cor_after) / abs(cor_before)) * 100 else NA_real_
     )
   })
 
@@ -2443,15 +2660,22 @@ visualize_all_residual_metrics <- function(
     n_cols <- min(4, n_metrics)
     n_rows <- ceiling(n_metrics / n_cols)
 
+    # Use GAM smoother to show actual non-linear fit for Original,
+    # and linear for Residualized (which should be flat)
     p_scatter_grid <- ggplot2::ggplot(scatter_data,
                                        ggplot2::aes(x = log_n_nodes, y = value, color = type)) +
       ggplot2::geom_point(alpha = 0.2, size = 0.5) +
-      ggplot2::geom_smooth(method = "lm", se = FALSE, linewidth = 1) +
+      # Use GAM for original (shows non-linear relationship), linear for residualized
+      ggplot2::geom_smooth(data = dplyr::filter(scatter_data, type == "Original"),
+                           method = "gam", formula = y ~ s(x, bs = "cs"),
+                           se = FALSE, linewidth = 1) +
+      ggplot2::geom_smooth(data = dplyr::filter(scatter_data, type == "Residualized"),
+                           method = "lm", se = FALSE, linewidth = 1) +
       ggplot2::facet_wrap(~ metric, scales = "free_y", ncol = n_cols) +
       ggplot2::scale_color_manual(values = c("Original" = "#E74C3C", "Residualized" = "#27AE60"),
                                    name = "Metric Type") +
       ggplot2::labs(
-        title = "Size Normalization Effect Across All Metrics",
+        title = "Size Normalization Effect Across All Metrics (GAM fit for Original)",
         subtitle = "Original metrics (red) show size dependence; Residualized (green) should be flat",
         x = "log10(Number of Nodes)",
         y = "Metric Value"

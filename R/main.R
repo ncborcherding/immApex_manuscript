@@ -244,6 +244,17 @@ run_pipeline <- function(
   # ==========================================================================
   # STEP 6: PREDICTIVE MODELING
   # ==========================================================================
+  #
+  # Workflow:
+  # 1. MODEL BENCHMARKING (PRIMARY): Compare RF, XGBoost, Elastic Net
+  #    - Select best model type based on CV performance
+  #    - Fine-tune best model with Bayesian optimization
+  #    - Generate final ROC curves and evaluation
+  #
+  # 2. SIMPLE MODEL (LEGACY): Quick elastic net for comparison
+  #
+  # 3. ROBUSTNESS ANALYSIS: Test generalizability across subgroups
+  # ==========================================================================
 
   if ("predictions" %in% run_steps) {
     log_message("")
@@ -252,22 +263,49 @@ run_pipeline <- function(
 
     unified_df <- get_unified_df(results, cfg)
 
-    results$predictions <- run_predictions(cfg, unified_df)
-
-    # Run robustness analysis for generalizability
+    # =========================================================================
+    # STEP 6a: MODEL BENCHMARKING (PRIMARY WORKFLOW)
+    # This is the main prediction pipeline:
+    # - Compares multiple model types (RF, XGBoost, Elastic Net)
+    # - Selects best model based on CV-AUC
+    # - Fine-tunes selected model with Bayesian optimization
+    # - Generates final ROC, PR curves, and comprehensive evaluation
+    # =========================================================================
     log_message("")
-    log_message("STEP 6b: ROBUSTNESS ANALYSIS")
-    log_message("----------------------------")
-    results$robustness <- run_robustness_analysis(cfg, unified_df)
-
-    # Run model benchmarking (tidymodels comparison of RF, XGBoost, Elastic Net)
-    log_message("")
-    log_message("STEP 6c: MODEL BENCHMARKING")
-    log_message("---------------------------")
+    log_message("STEP 6a: MODEL BENCHMARKING & SELECTION")
+    log_message("---------------------------------------")
     results$benchmarking <- tryCatch({
       run_predictive_benchmarking(cfg, unified_df, hla_results = results$hla)
     }, error = function(e) {
       log_warning(sprintf("Model benchmarking failed: %s", e$message))
+      list(status = "failed", reason = e$message)
+    })
+
+    # =========================================================================
+    # STEP 6b: SIMPLE ELASTIC NET (LEGACY/COMPARISON)
+    # Quick single-model approach for comparison with benchmarked model
+    # =========================================================================
+    log_message("")
+    log_message("STEP 6b: SIMPLE ELASTIC NET (for comparison)")
+    log_message("---------------------------------------------")
+    results$predictions <- tryCatch({
+      run_predictions(cfg, unified_df)
+    }, error = function(e) {
+      log_warning(sprintf("Simple prediction failed: %s", e$message))
+      list(status = "failed", reason = e$message)
+    })
+
+    # =========================================================================
+    # STEP 6c: ROBUSTNESS ANALYSIS
+    # Test generalizability across induction therapy subgroups
+    # =========================================================================
+    log_message("")
+    log_message("STEP 6c: ROBUSTNESS ANALYSIS")
+    log_message("----------------------------")
+    results$robustness <- tryCatch({
+      run_robustness_analysis(cfg, unified_df)
+    }, error = function(e) {
+      log_warning(sprintf("Robustness analysis failed: %s", e$message))
       list(status = "failed", reason = e$message)
     })
   }

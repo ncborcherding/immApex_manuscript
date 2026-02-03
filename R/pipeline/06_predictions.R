@@ -83,7 +83,7 @@ run_predictions <- function(cfg, unified_df) {
   list(
     model = model_results,
     evaluation = evaluation,
-    features = features
+    features = model_results$features
   )
 }
 
@@ -190,30 +190,78 @@ get_candidate_features <- function(model_df, cfg) {
 
   # Define candidate features - SIZE-NORMALIZED ONLY
   candidate_features <- c(
-    # Size-normalized residuals (PREFERRED - true biological signal)
+    # ==========================================================================
+    # SIZE-NORMALIZED RESIDUALS (regression-based correction)
+    # ==========================================================================
     "modularity_resid", "density_resid", "mean_degree_resid",
     "giant_comp_frac_resid", "global_clust_coef_resid",
-    "mean_local_clust_resid", "degree_entropy_resid",
-    "mean_betweenness_resid",
+    "mean_local_clust_resid", "mean_local_clust_weighted_resid",
+    "degree_entropy_resid", "degree_cv_resid", "degree_variance_resid",
+    "mean_betweenness_resid", "max_betweenness_resid",
+    "betweenness_centralization_resid", "global_efficiency_resid",
+    "max_kcore_resid", "mean_kcore_resid", "frac_in_max_core_resid",
+    "avg_path_length_resid", "diameter_resid",
+    "mean_strength_resid", "sd_strength_resid",
+    "mean_edge_weight_resid", "strength_cv_resid",
+    "sd_degree_resid", "n_components_resid",
 
-    # Proportion-based metrics (less size-dependent)
-    "global_clust_coef", # Local property, less size-dependent
+    # ==========================================================================
+    # NULL MODEL Z-SCORES (comparison to random networks)
+    # These measure how much the observed network deviates from random expectation
+    # ==========================================================================
+    "z_modularity",           # Higher = more modular than random
+    "z_transitivity",         # Higher = more clustered than random
+    "z_mean_path_length",     # Higher = longer paths than random (less efficient)
+    "z_mean_local_clustering", # Higher = more local clustering than random
+    "z_n_communities",        # Higher = more communities than random
+    "z_giant_comp_frac",      # Higher = larger giant component than random
 
-    # DRTC fractions (biological signal, not size-dependent)
+    # ==========================================================================
+    # PROPORTION-BASED METRICS (inherently less size-dependent)
+    # ==========================================================================
+    "global_clust_coef",      # Clustering coefficient - local property
+
+    # ==========================================================================
+    # DRTC (Donor-Reactive T Cell) METRICS
+    # Biological signal, not sequencing artifacts
+    # ==========================================================================
     "CD8_DRTC_fraction", "CD4_DRTC_fraction",
-    "DRTC_assortativity",  # Mixing pattern, less size-dependent
+    "CD8_DRTC_connectivity", "CD4_DRTC_connectivity",
+    "assortativity_drtc",     # DRTC mixing pattern
 
-    # Clinical/treatment variables
-    "induction_campath",   # Dummy for Campath (T-cell depleting)
-    "induction_simulect"   # Dummy for Simulect (IL-2R antagonist)
+    # Residualized DRTC metrics (if DRTC also scales with size)
+    "CD8_DRTC_fraction_resid", "CD4_DRTC_fraction_resid",
+    "CD8_DRTC_connectivity_resid", "CD4_DRTC_connectivity_resid",
+    "assortativity_drtc_resid",
+
+    # ==========================================================================
+    # CLINICAL/TREATMENT VARIABLES
+    # ==========================================================================
+    "induction_campath",      # Dummy for Campath (T-cell depleting)
+    "induction_simulect"      # Dummy for Simulect (IL-2R antagonist)
     # Note: solumedrol is reference category
   )
 
-  # EXPLICITLY EXCLUDE size-confounded features
-  excluded_features <- c("log_n_nodes", "n_nodes", "n_communities",
-                          "n_communities_resid", "n_edges")
+  # EXPLICITLY EXCLUDE size-confounded features (raw values scale with sequencing depth)
+  excluded_features <- c(
+    # Direct size measures
+    "log_n_nodes", "n_nodes", "n_edges", "log_n_edges",
 
-  log_message("  EXCLUDED (sequencing artifacts): log_n_nodes, n_nodes, n_communities")
+    # n_communities scales strongly with size even after residualization
+    "n_communities", "n_communities_resid",
+
+    # Raw metrics that weren't residualized but scale with size
+    "modularity", "density", "mean_degree", "sd_degree",
+    "mean_betweenness", "max_betweenness", "betweenness_centralization",
+    "mean_local_clust", "mean_local_clust_weighted",
+    "avg_path_length", "diameter", "global_efficiency",
+    "degree_variance", "degree_cv", "degree_entropy",
+    "mean_strength", "sd_strength", "mean_edge_weight",
+    "strength_variance", "strength_cv",
+    "max_kcore", "mean_kcore", "frac_in_max_core"
+  )
+
+  log_message("  EXCLUDED (sequencing artifacts): raw size-dependent metrics, n_nodes, n_edges")
 
   # Filter to available features
   available <- candidate_features[candidate_features %in% names(model_df)]
@@ -1913,36 +1961,81 @@ run_predictive_benchmarking <- function(cfg, unified_df, hla_results = NULL) {
 #' @return List with prepared data, features, and metadata
 prepare_benchmarking_data <- function(unified_df, hla_results = NULL, cfg = NULL) {
 
-  # Define size-normalized features (avoiding raw network metrics)
+  # ===========================================================================
+  # FEATURE SETS FOR BENCHMARKING
+  # ===========================================================================
+
+  # 1. SIZE-NORMALIZED FEATURES (GAM/linear residualized)
   size_norm_features <- c(
-    # Residualized metrics (size-adjusted)
-    "modularity_resid", "density_resid", "mean_degree_resid",
-    "n_communities_resid", "giant_comp_frac_resid", "degree_entropy_resid",
-    "global_clust_coef_resid", "mean_local_clust_resid", "mean_betweenness_resid",
+    # Structure residuals
+    "modularity_resid", "density_resid", "mean_degree_resid", "sd_degree_resid",
+    "n_communities_resid", "n_components_resid", "giant_comp_frac_resid",
 
-    # Size-scaled metrics
-    "modularity_scaled_by_size", "mean_degree_scaled_by_size",
-    "n_communities_scaled_by_size", "giant_comp_frac_scaled_by_size",
-    "degree_entropy_scaled_by_size",
+    # Clustering residuals
+    "global_clust_coef_resid", "mean_local_clust_resid", "mean_local_clust_weighted_resid",
 
-    # Normalized metrics (if available)
-    "degree_cv", "strength_cv", "degree_entropy"
+    # Centrality residuals
+    "mean_betweenness_resid", "max_betweenness_resid", "betweenness_centralization_resid",
+    "global_efficiency_resid",
+
+    # K-core residuals
+    "max_kcore_resid", "mean_kcore_resid", "frac_in_max_core_resid",
+
+    # Path residuals
+    "avg_path_length_resid", "diameter_resid",
+
+    # Degree distribution residuals
+    "degree_variance_resid", "degree_cv_resid", "degree_entropy_resid",
+
+    # Strength residuals
+    "mean_strength_resid", "sd_strength_resid", "strength_cv_resid",
+    "mean_edge_weight_resid"
   )
 
-  # Clinical/demographic features
+  # 2. NULL MODEL Z-SCORES (comparison to random networks)
+  null_model_zscores <- c(
+    "z_modularity", "z_n_communities",
+    "z_transitivity", "z_mean_local_clustering",
+    "z_giant_comp_frac", "z_n_components",
+    "z_mean_degree", "z_degree_cv", "z_degree_entropy", "z_max_degree",
+    "z_density", "z_assortativity",
+    "z_max_kcore", "z_mean_kcore", "z_frac_in_max_core",
+    "z_mean_path_length", "z_diameter"
+  )
+
+  # 3. CLINICAL/DEMOGRAPHIC FEATURES
   clinical_features <- c(
-    "hla_mismatch_num", "induction"
+    # HLA mismatch (continuous)
+    "hla_mismatch_num",
+
+    # Induction therapy dummies (these get created in prepare_model_data)
+    "induction_campath", "induction_simulect",
+
+    # Age and other demographics (if available)
+    "recipient_age", "donor_age",
+
+    # Donor type (if available)
+    "donor_type_living"  # 1 = living donor, 0 = deceased
   )
 
-  # DRTC features (if available)
+  # 4. DRTC FEATURES (donor-reactive T cells)
   drtc_features <- c(
+    # Raw fractions (inherently normalized as proportions)
     "CD4_DRTC_fraction", "CD8_DRTC_fraction",
     "CD4_DRTC_connectivity", "CD8_DRTC_connectivity",
-    "DRTC_assortativity", "mix_drtc_drtc", "mix_drtc_nond"
+
+    # Residualized versions (if size-dependent)
+    "CD4_DRTC_fraction_resid", "CD8_DRTC_fraction_resid",
+    "CD4_DRTC_connectivity_resid", "CD8_DRTC_connectivity_resid",
+
+    # Network position metrics
+    "assortativity_drtc", "assortativity_drtc_resid",
+    "mix_drtc_drtc", "mix_drtc_nond"
   )
 
   # Combine all potential features
-  all_potential_features <- c(size_norm_features, clinical_features, drtc_features)
+  all_potential_features <- c(size_norm_features, null_model_zscores,
+                               clinical_features, drtc_features)
 
   # Filter to available features
   available_features <- intersect(all_potential_features, names(unified_df))
