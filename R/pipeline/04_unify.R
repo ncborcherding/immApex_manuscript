@@ -208,11 +208,19 @@ build_unified_dataframe <- function(cfg, import_results) {
       "n_communities", "giant_comp_frac", "mean_local_clust",
       "mean_betweenness", "degree_entropy", "global_efficiency")
 
+  # Get residualization method from config
+  resid_method <- cfg$size_normalization$residualization_method %||% "auto"
+  gam_knots <- cfg$size_normalization$gam_knots %||% 5
+
+  log_message(sprintf("    Residualization method: %s", resid_method))
+
   all_graph_metrics <- add_size_normalized_metrics(
     all_graph_metrics,
     metrics = metrics_to_normalize,
     size_col = cfg$size_normalization$size_column %||% "n_nodes",
-    n_bins = cfg$size_normalization$n_size_bins %||% 5
+    n_bins = cfg$size_normalization$n_size_bins %||% 5,
+    method = resid_method,
+    gam_k = gam_knots
   )
 
   # Log size normalization info

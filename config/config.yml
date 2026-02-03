@@ -264,6 +264,15 @@ size_normalization:
     - CD4_DRTC_connectivity
     - assortativity_drtc
 
+  # Residualization method:
+  #   - "linear": Simple linear regression (fast, assumes linear relationship)
+  #   - "gam": Generalized Additive Model with splines (handles non-linear relationships)
+  #   - "auto": Automatically choose based on linearity test (recommended)
+  residualization_method: "auto"
+
+  # Number of knots for GAM spline (only used if method is "gam" or "auto")
+  gam_knots: 10
+
   # Generate diagnostic plots to verify corrections are working
   generate_diagnostics: TRUE
 
@@ -286,31 +295,58 @@ null_model:
   #   - "degree_preserving": Random network with same degree sequence
   null_model_type: "erdos_renyi"
 
-  # Metrics to compute Z-scores for (small/medium networks get all metrics)
-  # Large networks skip mean_path_length (O(V^2) complexity)
+  # Metrics to compute Z-scores for
+  # These measure how much the observed network deviates from random expectation
+  # Small/medium networks get all metrics; large networks skip expensive ones
   metrics:
+    # Community/modularity
     - modularity
-    - transitivity
-    - mean_path_length
-    - mean_local_clustering
     - n_communities
+
+    # Clustering
+    - transitivity
+    - mean_local_clustering
+
+    # Component structure
     - giant_comp_frac
+    - n_components
+
+    # Degree distribution
+    - mean_degree
+    - degree_cv
+    - degree_entropy
+    - max_degree
+
+    # Density
+    - density
+
+    # Assortativity
+    - assortativity
+
+    # K-core
+    - max_kcore
+    - mean_kcore
+    - frac_in_max_core
+
+    # Path metrics (expensive - skipped for large networks)
+    - mean_path_length
+    - diameter
+
+  # Additional expensive metrics (only computed for small networks <500 nodes)
+  expensive_metrics:
+    - mean_betweenness
+    - global_efficiency
 
   # Minimum network size for Z-score computation
   min_nodes: 10
 
   # Large network threshold - networks above this use adaptive strategy:
-  # 1. Degree-stratified subsampling to create representative smaller network
-  # 2. Skip expensive O(V^2) metrics (mean_path_length)
-  # This ensures ALL networks get null model comparisons, including large PBMCs
-  large_network_threshold: 5000
+  large_network_threshold: 10000
 
   # Target node count when subsampling large networks
-  # Larger = more accurate but slower; 5000 is a good balance
-  subsample_target_nodes: 5000
+  subsample_target_nodes: 10000
 
-  # Enable parallel processing (recommended for M1/M2 Macs)
-  # Uses multicore (forked processes) on macOS - optimal for Apple Silicon
+  # Enable parallel processing 
   parallel: TRUE
 
   # Number of parallel workers (NULL = auto-detect, leaving 1 core free)
