@@ -27,8 +27,9 @@ PREDICTION_SEED <- 42
 
 #' Run predictive modeling with ML safeguards
 #'
-#' Builds prediction models using elastic net with EPV-based
-#' feature selection and cross-validation.
+#' Builds prediction models using multiple algorithms (Elastic Net, Random Forest,
+#' XGBoost) with EPV-based feature selection and proper nested cross-validation.
+#' Feature selection occurs INSIDE each CV fold to prevent information leakage.
 #'
 #' @param cfg Configuration list
 #' @param unified_df Unified metrics dataframe
@@ -37,7 +38,7 @@ PREDICTION_SEED <- 42
 run_predictions <- function(cfg, unified_df) {
   set.seed(PREDICTION_SEED)
 
-  log_message("STEP 06: PREDICTIVE MODELING")
+  log_message("STEP 06: PREDICTIVE MODELING (Multi-Model Comparison)")
   log_message("═══════════════════════════════════════════════════════")
 
   # Create output directory
@@ -45,7 +46,7 @@ run_predictions <- function(cfg, unified_df) {
   dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
 
   # Prepare modeling data
-  log_message("[1/4] Preparing data for modeling...")
+  log_message("[1/5] Preparing data for modeling...")
   model_data <- prepare_model_data(cfg, unified_df)
 
   if (is.null(model_data) || nrow(model_data) < 20) {
@@ -54,7 +55,7 @@ run_predictions <- function(cfg, unified_df) {
   }
 
   # Get candidate features (feature selection now happens INSIDE CV loop)
-  log_message("[2/4] Identifying candidate features...")
+  log_message("[2/5] Identifying candidate features...")
   candidate_features <- get_candidate_features(model_data, cfg)
 
   if (length(candidate_features) < 2) {
@@ -65,14 +66,63 @@ run_predictions <- function(cfg, unified_df) {
   log_message(sprintf("  %d candidate features available for selection within CV folds",
                       length(candidate_features)))
 
-  # Train model with cross-validation (FEATURE SELECTION INSIDE LOOP - NO LEAKAGE)
-  log_message("[3/4] Training elastic net model with LOOCV (proper nested CV)...")
+  # ===========================================================================
+  # TRAIN MULTIPLE MODELS WITH PROPER NESTED CV
+  # ===========================================================================
+  log_message("[3/5] Training models with LOOCV (proper nested CV)...")
   log_message("  NOTE: Feature selection occurs INSIDE each CV fold to prevent leakage")
-  model_results <- train_elastic_net(model_data, candidate_features, cfg)
+
+  # Define which models to train
+  models_to_train <- cfg$predictions$models %||% c("elastic_net", "random_forest", "xgboost")
+
+  all_model_results <- list()
+
+  # Train Elastic Net
+  if ("elastic_net" %in% models_to_train) {
+    log_message("  Training Elastic Net...")
+    all_model_results$elastic_net <- train_elastic_net(model_data, candidate_features, cfg)
+    all_model_results$elastic_net$model_type <- "Elastic Net"
+  }
+
+  # Train Random Forest
+  if ("random_forest" %in% models_to_train) {
+    log_message("  Training Random Forest...")
+    all_model_results$random_forest <- train_random_forest_nested(model_data, candidate_features, cfg)
+    all_model_results$random_forest$model_type <- "Random Forest"
+  }
+
+  # Train XGBoost
+  if ("xgboost" %in% models_to_train) {
+    log_message("  Training XGBoost...")
+    all_model_results$xgboost <- train_xgboost_nested(model_data, candidate_features, cfg)
+    all_model_results$xgboost$model_type <- "XGBoost"
+  }
+
+  # ===========================================================================
+  # COMPARE MODELS AND SELECT BEST
+  # ===========================================================================
+  log_message("[4/5] Comparing model performance...")
+
+  model_comparison <- compare_nested_cv_models(all_model_results, model_data)
+
+  best_model_name <- model_comparison$best_model
+  best_model_results <- all_model_results[[best_model_name]]
+
+  log_message(sprintf("  Best model: %s (AUC = %.3f)",
+                      best_model_results$model_type,
+                      model_comparison$comparison$auc[model_comparison$comparison$model == best_model_name]))
+
+  # Use best model for final evaluation
+  model_results <- best_model_results
+  model_results$all_models <- all_model_results
+  model_results$comparison <- model_comparison
 
   # Evaluate and save
-  log_message("[4/4] Evaluating model performance...")
+  log_message("[5/5] Evaluating model performance...")
   evaluation <- evaluate_model(model_results, model_data, output_dir)
+
+  # Generate comparison visualizations
+  generate_model_comparison_plots(model_comparison, all_model_results, output_dir)
 
   # Save results
   save_prediction_results(model_results, evaluation, output_dir)
@@ -460,6 +510,672 @@ train_elastic_net <- function(model_df, candidate_features, cfg) {
     feature_stability = feature_counts,
     coefficients = coef_df
   )
+}
+
+
+#' Train Random Forest with proper nested CV
+#'
+#' Uses the same EPV-based feature selection INSIDE each CV fold as elastic net,
+#' ensuring fair comparison and no information leakage.
+#'
+#' @param model_df Modeling dataframe
+#' @param candidate_features All candidate feature names
+#' @param cfg Configuration
+#' @return List with model and CV predictions
+train_random_forest_nested <- function(model_df, candidate_features, cfg) {
+
+  # Check if ranger is available
+
+  if (!requireNamespace("ranger", quietly = TRUE)) {
+    log_warning("    ranger package not installed, skipping Random Forest")
+    return(list(
+      cv_predictions = rep(NA, nrow(model_df)),
+      y_true = as.integer(model_df$outcome == "NonStable"),
+      error = "ranger not installed"
+    ))
+  }
+
+  # Binary outcome: 1 = NonStable, 0 = Stable
+  y <- as.integer(model_df$outcome == "NonStable")
+  sample_ids <- model_df$sample_id
+
+  # EPV constraint
+  n_events <- min(sum(y == 0), sum(y == 1))
+  max_features <- max(2, floor(n_events / 5))
+
+  log_message(sprintf("    EPV constraint: max %d features per fold", max_features))
+
+  # Leave-one-out CV predictions
+  cv_predictions <- numeric(nrow(model_df))
+  cv_fold_features <- list()
+
+  for (i in 1:nrow(model_df)) {
+    train_idx <- setdiff(1:nrow(model_df), i)
+    train_df <- model_df[train_idx, ]
+    y_train <- y[train_idx]
+
+    # Feature selection INSIDE CV fold
+    fold_features <- select_features_in_fold(
+      train_df = train_df,
+      candidate_features = candidate_features,
+      max_features = max_features,
+      cfg = cfg
+    )
+
+    if (length(fold_features) < 2) {
+      fold_features <- candidate_features[1:min(max_features, length(candidate_features))]
+    }
+
+    cv_fold_features[[i]] <- fold_features
+
+    # Prepare data
+    X_train <- train_df %>%
+      dplyr::select(dplyr::all_of(fold_features)) %>%
+      as.data.frame()
+
+    X_test <- model_df[i, fold_features, drop = FALSE] %>%
+      as.data.frame()
+
+    # Impute missing with training median
+    train_medians <- sapply(X_train, median, na.rm = TRUE)
+    for (j in seq_along(fold_features)) {
+      X_train[[j]][is.na(X_train[[j]])] <- train_medians[j]
+      X_test[[j]][is.na(X_test[[j]])] <- train_medians[j]
+    }
+
+    # Add outcome
+    train_data <- X_train
+    train_data$outcome <- factor(y_train, levels = c(0, 1))
+
+    # Fit Random Forest
+    set.seed(PREDICTION_SEED + i)
+    fit <- tryCatch({
+      ranger::ranger(
+        outcome ~ .,
+        data = train_data,
+        num.trees = 500,
+        mtry = max(1, floor(sqrt(length(fold_features)))),
+        min.node.size = 5,
+        probability = TRUE,
+        seed = PREDICTION_SEED + i
+      )
+    }, error = function(e) NULL)
+
+    if (!is.null(fit)) {
+      pred <- predict(fit, data = X_test)$predictions
+      cv_predictions[i] <- pred[, "1"]  # Probability of class 1 (NonStable)
+    } else {
+      cv_predictions[i] <- NA
+    }
+  }
+
+  # Report feature selection consistency
+  feature_counts <- table(unlist(cv_fold_features))
+  log_message("    Feature selection frequency across CV folds:")
+  for (f in names(sort(feature_counts, decreasing = TRUE))[1:min(3, length(feature_counts))]) {
+    log_message(sprintf("      %s: selected in %d/%d folds (%.0f%%)",
+                        f, feature_counts[f], length(cv_fold_features),
+                        100 * feature_counts[f] / length(cv_fold_features)))
+  }
+
+  # Final model with stable features
+  stable_features <- names(feature_counts[feature_counts >= length(cv_fold_features) * 0.5])
+  if (length(stable_features) < 2) {
+    stable_features <- names(sort(feature_counts, decreasing = TRUE))[1:min(max_features, length(feature_counts))]
+  }
+
+  X_final <- model_df %>%
+    dplyr::select(dplyr::all_of(stable_features)) %>%
+    as.data.frame()
+
+  for (j in seq_along(stable_features)) {
+    X_final[[j]][is.na(X_final[[j]])] <- median(X_final[[j]], na.rm = TRUE)
+  }
+
+  X_final$outcome <- factor(y, levels = c(0, 1))
+
+  set.seed(PREDICTION_SEED)
+  final_model <- tryCatch({
+    ranger::ranger(
+      outcome ~ .,
+      data = X_final,
+      num.trees = 500,
+      mtry = max(1, floor(sqrt(length(stable_features)))),
+      min.node.size = 5,
+      probability = TRUE,
+      importance = "permutation",
+      seed = PREDICTION_SEED
+    )
+  }, error = function(e) NULL)
+
+  # Extract importance
+  if (!is.null(final_model)) {
+    imp <- final_model$variable.importance
+    coef_df <- tibble::tibble(
+      feature = names(imp),
+      importance = as.vector(imp)
+    ) %>%
+      dplyr::arrange(dplyr::desc(importance))
+  } else {
+    coef_df <- tibble::tibble(feature = character(), importance = numeric())
+  }
+
+  # Store feature matrix for evaluation (consistent with elastic net)
+  X_final_matrix <- model_df %>%
+    dplyr::select(dplyr::all_of(stable_features)) %>%
+    as.matrix()
+  for (j in seq_along(stable_features)) {
+    X_final_matrix[is.na(X_final_matrix[, j]), j] <- median(X_final_matrix[, j], na.rm = TRUE)
+  }
+
+  list(
+    model = final_model,
+    cv_predictions = cv_predictions,
+    y_true = y,
+    sample_ids = sample_ids,
+    feature_matrix = X_final_matrix,
+    features = stable_features,
+    fold_features = cv_fold_features,
+    feature_stability = feature_counts,
+    importance = coef_df
+  )
+}
+
+
+#' Train XGBoost with proper nested CV
+#'
+#' Uses the same EPV-based feature selection INSIDE each CV fold as elastic net,
+#' ensuring fair comparison and no information leakage.
+#'
+#' @param model_df Modeling dataframe
+#' @param candidate_features All candidate feature names
+#' @param cfg Configuration
+#' @return List with model and CV predictions
+train_xgboost_nested <- function(model_df, candidate_features, cfg) {
+
+  # Check if xgboost is available
+  if (!requireNamespace("xgboost", quietly = TRUE)) {
+    log_warning("    xgboost package not installed, skipping XGBoost")
+    return(list(
+      cv_predictions = rep(NA, nrow(model_df)),
+      y_true = as.integer(model_df$outcome == "NonStable"),
+      error = "xgboost not installed"
+    ))
+  }
+
+  # Binary outcome: 1 = NonStable, 0 = Stable
+  y <- as.integer(model_df$outcome == "NonStable")
+  sample_ids <- model_df$sample_id
+
+  # EPV constraint
+  n_events <- min(sum(y == 0), sum(y == 1))
+  max_features <- max(2, floor(n_events / 5))
+
+  log_message(sprintf("    EPV constraint: max %d features per fold", max_features))
+
+  # Leave-one-out CV predictions
+  cv_predictions <- numeric(nrow(model_df))
+  cv_fold_features <- list()
+
+  for (i in 1:nrow(model_df)) {
+    train_idx <- setdiff(1:nrow(model_df), i)
+    train_df <- model_df[train_idx, ]
+    y_train <- y[train_idx]
+
+    # Feature selection INSIDE CV fold
+    fold_features <- select_features_in_fold(
+      train_df = train_df,
+      candidate_features = candidate_features,
+      max_features = max_features,
+      cfg = cfg
+    )
+
+    if (length(fold_features) < 2) {
+      fold_features <- candidate_features[1:min(max_features, length(candidate_features))]
+    }
+
+    cv_fold_features[[i]] <- fold_features
+
+    # Prepare matrices
+    X_train <- train_df %>%
+      dplyr::select(dplyr::all_of(fold_features)) %>%
+      as.matrix()
+
+    X_test <- model_df[i, fold_features, drop = FALSE] %>%
+      as.matrix()
+
+    # Impute missing with training median
+    train_medians <- apply(X_train, 2, median, na.rm = TRUE)
+    for (j in 1:ncol(X_train)) {
+      X_train[is.na(X_train[, j]), j] <- train_medians[j]
+      X_test[is.na(X_test[, j]), j] <- train_medians[j]
+    }
+
+    # Create DMatrix
+    dtrain <- xgboost::xgb.DMatrix(data = X_train, label = y_train)
+    dtest <- xgboost::xgb.DMatrix(data = X_test)
+
+    # XGBoost parameters (conservative for small data)
+    params <- list(
+      objective = "binary:logistic",
+      eval_metric = "auc",
+      eta = 0.1,
+      max_depth = 3,
+      min_child_weight = 3,
+      subsample = 0.8,
+      colsample_bytree = 0.8
+    )
+
+    # Fit XGBoost with early stopping via internal CV
+    set.seed(PREDICTION_SEED + i)
+    fit <- tryCatch({
+      suppressWarnings({
+        xgboost::xgb.train(
+          params = params,
+          data = dtrain,
+          nrounds = 100,
+          verbose = 0
+        )
+      })
+    }, error = function(e) NULL)
+
+    if (!is.null(fit)) {
+      cv_predictions[i] <- predict(fit, dtest)
+    } else {
+      cv_predictions[i] <- NA
+    }
+  }
+
+  # Report feature selection consistency
+  feature_counts <- table(unlist(cv_fold_features))
+  log_message("    Feature selection frequency across CV folds:")
+  for (f in names(sort(feature_counts, decreasing = TRUE))[1:min(3, length(feature_counts))]) {
+    log_message(sprintf("      %s: selected in %d/%d folds (%.0f%%)",
+                        f, feature_counts[f], length(cv_fold_features),
+                        100 * feature_counts[f] / length(cv_fold_features)))
+  }
+
+  # Final model with stable features
+  stable_features <- names(feature_counts[feature_counts >= length(cv_fold_features) * 0.5])
+  if (length(stable_features) < 2) {
+    stable_features <- names(sort(feature_counts, decreasing = TRUE))[1:min(max_features, length(feature_counts))]
+  }
+
+  X_final <- model_df %>%
+    dplyr::select(dplyr::all_of(stable_features)) %>%
+    as.matrix()
+
+  for (j in 1:ncol(X_final)) {
+    X_final[is.na(X_final[, j]), j] <- median(X_final[, j], na.rm = TRUE)
+  }
+
+  dtrain_final <- xgboost::xgb.DMatrix(data = X_final, label = y)
+
+  params <- list(
+    objective = "binary:logistic",
+    eval_metric = "auc",
+    eta = 0.1,
+    max_depth = 3,
+    min_child_weight = 3,
+    subsample = 0.8,
+    colsample_bytree = 0.8
+  )
+
+  set.seed(PREDICTION_SEED)
+  final_model <- tryCatch({
+    suppressWarnings({
+      xgboost::xgb.train(
+        params = params,
+        data = dtrain_final,
+        nrounds = 100,
+        verbose = 0
+      )
+    })
+  }, error = function(e) NULL)
+
+  # Extract importance
+  if (!is.null(final_model)) {
+    imp <- xgboost::xgb.importance(model = final_model)
+    coef_df <- tibble::tibble(
+      feature = imp$Feature,
+      importance = imp$Gain
+    ) %>%
+      dplyr::arrange(dplyr::desc(importance))
+  } else {
+    coef_df <- tibble::tibble(feature = character(), importance = numeric())
+  }
+
+  # Store feature matrix for evaluation (consistent with elastic net)
+  feature_matrix <- model_df %>%
+    dplyr::select(dplyr::all_of(stable_features)) %>%
+    as.matrix()
+  for (j in 1:ncol(feature_matrix)) {
+    feature_matrix[is.na(feature_matrix[, j]), j] <- median(feature_matrix[, j], na.rm = TRUE)
+  }
+
+  list(
+    model = final_model,
+    cv_predictions = cv_predictions,
+    y_true = y,
+    sample_ids = sample_ids,
+    feature_matrix = feature_matrix,
+    features = stable_features,
+    fold_features = cv_fold_features,
+    feature_stability = feature_counts,
+    importance = coef_df
+  )
+}
+
+
+#' Compare models from nested CV
+#'
+#' Compares CV predictions from multiple models and determines the best one.
+#'
+#' @param all_model_results List of model results
+#' @param model_data Original modeling data
+#' @return List with comparison results and best model name
+compare_nested_cv_models <- function(all_model_results, model_data) {
+
+  comparison_results <- lapply(names(all_model_results), function(model_name) {
+    res <- all_model_results[[model_name]]
+
+    # Skip if error
+    if (!is.null(res$error)) {
+      return(data.frame(
+        model = model_name,
+        model_type = res$model_type %||% model_name,
+        auc = NA,
+        auc_ci_lower = NA,
+        auc_ci_upper = NA,
+        pr_auc = NA,
+        n_features = 0,
+        status = "failed"
+      ))
+    }
+
+    # Calculate AUC
+    valid_idx <- !is.na(res$cv_predictions)
+    if (sum(valid_idx) < 10) {
+      return(data.frame(
+        model = model_name,
+        model_type = res$model_type %||% model_name,
+        auc = NA,
+        auc_ci_lower = NA,
+        auc_ci_upper = NA,
+        pr_auc = NA,
+        n_features = length(res$features),
+        status = "insufficient_predictions"
+      ))
+    }
+
+    roc_obj <- tryCatch({
+      # Use auto-detect for direction (consistent with evaluate_model)
+      # This handles cases where feature coefficients might be negative
+      pROC::roc(
+        response = res$y_true[valid_idx],
+        predictor = res$cv_predictions[valid_idx],
+        quiet = TRUE
+      )
+    }, error = function(e) NULL)
+
+    if (is.null(roc_obj)) {
+      return(data.frame(
+        model = model_name,
+        model_type = res$model_type %||% model_name,
+        auc = NA,
+        auc_ci_lower = NA,
+        auc_ci_upper = NA,
+        pr_auc = NA,
+        n_features = length(res$features),
+        status = "roc_failed"
+      ))
+    }
+
+    auc_val <- as.numeric(pROC::auc(roc_obj))
+    auc_ci <- tryCatch(pROC::ci.auc(roc_obj), error = function(e) c(NA, NA, NA))
+
+    # Calculate PR-AUC
+    pr_auc <- tryCatch({
+      PRROC::pr.curve(
+        scores.class0 = res$cv_predictions[valid_idx & res$y_true == 1],
+        scores.class1 = res$cv_predictions[valid_idx & res$y_true == 0]
+      )$auc.integral
+    }, error = function(e) NA)
+
+    data.frame(
+      model = model_name,
+      model_type = res$model_type %||% model_name,
+      auc = auc_val,
+      auc_ci_lower = auc_ci[1],
+      auc_ci_upper = auc_ci[3],
+      pr_auc = pr_auc,
+      n_features = length(res$features),
+      status = "success"
+    )
+  })
+
+  comparison_df <- do.call(rbind, comparison_results)
+
+  # Find best model by AUC
+  valid_models <- comparison_df$status == "success" & !is.na(comparison_df$auc)
+  if (any(valid_models)) {
+    best_idx <- which.max(comparison_df$auc[valid_models])
+    best_model <- comparison_df$model[valid_models][best_idx]
+  } else {
+    best_model <- names(all_model_results)[1]
+  }
+
+  # Log comparison
+  log_message("  Model Comparison (LOOCV):")
+  for (i in 1:nrow(comparison_df)) {
+    if (comparison_df$status[i] == "success") {
+      marker <- if (comparison_df$model[i] == best_model) " *** BEST ***" else ""
+      log_message(sprintf("    %s: AUC=%.3f (95%% CI: %.3f-%.3f), PR-AUC=%.3f, %d features%s",
+                          comparison_df$model_type[i],
+                          comparison_df$auc[i],
+                          comparison_df$auc_ci_lower[i],
+                          comparison_df$auc_ci_upper[i],
+                          comparison_df$pr_auc[i],
+                          comparison_df$n_features[i],
+                          marker))
+    } else {
+      log_message(sprintf("    %s: FAILED (%s)",
+                          comparison_df$model_type[i],
+                          comparison_df$status[i]))
+    }
+  }
+
+  list(
+    comparison = comparison_df,
+    best_model = best_model
+  )
+}
+
+
+#' Generate model comparison visualizations
+#'
+#' Creates plots comparing all models from nested CV.
+#'
+#' @param model_comparison Comparison results
+#' @param all_model_results List of all model results
+#' @param output_dir Output directory
+generate_model_comparison_plots <- function(model_comparison, all_model_results, output_dir) {
+
+  comparison_df <- model_comparison$comparison %>%
+    dplyr::filter(status == "success")
+
+  if (nrow(comparison_df) == 0) {
+    log_warning("  No successful models to plot")
+    return(invisible(NULL))
+  }
+
+  # 1. AUC Comparison Bar Plot
+  tryCatch({
+    comparison_df <- comparison_df %>%
+      dplyr::mutate(
+        is_best = model == model_comparison$best_model,
+        label = sprintf("%.3f\n(%.3f-%.3f)", auc, auc_ci_lower, auc_ci_upper)
+      )
+
+    p_auc <- ggplot2::ggplot(comparison_df,
+                              ggplot2::aes(x = stats::reorder(model_type, auc),
+                                           y = auc, fill = is_best)) +
+      ggplot2::geom_col(width = 0.7) +
+      ggplot2::geom_errorbar(ggplot2::aes(ymin = auc_ci_lower, ymax = auc_ci_upper),
+                              width = 0.2) +
+      ggplot2::geom_text(ggplot2::aes(label = sprintf("%.3f", auc)),
+                         hjust = -0.1, size = 4) +
+      ggplot2::scale_fill_manual(values = c("TRUE" = "#2ECC71", "FALSE" = "#3498DB"),
+                                  guide = "none") +
+      ggplot2::coord_flip() +
+      ggplot2::labs(
+        title = "Model Comparison: AUC-ROC",
+        subtitle = "Leave-One-Patient-Out Cross-Validation with Nested Feature Selection",
+        x = NULL,
+        y = "Cross-Validated AUC"
+      ) +
+      ggplot2::theme_minimal(base_size = 12) +
+      ggplot2::theme(
+        panel.grid.major.y = ggplot2::element_blank(),
+        plot.title = ggplot2::element_text(face = "bold")
+      ) +
+      ggplot2::ylim(0, min(1.15, max(comparison_df$auc, na.rm = TRUE) * 1.15))
+
+    ggplot2::ggsave(file.path(output_dir, "model_comparison_auc.pdf"),
+                    p_auc, width = 8, height = 5)
+    log_message("  Saved model comparison AUC plot")
+  }, error = function(e) {
+    log_warning(sprintf("  Could not create AUC comparison plot: %s", e$message))
+  })
+
+  # 2. Combined ROC Curves
+  tryCatch({
+    roc_data_list <- lapply(names(all_model_results), function(name) {
+      res <- all_model_results[[name]]
+      if (!is.null(res$error) || all(is.na(res$cv_predictions))) return(NULL)
+
+      valid_idx <- !is.na(res$cv_predictions)
+      # Use auto-detect for direction (consistent with evaluate_model)
+      roc_obj <- pROC::roc(
+        response = res$y_true[valid_idx],
+        predictor = res$cv_predictions[valid_idx],
+        quiet = TRUE
+      )
+
+      data.frame(
+        sensitivity = roc_obj$sensitivities,
+        specificity = roc_obj$specificities,
+        model = res$model_type %||% name
+      )
+    })
+
+    roc_data <- dplyr::bind_rows(roc_data_list[!sapply(roc_data_list, is.null)])
+
+    if (nrow(roc_data) > 0) {
+      # Add AUC to legend
+      roc_data <- roc_data %>%
+        dplyr::left_join(
+          comparison_df %>% dplyr::select(model_type, auc) %>%
+            dplyr::rename(model = model_type),
+          by = "model"
+        ) %>%
+        dplyr::mutate(model_label = sprintf("%s (AUC=%.3f)", model, auc))
+
+      p_roc <- ggplot2::ggplot(roc_data,
+                                ggplot2::aes(x = 1 - specificity, y = sensitivity,
+                                             color = model_label)) +
+        ggplot2::geom_line(linewidth = 1) +
+        ggplot2::geom_abline(intercept = 0, slope = 1, linetype = "dashed", color = "gray50") +
+        ggplot2::scale_color_brewer(palette = "Set1") +
+        ggplot2::labs(
+          title = "ROC Curves: Model Comparison",
+          subtitle = "LOOCV with EPV-Based Feature Selection (No Leakage)",
+          x = "False Positive Rate (1 - Specificity)",
+          y = "True Positive Rate (Sensitivity)",
+          color = "Model"
+        ) +
+        ggplot2::theme_minimal(base_size = 12) +
+        ggplot2::theme(
+          legend.position = "bottom",
+          legend.direction = "vertical",
+          plot.title = ggplot2::element_text(face = "bold")
+        ) +
+        ggplot2::coord_equal()
+
+      ggplot2::ggsave(file.path(output_dir, "model_comparison_roc.pdf"),
+                      p_roc, width = 8, height = 8)
+      log_message("  Saved ROC comparison plot")
+    }
+  }, error = function(e) {
+    log_warning(sprintf("  Could not create ROC comparison plot: %s", e$message))
+  })
+
+  # 3. Feature Importance Comparison
+  tryCatch({
+    importance_list <- lapply(names(all_model_results), function(name) {
+      res <- all_model_results[[name]]
+      if (!is.null(res$error)) return(NULL)
+
+      # Get importance/coefficients
+      if (!is.null(res$coefficients) && nrow(res$coefficients) > 0) {
+        imp_df <- res$coefficients %>%
+          dplyr::mutate(
+            model = res$model_type %||% name,
+            importance = if ("coefficient" %in% names(.)) abs(coefficient) else importance
+          ) %>%
+          dplyr::select(feature, importance, model)
+        return(imp_df)
+      } else if (!is.null(res$importance) && nrow(res$importance) > 0) {
+        imp_df <- res$importance %>%
+          dplyr::mutate(model = res$model_type %||% name) %>%
+          dplyr::select(feature, importance, model)
+        return(imp_df)
+      }
+      return(NULL)
+    })
+
+    importance_df <- dplyr::bind_rows(importance_list[!sapply(importance_list, is.null)])
+
+    if (nrow(importance_df) > 0) {
+      # Get top features across all models
+      top_features <- importance_df %>%
+        dplyr::group_by(feature) %>%
+        dplyr::summarise(max_imp = max(importance, na.rm = TRUE), .groups = "drop") %>%
+        dplyr::arrange(dplyr::desc(max_imp)) %>%
+        dplyr::slice_head(n = 10) %>%
+        dplyr::pull(feature)
+
+      importance_plot_df <- importance_df %>%
+        dplyr::filter(feature %in% top_features) %>%
+        dplyr::mutate(feature = factor(feature, levels = rev(top_features)))
+
+      p_imp <- ggplot2::ggplot(importance_plot_df,
+                                ggplot2::aes(x = feature, y = importance, fill = model)) +
+        ggplot2::geom_col(position = "dodge", width = 0.7) +
+        ggplot2::scale_fill_brewer(palette = "Set1") +
+        ggplot2::coord_flip() +
+        ggplot2::labs(
+          title = "Feature Importance Comparison",
+          subtitle = "Top 10 features across all models",
+          x = NULL,
+          y = "Importance",
+          fill = "Model"
+        ) +
+        ggplot2::theme_minimal(base_size = 12) +
+        ggplot2::theme(
+          legend.position = "bottom",
+          plot.title = ggplot2::element_text(face = "bold")
+        )
+
+      ggplot2::ggsave(file.path(output_dir, "model_comparison_importance.pdf"),
+                      p_imp, width = 10, height = 7)
+      log_message("  Saved feature importance comparison plot")
+    }
+  }, error = function(e) {
+    log_warning(sprintf("  Could not create importance comparison plot: %s", e$message))
+  })
+
+  invisible(NULL)
 }
 
 
@@ -1797,7 +2513,9 @@ save_prediction_results <- function(model_results, evaluation, output_dir) {
 #' @return NULL (invisible)
 load_benchmarking_packages <- function() {
   required_pkgs <- c("tidymodels", "ranger", "xgboost", "glmnet", "vip",
-                     "probably", "finetune", "workflowsets", "broom")
+                     "probably", "workflowsets", "broom")
+  # GPfit is optional - enables Bayesian optimization via tune::tune_bayes
+  optional_pkgs <- c("GPfit")
 
   for (pkg in required_pkgs) {
     if (!requireNamespace(pkg, quietly = TRUE)) {
@@ -2099,7 +2817,7 @@ prepare_benchmarking_data <- function(unified_df, hla_results = NULL, cfg = NULL
     available_features <- intersect(fallback_features, names(unified_df))
   }
 
-  log_message(sprintf("    Selected %d features for modeling", length(available_features)))
+  log_message(sprintf("    Initial candidate features: %d", length(available_features)))
 
   # Prepare outcome variable
   if (!"status_3mo" %in% names(unified_df)) {
@@ -2209,11 +2927,64 @@ prepare_benchmarking_data <- function(unified_df, hla_results = NULL, cfg = NULL
     }
   }
 
+  # ===========================================================================
+  # EPV-BASED FEATURE PRE-SELECTION (like legacy elastic net)
+  # ===========================================================================
+  # This prevents overfitting by limiting features based on Events Per Variable
+  # Rule of thumb: need at least 5-10 events per predictor variable
+
+  n_stable <- sum(patient_df$outcome == "Stable")
+  n_nonstable <- sum(patient_df$outcome == "NonStable")
+  min_events <- min(n_stable, n_nonstable)
+
+  # EPV = 5 is aggressive, EPV = 10 is conservative
+  # For tree-based models, we can be slightly less conservative than for regression
+  epv_ratio <- cfg$benchmarking$epv_ratio %||% 5
+  max_features_epv <- floor(min_events / epv_ratio)
+
+  log_message(sprintf("    EPV constraint: %d events / %d = max %d features",
+                      min_events, epv_ratio, max_features_epv))
+
+  # If we have more features than EPV allows, pre-select using univariate association
+  if (length(available_features) > max_features_epv && max_features_epv >= 2) {
+    log_message(sprintf("    Applying univariate pre-selection (%d -> %d features)",
+                        length(available_features), max_features_epv))
+
+    # Calculate univariate p-values (Wilcoxon test for robustness)
+    univariate_stats <- sapply(available_features, function(f) {
+      tryCatch({
+        # Use Wilcoxon rank-sum test (robust to non-normality)
+        test_result <- wilcox.test(patient_df[[f]] ~ patient_df$outcome)
+        list(p_value = test_result$p.value,
+             auc = as.numeric(pROC::auc(pROC::roc(patient_df$outcome, patient_df[[f]],
+                                                   levels = c("Stable", "NonStable"),
+                                                   direction = "<", quiet = TRUE))))
+      }, error = function(e) {
+        list(p_value = 1, auc = 0.5)
+      })
+    }, simplify = FALSE)
+
+    # Rank by AUC (better than p-value for predictive relevance)
+    feature_aucs <- sapply(univariate_stats, function(x) x$auc)
+    feature_pvals <- sapply(univariate_stats, function(x) x$p_value)
+
+    # Select top features by AUC
+    top_features <- names(sort(abs(feature_aucs - 0.5), decreasing = TRUE))[1:max_features_epv]
+
+    # Log which features were selected
+    log_message("    Top features by univariate AUC:")
+    for (f in top_features[1:min(5, length(top_features))]) {
+      log_message(sprintf("      %s: AUC=%.3f, p=%.4f",
+                          f, feature_aucs[f], feature_pvals[f]))
+    }
+
+    available_features <- top_features
+  }
+
   log_message(sprintf("    Final dataset: %d patients, %d features",
                       nrow(patient_df), length(available_features)))
   log_message(sprintf("    Outcome distribution: Stable=%d, NonStable=%d",
-                      sum(patient_df$outcome == "Stable"),
-                      sum(patient_df$outcome == "NonStable")))
+                      n_stable, n_nonstable))
 
   list(
     data = patient_df,
@@ -2835,17 +3606,18 @@ tune_best_model <- function(data, outcome, features, best_model_name, cv_folds, 
 
   bayes_results <- NULL
 
-  # Check if finetune is available for Bayesian optimization
-  if (tuning_method == "bayes" && requireNamespace("finetune", quietly = TRUE)) {
+  # Check if tune_bayes is available (requires GPfit package)
+  if (tuning_method == "bayes" && requireNamespace("GPfit", quietly = TRUE)) {
     tryCatch({
-      bayes_results <- finetune::tune_bayes(
+      # tune_bayes is in the tune package, not finetune
+      bayes_results <- tune::tune_bayes(
         wf,
         resamples = cv_folds$folds,
         param_info = model_spec$params,
         initial = 10,
         iter = bayes_iter,
         metrics = yardstick::metric_set(yardstick::roc_auc, yardstick::pr_auc),
-        control = finetune::control_bayes(
+        control = tune::control_bayes(
           verbose = FALSE,
           no_improve = 10,
           save_pred = TRUE
@@ -2858,6 +3630,8 @@ tune_best_model <- function(data, outcome, features, best_model_name, cv_folds, 
       log_warning(sprintf("    Bayesian optimization failed: %s. Falling back to grid search.", e$message))
       bayes_results <- NULL
     })
+  } else if (tuning_method == "bayes") {
+    log_message("    Note: GPfit package not installed, using grid search instead of Bayesian optimization")
   }
 
   # Fallback to grid search if Bayesian fails or not requested

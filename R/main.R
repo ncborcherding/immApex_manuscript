@@ -264,43 +264,28 @@ run_pipeline <- function(
     unified_df <- get_unified_df(results, cfg)
 
     # =========================================================================
-    # STEP 6a: MODEL BENCHMARKING (PRIMARY WORKFLOW)
-    # This is the main prediction pipeline:
-    # - Compares multiple model types (RF, XGBoost, Elastic Net)
+    # STEP 6a: MULTI-MODEL COMPARISON WITH PROPER NESTED CV
+    # This is the primary prediction pipeline:
+    # - Compares Elastic Net, Random Forest, and XGBoost
+    # - Uses EPV-based feature selection INSIDE each CV fold (no leakage)
+    # - Leave-One-Patient-Out cross-validation
     # - Selects best model based on CV-AUC
-    # - Fine-tunes selected model with Bayesian optimization
-    # - Generates final ROC, PR curves, and comprehensive evaluation
+    # - Generates ROC, PR curves, and feature importance comparison
     # =========================================================================
     log_message("")
-    log_message("STEP 6a: MODEL BENCHMARKING & SELECTION")
-    log_message("---------------------------------------")
-    results$benchmarking <- tryCatch({
-      run_predictive_benchmarking(cfg, unified_df, hla_results = results$hla)
-    }, error = function(e) {
-      log_warning(sprintf("Model benchmarking failed: %s", e$message))
-      list(status = "failed", reason = e$message)
-    })
-
-    # =========================================================================
-    # STEP 6b: SIMPLE ELASTIC NET (LEGACY/COMPARISON)
-    # Quick single-model approach for comparison with benchmarked model
-    # =========================================================================
-    log_message("")
-    log_message("STEP 6b: SIMPLE ELASTIC NET (for comparison)")
-    log_message("---------------------------------------------")
     results$predictions <- tryCatch({
       run_predictions(cfg, unified_df)
     }, error = function(e) {
-      log_warning(sprintf("Simple prediction failed: %s", e$message))
+      log_warning(sprintf("Predictive modeling failed: %s", e$message))
       list(status = "failed", reason = e$message)
     })
 
     # =========================================================================
-    # STEP 6c: ROBUSTNESS ANALYSIS
+    # STEP 6b: ROBUSTNESS ANALYSIS
     # Test generalizability across induction therapy subgroups
     # =========================================================================
     log_message("")
-    log_message("STEP 6c: ROBUSTNESS ANALYSIS")
+    log_message("STEP 6b: ROBUSTNESS ANALYSIS")
     log_message("----------------------------")
     results$robustness <- tryCatch({
       run_robustness_analysis(cfg, unified_df)
