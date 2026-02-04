@@ -2083,15 +2083,7 @@ prepare_benchmarking_data <- function(unified_df, hla_results = NULL, cfg = NULL
     dplyr::filter(n_missing < length(available_features) * 0.5) %>%
     dplyr::select(-n_missing)
 
-  # Handle remaining missing values with median imputation
-  for (feat in available_features) {
-    if (any(is.na(patient_df[[feat]]))) {
-      med_val <- median(patient_df[[feat]], na.rm = TRUE)
-      patient_df[[feat]][is.na(patient_df[[feat]])] <- med_val
-    }
-  }
-
-  # Add HLA features if available
+  # Add HLA features if available (before imputation so they get imputed too)
   if (!is.null(hla_results) && !is.null(hla_results$hla_processed)) {
     hla_features <- c("total_mismatches", "a_mismatches", "b_mismatches",
                       "recip_homozygous_count")
@@ -2108,11 +2100,55 @@ prepare_benchmarking_data <- function(unified_df, hla_results = NULL, cfg = NULL
     log_message(sprintf("    Added %d HLA features", length(new_hla_features)))
   }
 
+  # Handle remaining missing values with median imputation
+  # (AFTER HLA join so HLA features also get imputed)
+  for (feat in available_features) {
+    if (feat %in% names(patient_df) && any(is.na(patient_df[[feat]]))) {
+      med_val <- median(patient_df[[feat]], na.rm = TRUE)
+      if (!is.na(med_val)) {
+        patient_df[[feat]][is.na(patient_df[[feat]])] <- med_val
+      } else {
+        # If all values are NA, remove this feature
+        available_features <- setdiff(available_features, feat)
+        log_message(sprintf("    Removed feature %s (all NA)", feat))
+      }
+    }
+  }
+
+  # Replace Inf/-Inf with NA, then impute
+  for (feat in available_features) {
+    if (feat %in% names(patient_df)) {
+      # Replace infinite values with NA
+      patient_df[[feat]][is.infinite(patient_df[[feat]])] <- NA
+      # Re-impute any new NAs
+      if (any(is.na(patient_df[[feat]]))) {
+        med_val <- median(patient_df[[feat]], na.rm = TRUE)
+        if (!is.na(med_val)) {
+          patient_df[[feat]][is.na(patient_df[[feat]])] <- med_val
+        }
+      }
+    }
+  }
+
   # Final feature selection (remove any with zero variance)
   feature_vars <- sapply(available_features, function(f) {
-    if (f %in% names(patient_df)) var(patient_df[[f]], na.rm = TRUE) else 0
+    if (f %in% names(patient_df)) {
+      v <- var(patient_df[[f]], na.rm = TRUE)
+      if (is.na(v) || is.infinite(v)) 0 else v
+    } else {
+      0
+    }
   })
   available_features <- available_features[feature_vars > 1e-10]
+
+  # Final check: ensure no NAs remain in selected features
+  for (feat in available_features) {
+    if (feat %in% names(patient_df) && any(is.na(patient_df[[feat]]))) {
+      # Last resort: fill with 0
+      patient_df[[feat]][is.na(patient_df[[feat]])] <- 0
+      log_message(sprintf("    Warning: filled remaining NAs in %s with 0", feat))
+    }
+  }
 
   log_message(sprintf("    Final dataset: %d patients, %d features",
                       nrow(patient_df), length(available_features)))
@@ -2144,75 +2180,99 @@ define_model_specifications <- function(cfg = NULL) {
   bench_cfg <- cfg$benchmarking
 
   # Random Forest parameters
-  rf_trees <- bench_cfg$rf_trees %||% 500
-  rf_mtry_range <- bench_cfg$rf_mtry_range %||% c(2, 10)
-  rf_min_n_range <- bench_cfg$rf_min_n_range %||% c(2, 20)
+  rf_trees <- as.integer(bench_cfg$rf_trees %||% 500)
+  rf_mtry_range <- as.integer(bench_cfg$rf_mtry_range %||% c(2, 10))
+  rf_min_n_range <- as.integer(bench_cfg$rf_min_n_range %||% c(2, 20))
 
   # XGBoost parameters
-  xgb_trees <- bench_cfg$xgb_trees %||% 500
-  xgb_tree_depth_range <- bench_cfg$xgb_tree_depth_range %||% c(3, 8)
-  xgb_learn_rate_range <- bench_cfg$xgb_learn_rate_range %||% c(-3, -1)  # log10 scale
-  xgb_min_n_range <- bench_cfg$xgb_min_n_range %||% c(2, 15)
+  xgb_trees <- as.integer(bench_cfg$xgb_trees %||% 500)
+  xgb_tree_depth_range <- as.integer(bench_cfg$xgb_tree_depth_range %||% c(3, 8))
+  # learn_rate uses log10 transform internally, so range should be on ORIGINAL scale
+  xgb_learn_rate_range <- as.numeric(bench_cfg$xgb_learn_rate_range %||% c(0.001, 0.1))
+  xgb_min_n_range <- as.integer(bench_cfg$xgb_min_n_range %||% c(2, 15))
 
   # Elastic Net parameters
-  en_penalty_range <- bench_cfg$en_penalty_range %||% c(-4, 0)  # log10 scale
-  en_mixture_range <- bench_cfg$en_mixture_range %||% c(0, 1)
+  # penalty uses log10 transform internally, so range should be on ORIGINAL scale
+  en_penalty_range <- as.numeric(bench_cfg$en_penalty_range %||% c(0.0001, 1))
+  en_mixture_range <- as.numeric(bench_cfg$en_mixture_range %||% c(0, 1))
 
   # Random Forest (ranger)
-  specs$random_forest <- list(
-    name = "Random Forest",
-    spec = parsnip::rand_forest(
-      mtry = tune::tune(),
-      min_n = tune::tune(),
-      trees = rf_trees
-    ) %>%
-      parsnip::set_engine("ranger", importance = "impurity") %>%
-      parsnip::set_mode("classification"),
+  specs$random_forest <- tryCatch({
+    list(
+      name = "Random Forest",
+      spec = parsnip::rand_forest(
+        mtry = tune::tune(),
+        min_n = tune::tune(),
+        trees = rf_trees
+      ) %>%
+        parsnip::set_engine("ranger", importance = "impurity") %>%
+        parsnip::set_mode("classification"),
 
-    # Tuning parameters
-    params = dials::parameters(
-      dials::mtry(range = c(as.integer(rf_mtry_range[1]), as.integer(rf_mtry_range[2]))),
-      dials::min_n(range = c(as.integer(rf_min_n_range[1]), as.integer(rf_min_n_range[2])))
+      # Tuning parameters
+      params = dials::parameters(
+        dials::mtry(range = c(rf_mtry_range[1], rf_mtry_range[2])),
+        dials::min_n(range = c(rf_min_n_range[1], rf_min_n_range[2]))
+      )
     )
-  )
+  }, error = function(e) {
+    log_warning(sprintf("Could not create Random Forest spec: %s", e$message))
+    NULL
+  })
 
   # XGBoost
-  specs$xgboost <- list(
-    name = "XGBoost",
-    spec = parsnip::boost_tree(
-      mtry = tune::tune(),
-      min_n = tune::tune(),
-      trees = tune::tune(),
-      learn_rate = tune::tune(),
-      tree_depth = tune::tune()
-    ) %>%
-      parsnip::set_engine("xgboost") %>%
-      parsnip::set_mode("classification"),
+  specs$xgboost <- tryCatch({
+    list(
+      name = "XGBoost",
+      spec = parsnip::boost_tree(
+        mtry = tune::tune(),
+        min_n = tune::tune(),
+        trees = tune::tune(),
+        learn_rate = tune::tune(),
+        tree_depth = tune::tune()
+      ) %>%
+        parsnip::set_engine("xgboost") %>%
+        parsnip::set_mode("classification"),
 
-    params = dials::parameters(
-      dials::mtry(range = c(as.integer(rf_mtry_range[1]), as.integer(rf_mtry_range[2]))),
-      dials::min_n(range = c(as.integer(xgb_min_n_range[1]), as.integer(xgb_min_n_range[2]))),
-      dials::trees(range = c(50L, as.integer(xgb_trees))),
-      dials::learn_rate(range = c(xgb_learn_rate_range[1], xgb_learn_rate_range[2])),
-      dials::tree_depth(range = c(as.integer(xgb_tree_depth_range[1]), as.integer(xgb_tree_depth_range[2])))
+      params = dials::parameters(
+        dials::mtry(range = c(rf_mtry_range[1], rf_mtry_range[2])),
+        dials::min_n(range = c(xgb_min_n_range[1], xgb_min_n_range[2])),
+        dials::trees(range = c(50L, xgb_trees)),
+        dials::learn_rate(range = c(xgb_learn_rate_range[1], xgb_learn_rate_range[2])),
+        dials::tree_depth(range = c(xgb_tree_depth_range[1], xgb_tree_depth_range[2]))
+      )
     )
-  )
+  }, error = function(e) {
+    log_warning(sprintf("Could not create XGBoost spec: %s", e$message))
+    NULL
+  })
 
   # Elastic Net (glmnet)
-  specs$elastic_net <- list(
-    name = "Elastic Net",
-    spec = parsnip::logistic_reg(
-      penalty = tune::tune(),
-      mixture = tune::tune()
-    ) %>%
-      parsnip::set_engine("glmnet") %>%
-      parsnip::set_mode("classification"),
+  specs$elastic_net <- tryCatch({
+    list(
+      name = "Elastic Net",
+      spec = parsnip::logistic_reg(
+        penalty = tune::tune(),
+        mixture = tune::tune()
+      ) %>%
+        parsnip::set_engine("glmnet") %>%
+        parsnip::set_mode("classification"),
 
-    params = dials::parameters(
-      dials::penalty(range = c(en_penalty_range[1], en_penalty_range[2])),  # log10 scale
-      dials::mixture(range = c(en_mixture_range[1], en_mixture_range[2]))
+      params = dials::parameters(
+        dials::penalty(range = c(en_penalty_range[1], en_penalty_range[2])),
+        dials::mixture(range = c(en_mixture_range[1], en_mixture_range[2]))
+      )
     )
-  )
+  }, error = function(e) {
+    log_warning(sprintf("Could not create Elastic Net spec: %s", e$message))
+    NULL
+  })
+
+  # Remove any NULL entries (failed specifications)
+  specs <- specs[!sapply(specs, is.null)]
+
+  if (length(specs) == 0) {
+    stop("No model specifications could be created. Check package availability.")
+  }
 
   log_message(sprintf("    Defined %d model specifications", length(specs)))
 
@@ -2276,13 +2336,37 @@ create_lopo_folds <- function(data, group_var) {
 #' @return List with comparison results
 compare_benchmark_models <- function(data, outcome, features, model_specs, cv_folds, output_dir) {
 
-  # Create recipe
+  # Prepare data subset for modeling
+  model_data <- data %>% dplyr::select(dplyr::all_of(c(outcome, features)))
+
+  # Replace any NaN/Inf values with NA before recipe
+  for (col in features) {
+    if (col %in% names(model_data) && is.numeric(model_data[[col]])) {
+      model_data[[col]][is.nan(model_data[[col]])] <- NA
+      model_data[[col]][is.infinite(model_data[[col]])] <- NA
+    }
+  }
+
+  # Log NA summary before recipe
+  na_counts <- colSums(is.na(model_data))
+  if (any(na_counts > 0)) {
+    log_message(sprintf("    Note: %d features have missing values (will be imputed)",
+                        sum(na_counts > 0)))
+  }
+
+  # Create recipe with imputation and preprocessing
   recipe <- recipes::recipe(
     formula = as.formula(paste(outcome, "~ .")),
-    data = data %>% dplyr::select(dplyr::all_of(c(outcome, features)))
+    data = model_data
   ) %>%
-    recipes::step_normalize(recipes::all_numeric_predictors()) %>%
-    recipes::step_zv(recipes::all_predictors())
+    # Impute missing values with median (before normalization)
+    recipes::step_impute_median(recipes::all_numeric_predictors()) %>%
+    # Remove zero-variance predictors
+    recipes::step_zv(recipes::all_predictors()) %>%
+    # Remove highly correlated predictors (keeps model stable)
+    recipes::step_corr(recipes::all_numeric_predictors(), threshold = 0.95) %>%
+    # Normalize numeric predictors
+    recipes::step_normalize(recipes::all_numeric_predictors())
 
   # Create workflow set
   model_list <- lapply(names(model_specs), function(name) {
@@ -2416,13 +2500,30 @@ tune_best_model <- function(data, outcome, features, best_model_name, cv_folds, 
   model_specs <- define_model_specifications(cfg)
   model_spec <- model_specs[[best_model_name]]
 
-  # Create recipe
+  # Prepare data subset for modeling
+  model_data <- data %>% dplyr::select(dplyr::all_of(c(outcome, features)))
+
+  # Replace any NaN/Inf values with NA before recipe
+  for (col in features) {
+    if (col %in% names(model_data) && is.numeric(model_data[[col]])) {
+      model_data[[col]][is.nan(model_data[[col]])] <- NA
+      model_data[[col]][is.infinite(model_data[[col]])] <- NA
+    }
+  }
+
+  # Create recipe with imputation and preprocessing
   recipe <- recipes::recipe(
     formula = as.formula(paste(outcome, "~ .")),
-    data = data %>% dplyr::select(dplyr::all_of(c(outcome, features)))
+    data = model_data
   ) %>%
-    recipes::step_normalize(recipes::all_numeric_predictors()) %>%
-    recipes::step_zv(recipes::all_predictors())
+    # Impute missing values with median (before normalization)
+    recipes::step_impute_median(recipes::all_numeric_predictors()) %>%
+    # Remove zero-variance predictors
+    recipes::step_zv(recipes::all_predictors()) %>%
+    # Remove highly correlated predictors (keeps model stable)
+    recipes::step_corr(recipes::all_numeric_predictors(), threshold = 0.95) %>%
+    # Normalize numeric predictors
+    recipes::step_normalize(recipes::all_numeric_predictors())
 
   # Create workflow
   wf <- workflows::workflow() %>%
@@ -2747,13 +2848,29 @@ evaluate_hla_contribution <- function(cfg, unified_df, hla_results, benchmark_re
   # Fit model WITH HLA features
   log_message("  Fitting model with HLA features...")
 
+  # Prepare data and clean NaN/Inf values
+  data_with_features <- model_data_with_hla$data %>%
+    dplyr::select(dplyr::all_of(c(model_data_with_hla$outcome, model_data_with_hla$features)))
+
+  for (col in model_data_with_hla$features) {
+    if (col %in% names(data_with_features) && is.numeric(data_with_features[[col]])) {
+      data_with_features[[col]][is.nan(data_with_features[[col]])] <- NA
+      data_with_features[[col]][is.infinite(data_with_features[[col]])] <- NA
+    }
+  }
+
   recipe_with <- recipes::recipe(
     formula = as.formula(paste(model_data_with_hla$outcome, "~ .")),
-    data = model_data_with_hla$data %>%
-      dplyr::select(dplyr::all_of(c(model_data_with_hla$outcome, model_data_with_hla$features)))
+    data = data_with_features
   ) %>%
-    recipes::step_normalize(recipes::all_numeric_predictors()) %>%
-    recipes::step_zv(recipes::all_predictors())
+    # Impute missing values with median (before normalization)
+    recipes::step_impute_median(recipes::all_numeric_predictors()) %>%
+    # Remove zero-variance predictors
+    recipes::step_zv(recipes::all_predictors()) %>%
+    # Remove highly correlated predictors
+    recipes::step_corr(recipes::all_numeric_predictors(), threshold = 0.95) %>%
+    # Normalize numeric predictors
+    recipes::step_normalize(recipes::all_numeric_predictors())
 
   wf_with <- workflows::workflow() %>%
     workflows::add_recipe(recipe_with) %>%
@@ -2777,13 +2894,29 @@ evaluate_hla_contribution <- function(cfg, unified_df, hla_results, benchmark_re
 
   features_no_hla <- setdiff(model_data_with_hla$features, hla_features)
 
+  # Prepare data and clean NaN/Inf values
+  data_without_features <- model_data_with_hla$data %>%
+    dplyr::select(dplyr::all_of(c(model_data_no_hla$outcome, features_no_hla)))
+
+  for (col in features_no_hla) {
+    if (col %in% names(data_without_features) && is.numeric(data_without_features[[col]])) {
+      data_without_features[[col]][is.nan(data_without_features[[col]])] <- NA
+      data_without_features[[col]][is.infinite(data_without_features[[col]])] <- NA
+    }
+  }
+
   recipe_without <- recipes::recipe(
     formula = as.formula(paste(model_data_no_hla$outcome, "~ .")),
-    data = model_data_with_hla$data %>%
-      dplyr::select(dplyr::all_of(c(model_data_no_hla$outcome, features_no_hla)))
+    data = data_without_features
   ) %>%
-    recipes::step_normalize(recipes::all_numeric_predictors()) %>%
-    recipes::step_zv(recipes::all_predictors())
+    # Impute missing values with median (before normalization)
+    recipes::step_impute_median(recipes::all_numeric_predictors()) %>%
+    # Remove zero-variance predictors
+    recipes::step_zv(recipes::all_predictors()) %>%
+    # Remove highly correlated predictors
+    recipes::step_corr(recipes::all_numeric_predictors(), threshold = 0.95) %>%
+    # Normalize numeric predictors
+    recipes::step_normalize(recipes::all_numeric_predictors())
 
   wf_without <- workflows::workflow() %>%
     workflows::add_recipe(recipe_without) %>%
