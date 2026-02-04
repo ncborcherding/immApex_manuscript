@@ -1928,13 +1928,27 @@ run_predictive_benchmarking <- function(cfg, unified_df, hla_results = NULL) {
   )
 
   results$evaluation <- evaluation
-  results$figures <- evaluation$figures
+
+  # Merge figures from comparison and evaluation
+  results$figures <- c(
+    comparison_results$figures %||% list(),
+    evaluation$figures %||% list()
+  )
 
   # ===========================================================================
   # SAVE RESULTS
   # ===========================================================================
 
   saveRDS(results, file.path(output_dir, "benchmarking_results.rds"))
+
+  # Log clinical feature usage
+  clinical_in_model <- intersect(
+    c("induction_campath", "induction_simulect", "hla_mismatch_num"),
+    model_data$features
+  )
+  if (length(clinical_in_model) > 0) {
+    log_message(sprintf("  Clinical features in model: %s", paste(clinical_in_model, collapse = ", ")))
+  }
 
   log_message("─────────────────────────────────────────────────────────────────")
   log_message("Model Benchmarking Summary:")
@@ -1960,6 +1974,36 @@ run_predictive_benchmarking <- function(cfg, unified_df, hla_results = NULL) {
 #' @param cfg Configuration list
 #' @return List with prepared data, features, and metadata
 prepare_benchmarking_data <- function(unified_df, hla_results = NULL, cfg = NULL) {
+
+  # ===========================================================================
+  # PRE-PROCESS CLINICAL VARIABLES FROM METADATA
+
+  # ===========================================================================
+
+  # Create induction dummy variables if 'induction' column exists
+  if ("induction" %in% names(unified_df)) {
+    unified_df <- unified_df %>%
+      dplyr::mutate(
+        induction_campath = as.integer(tolower(induction) == "campath"),
+        induction_simulect = as.integer(tolower(induction) == "simulect")
+      )
+    log_message("    Created induction dummy variables (campath, simulect)")
+  }
+
+  # Parse HLA mismatch from metadata if not already numeric
+  if (!"hla_mismatch_num" %in% names(unified_df) && "hla mismatch status" %in% names(unified_df)) {
+    # Parse "X/6" format to extract number of mismatches
+    unified_df <- unified_df %>%
+      dplyr::mutate(
+        hla_mismatch_num = suppressWarnings(as.integer(
+          gsub('["\'\\s]', '', `hla mismatch status`) %>%
+            stringr::str_extract("^\\d+")
+        )),
+        # Convert to number of mismatches (6 - matched)
+        hla_mismatch_num = 6L - hla_mismatch_num
+      )
+    log_message("    Parsed HLA mismatch from metadata")
+  }
 
   # ===========================================================================
   # FEATURE SETS FOR BENCHMARKING
@@ -2005,10 +2049,10 @@ prepare_benchmarking_data <- function(unified_df, hla_results = NULL, cfg = NULL
 
   # 3. CLINICAL/DEMOGRAPHIC FEATURES
   clinical_features <- c(
-    # HLA mismatch (continuous)
+    # HLA mismatch (continuous - higher = more mismatched)
     "hla_mismatch_num",
 
-    # Induction therapy dummies (these get created in prepare_model_data)
+    # Induction therapy dummies
     "induction_campath", "induction_simulect",
 
     # Age and other demographics (if available)
@@ -2040,6 +2084,14 @@ prepare_benchmarking_data <- function(unified_df, hla_results = NULL, cfg = NULL
   # Filter to available features
   available_features <- intersect(all_potential_features, names(unified_df))
 
+  # Log which clinical features are available
+  available_clinical <- intersect(clinical_features, available_features)
+  if (length(available_clinical) > 0) {
+    log_message(sprintf("    Clinical features available: %s", paste(available_clinical, collapse = ", ")))
+  } else {
+    log_message("    No clinical features available in data")
+  }
+
   if (length(available_features) < 3) {
     log_warning("Insufficient size-normalized features available")
     # Fall back to key metrics with log transformation
@@ -2065,12 +2117,19 @@ prepare_benchmarking_data <- function(unified_df, hla_results = NULL, cfg = NULL
       )
     )
 
-  # Aggregate to patient level (mean of repeated measures)
-  # This ensures proper handling of longitudinal data
+  # For clinical variables, take the first value per patient (they don't change)
+  clinical_cols <- intersect(c("induction_campath", "induction_simulect", "hla_mismatch_num",
+                               "recipient_age", "donor_age", "donor_type_living"), names(model_df))
+
+  # Aggregate to patient level (mean of repeated measures for network metrics,
+  # first value for clinical variables)
   patient_df <- model_df %>%
     dplyr::group_by(sample_id, outcome) %>%
     dplyr::summarise(
-      dplyr::across(dplyr::all_of(available_features), ~mean(.x, na.rm = TRUE)),
+      # Network features: take mean across observations
+      dplyr::across(dplyr::all_of(setdiff(available_features, clinical_cols)), ~mean(.x, na.rm = TRUE)),
+      # Clinical features: take first (they're constant per patient)
+      dplyr::across(dplyr::any_of(clinical_cols), ~dplyr::first(na.omit(.x))),
       n_observations = dplyr::n(),
       .groups = "drop"
     )
@@ -2192,8 +2251,9 @@ define_model_specifications <- function(cfg = NULL) {
   xgb_min_n_range <- as.integer(bench_cfg$xgb_min_n_range %||% c(2, 15))
 
   # Elastic Net parameters
-  # penalty uses log10 transform internally, so range should be on ORIGINAL scale
-  en_penalty_range <- as.numeric(bench_cfg$en_penalty_range %||% c(0.0001, 1))
+  # penalty uses log10 transform internally, range should be on LOG10 scale
+  # e.g., c(-4, 0) corresponds to 0.0001 to 1 on original scale
+  en_penalty_range <- as.numeric(bench_cfg$en_penalty_range %||% c(-4, 0))
   en_mixture_range <- as.numeric(bench_cfg$en_mixture_range %||% c(0, 1))
 
   # Random Forest (ranger)
@@ -2288,29 +2348,62 @@ define_model_specifications <- function(cfg = NULL) {
 #' @param data Prepared modeling data
 #' @param group_var Name of grouping variable (patient ID)
 #' @return List with CV fold information
-create_lopo_folds <- function(data, group_var) {
+create_lopo_folds <- function(data, group_var, outcome_var = "outcome") {
 
   # Use rsample's group_vfold_cv for leave-one-group-out
   patients <- unique(data[[group_var]])
   n_patients <- length(patients)
 
-  # For very small datasets, use leave-one-out
-  # For larger datasets, use k-fold with patient groups
+  # Check class balance
+  if (outcome_var %in% names(data)) {
+    outcome_table <- table(data[[outcome_var]])
+    min_class_size <- min(outcome_table)
+    log_message(sprintf("    Class distribution: %s",
+                        paste(names(outcome_table), outcome_table, sep = "=", collapse = ", ")))
+  } else {
+    min_class_size <- n_patients
+  }
+
+  # Determine appropriate number of folds based on:
+  # 1. Number of patients
+  # 2. Class balance (need at least ~3 of minority class per fold for reliable estimates)
+  # Max folds = floor(min_class_size / 2) to ensure each fold has minority samples
+  max_folds_by_balance <- max(5, floor(min_class_size / 2))
+
   if (n_patients <= 30) {
-    # True leave-one-patient-out
-    folds <- rsample::group_vfold_cv(
+    # For small datasets, use stratified k-fold instead of LOPO
+    # This ensures each fold has both classes
+    n_folds <- min(10, max_folds_by_balance, n_patients)
+    log_message(sprintf("    Using %d-fold stratified CV (small dataset)", n_folds))
+
+    # Use stratified vfold to ensure class balance in each fold
+    folds <- rsample::vfold_cv(
       data,
-      group = !!rlang::sym(group_var),
-      v = n_patients
+      v = n_folds,
+      strata = !!rlang::sym(outcome_var)
     )
   } else {
-    # Group k-fold (approximately 10 folds)
-    n_folds <- min(10, n_patients)
-    folds <- rsample::group_vfold_cv(
-      data,
-      group = !!rlang::sym(group_var),
-      v = n_folds
-    )
+    # For larger datasets, use stratified group k-fold
+    n_folds <- min(10, max_folds_by_balance)
+    log_message(sprintf("    Using %d-fold stratified group CV", n_folds))
+
+    # Try stratified group CV first
+    folds <- tryCatch({
+      rsample::group_vfold_cv(
+        data,
+        group = !!rlang::sym(group_var),
+        v = n_folds,
+        strata = !!rlang::sym(outcome_var)
+      )
+    }, error = function(e) {
+      # Fall back to regular stratified CV if group CV fails
+      log_message("    Falling back to stratified CV without grouping")
+      rsample::vfold_cv(
+        data,
+        v = n_folds,
+        strata = !!rlang::sym(outcome_var)
+      )
+    })
   }
 
   list(
@@ -2396,7 +2489,7 @@ compare_benchmark_models <- function(data, outcome, features, model_specs, cv_fo
         workflows::add_model(model_specs[[model_name]]$spec)
 
       # Initial grid search (small grid for comparison)
-      initial_grid <- dials::grid_latin_hypercube(
+      initial_grid <- dials::grid_space_filling(
         model_specs[[model_name]]$params,
         size = 10
       )
@@ -2471,12 +2564,210 @@ compare_benchmark_models <- function(data, outcome, features, model_specs, cv_fo
   # Save comparison
   write.csv(comparison_df, file.path(output_dir, "model_comparison.csv"), row.names = FALSE)
 
+  # ===========================================================================
+  # GENERATE BENCHMARK VISUALIZATIONS
+  # ===========================================================================
+
+  figures <- list()
+
+  # 1. Model comparison bar plot (AUC comparison)
+  tryCatch({
+    comparison_plot_df <- comparison_df %>%
+      dplyr::filter(status == "success") %>%
+      dplyr::arrange(dplyr::desc(auc)) %>%
+      dplyr::mutate(
+        model = factor(model, levels = model),
+        is_best = model == comparison_df$model[which.max(comparison_df$auc)]
+      )
+
+    p_comparison <- ggplot2::ggplot(comparison_plot_df,
+                                     ggplot2::aes(x = stats::reorder(model, auc), y = auc, fill = is_best)) +
+      ggplot2::geom_col(width = 0.7) +
+      ggplot2::geom_text(ggplot2::aes(label = sprintf("%.3f", auc)),
+                         hjust = -0.1, size = 4) +
+      ggplot2::scale_fill_manual(values = c("TRUE" = "#2ECC71", "FALSE" = "#3498DB"),
+                                  guide = "none") +
+      ggplot2::coord_flip() +
+      ggplot2::labs(
+        title = "Model Comparison: AUC-ROC",
+        subtitle = "Initial hyperparameter search (10 configurations per model)",
+        x = NULL,
+        y = "Cross-Validated AUC"
+      ) +
+      ggplot2::theme_minimal(base_size = 12) +
+      ggplot2::theme(
+        panel.grid.major.y = ggplot2::element_blank(),
+        plot.title = ggplot2::element_text(face = "bold")
+      ) +
+      ggplot2::ylim(0, min(1.15, max(comparison_plot_df$auc, na.rm = TRUE) * 1.15))
+
+    figures$model_comparison <- p_comparison
+    ggplot2::ggsave(file.path(output_dir, "benchmark_model_comparison.pdf"),
+                    p_comparison, width = 8, height = 5)
+    log_message("    Saved model comparison plot")
+  }, error = function(e) {
+    log_warning(sprintf("Could not create model comparison plot: %s", e$message))
+  })
+
+  # 2. Combined ROC curves for all models
+  tryCatch({
+    roc_data_list <- lapply(names(results_list), function(name) {
+      res <- results_list[[name]]
+      if (is.null(res$error) && !is.null(res$tune_results)) {
+        # Get predictions from best configuration
+        preds <- tune::collect_predictions(res$tune_results) %>%
+          dplyr::filter(.config == res$best_params$.config[1])
+
+        if (nrow(preds) > 0 && ".pred_NonStable" %in% names(preds)) {
+          roc_obj <- yardstick::roc_curve(preds, truth = outcome, .pred_NonStable)
+          roc_obj$model <- res$name
+          return(roc_obj)
+        }
+      }
+      return(NULL)
+    })
+
+    roc_data <- dplyr::bind_rows(roc_data_list[!sapply(roc_data_list, is.null)])
+
+    if (nrow(roc_data) > 0) {
+      # Add AUC to legend labels
+      model_aucs <- comparison_df %>%
+        dplyr::filter(status == "success") %>%
+        dplyr::mutate(label = sprintf("%s (AUC=%.3f)", model, auc))
+
+      roc_data <- roc_data %>%
+        dplyr::left_join(model_aucs %>% dplyr::select(model, label), by = "model") %>%
+        dplyr::mutate(model = label)
+
+      p_roc_all <- ggplot2::ggplot(roc_data,
+                                    ggplot2::aes(x = 1 - specificity, y = sensitivity, color = model)) +
+        ggplot2::geom_line(linewidth = 1) +
+        ggplot2::geom_abline(intercept = 0, slope = 1, linetype = "dashed", color = "gray50") +
+        ggplot2::scale_color_brewer(palette = "Set1") +
+        ggplot2::labs(
+          title = "ROC Curves: Model Comparison",
+          subtitle = "Cross-validated predictions from best hyperparameter configuration",
+          x = "False Positive Rate (1 - Specificity)",
+          y = "True Positive Rate (Sensitivity)",
+          color = "Model"
+        ) +
+        ggplot2::theme_minimal(base_size = 12) +
+        ggplot2::theme(
+          legend.position = "bottom",
+          legend.direction = "vertical",
+          plot.title = ggplot2::element_text(face = "bold")
+        ) +
+        ggplot2::coord_equal()
+
+      figures$roc_comparison <- p_roc_all
+      ggplot2::ggsave(file.path(output_dir, "benchmark_roc_comparison.pdf"),
+                      p_roc_all, width = 8, height = 8)
+      log_message("    Saved ROC comparison plot")
+    }
+  }, error = function(e) {
+    log_warning(sprintf("Could not create ROC comparison plot: %s", e$message))
+  })
+
+  # 3. Metrics heatmap (multiple metrics across models)
+  tryCatch({
+    metrics_long <- comparison_df %>%
+      dplyr::filter(status == "success") %>%
+      tidyr::pivot_longer(
+        cols = c(auc, pr_auc, accuracy),
+        names_to = "metric",
+        values_to = "value"
+      ) %>%
+      dplyr::mutate(
+        metric = dplyr::case_when(
+          metric == "auc" ~ "AUC-ROC",
+          metric == "pr_auc" ~ "PR-AUC",
+          metric == "accuracy" ~ "Accuracy",
+          TRUE ~ metric
+        )
+      )
+
+    p_metrics <- ggplot2::ggplot(metrics_long,
+                                  ggplot2::aes(x = metric, y = model, fill = value)) +
+      ggplot2::geom_tile(color = "white", linewidth = 0.5) +
+      ggplot2::geom_text(ggplot2::aes(label = sprintf("%.3f", value)), size = 4) +
+      ggplot2::scale_fill_gradient2(
+        low = "#E74C3C", mid = "#F39C12", high = "#2ECC71",
+        midpoint = 0.6, limits = c(0.4, 1), na.value = "gray80"
+      ) +
+      ggplot2::labs(
+        title = "Performance Metrics Comparison",
+        x = NULL,
+        y = NULL,
+        fill = "Score"
+      ) +
+      ggplot2::theme_minimal(base_size = 12) +
+      ggplot2::theme(
+        axis.text.x = ggplot2::element_text(angle = 0, hjust = 0.5),
+        panel.grid = ggplot2::element_blank(),
+        plot.title = ggplot2::element_text(face = "bold")
+      )
+
+    figures$metrics_heatmap <- p_metrics
+    ggplot2::ggsave(file.path(output_dir, "benchmark_metrics_heatmap.pdf"),
+                    p_metrics, width = 7, height = 5)
+    log_message("    Saved metrics heatmap")
+  }, error = function(e) {
+    log_warning(sprintf("Could not create metrics heatmap: %s", e$message))
+  })
+
+  # 4. Hyperparameter tuning visualization for each model
+  for (name in names(results_list)) {
+    res <- results_list[[name]]
+    if (is.null(res$error) && !is.null(res$all_metrics)) {
+      tryCatch({
+        tune_metrics <- res$all_metrics %>%
+          dplyr::filter(.metric == "roc_auc")
+
+        if (nrow(tune_metrics) > 1) {
+          # Get parameter names
+          param_cols <- setdiff(names(tune_metrics),
+                                c(".metric", ".estimator", "mean", "n", "std_err", ".config"))
+
+          if (length(param_cols) > 0) {
+            # Plot AUC vs first tuning parameter
+            first_param <- param_cols[1]
+
+            p_tune <- ggplot2::ggplot(tune_metrics,
+                                       ggplot2::aes(x = .data[[first_param]], y = mean)) +
+              ggplot2::geom_point(size = 3, color = "#3498DB") +
+              ggplot2::geom_errorbar(ggplot2::aes(ymin = mean - std_err, ymax = mean + std_err),
+                                      width = 0.1, color = "#3498DB") +
+              ggplot2::geom_smooth(method = "loess", se = FALSE, color = "#E74C3C",
+                                    linetype = "dashed", formula = y ~ x) +
+              ggplot2::labs(
+                title = sprintf("Hyperparameter Tuning: %s", res$name),
+                subtitle = sprintf("AUC-ROC across %d configurations", nrow(tune_metrics)),
+                x = gsub("_", " ", first_param),
+                y = "Cross-Validated AUC"
+              ) +
+              ggplot2::theme_minimal(base_size = 12) +
+              ggplot2::theme(plot.title = ggplot2::element_text(face = "bold"))
+
+            figures[[paste0("tune_", name)]] <- p_tune
+            ggplot2::ggsave(file.path(output_dir, sprintf("benchmark_tuning_%s.pdf", name)),
+                            p_tune, width = 7, height = 5)
+          }
+        }
+      }, error = function(e) {
+        log_warning(sprintf("Could not create tuning plot for %s: %s", name, e$message))
+      })
+    }
+  }
+
+  log_message(sprintf("    Generated %d benchmark visualizations", length(figures)))
+
   list(
     results = results_list,
     comparison = comparison_df,
     best_model_name = best_model_name,
     best_auc = max(aucs),
-    recipe = recipe
+    recipe = recipe,
+    figures = figures
   )
 }
 
@@ -2571,7 +2862,7 @@ tune_best_model <- function(data, outcome, features, best_model_name, cv_folds, 
 
   # Fallback to grid search if Bayesian fails or not requested
   if (is.null(bayes_results)) {
-    grid <- dials::grid_latin_hypercube(model_spec$params, size = n_grid)
+    grid <- dials::grid_space_filling(model_spec$params, size = n_grid)
 
     bayes_results <- tune::tune_grid(
       wf,
@@ -2769,7 +3060,95 @@ evaluate_benchmarked_model <- function(tuned_model, data, outcome, features, cv_
   results$figures$pr <- path
 
   # ===========================================================================
-  # 4. Predictions for Alluvial Plot
+  # 4. Confusion Matrix Plot
+  # ===========================================================================
+
+  tryCatch({
+    conf_mat_data <- as.data.frame(conf_mat$table) %>%
+      dplyr::mutate(
+        Prediction = as.character(Prediction),
+        Truth = as.character(Truth),
+        # For fill coloring
+        is_correct = Prediction == Truth
+      )
+
+    # Calculate percentages
+    total <- sum(conf_mat_data$Freq)
+    conf_mat_data <- conf_mat_data %>%
+      dplyr::mutate(
+        pct = Freq / total * 100,
+        label = sprintf("%d\n(%.1f%%)", Freq, pct)
+      )
+
+    p_conf <- ggplot2::ggplot(conf_mat_data,
+                               ggplot2::aes(x = Prediction, y = Truth, fill = is_correct)) +
+      ggplot2::geom_tile(color = "white", linewidth = 2) +
+      ggplot2::geom_text(ggplot2::aes(label = label), size = 6) +
+      ggplot2::scale_fill_manual(
+        values = c("TRUE" = "#2ECC71", "FALSE" = "#E74C3C"),
+        guide = "none"
+      ) +
+      ggplot2::scale_y_discrete(limits = rev) +
+      ggplot2::labs(
+        title = "Confusion Matrix",
+        subtitle = sprintf("Optimal threshold = %.3f (Youden's J)", optimal_threshold),
+        x = "Predicted Class",
+        y = "Actual Class"
+      ) +
+      ggplot2::theme_minimal(base_size = 14) +
+      ggplot2::theme(
+        plot.title = ggplot2::element_text(face = "bold"),
+        panel.grid = ggplot2::element_blank()
+      ) +
+      ggplot2::coord_equal()
+
+    path <- file.path(output_dir, "confusion_matrix_benchmarked.pdf")
+    save_plot(path, p_conf, width = 7, height = 7)
+    results$figures$confusion <- path
+    log_message("    Saved confusion matrix plot")
+  }, error = function(e) {
+    log_warning(sprintf("    Confusion matrix plot failed: %s", e$message))
+  })
+
+  # ===========================================================================
+  # 5. Probability Distribution Plot
+  # ===========================================================================
+
+  tryCatch({
+    p_dist <- ggplot2::ggplot(cv_preds,
+                               ggplot2::aes(x = .pred_NonStable, fill = !!rlang::sym(outcome))) +
+      ggplot2::geom_density(alpha = 0.6) +
+      ggplot2::geom_vline(xintercept = optimal_threshold, linetype = "dashed", color = "black") +
+      ggplot2::annotate("text", x = optimal_threshold + 0.05, y = Inf,
+                        label = sprintf("Threshold\n%.3f", optimal_threshold),
+                        vjust = 1.5, size = 3.5) +
+      ggplot2::scale_fill_manual(
+        values = c("Stable" = "#3498DB", "NonStable" = "#E74C3C"),
+        labels = c("Stable", "Non-Stable")
+      ) +
+      ggplot2::labs(
+        title = "Predicted Probability Distribution",
+        subtitle = "By true outcome class",
+        x = "Predicted Probability of Non-Stable",
+        y = "Density",
+        fill = "True Outcome"
+      ) +
+      ggplot2::theme_minimal(base_size = 12) +
+      ggplot2::theme(
+        plot.title = ggplot2::element_text(face = "bold"),
+        legend.position = "bottom"
+      )
+
+    path <- file.path(output_dir, "probability_distribution_benchmarked.pdf")
+    save_plot(path, p_dist, width = 8, height = 6)
+    results$figures$prob_dist <- path
+    log_message("    Saved probability distribution plot")
+  }, error = function(e) {
+    log_warning(sprintf("    Probability distribution plot failed: %s", e$message))
+  })
+
+  # ===========================================================================
+  # 6. Predictions for Alluvial Plot
   # ===========================================================================
 
   # Create predictions dataframe for alluvial visualization
@@ -2877,7 +3256,7 @@ evaluate_hla_contribution <- function(cfg, unified_df, hla_results, benchmark_re
     workflows::add_model(model_specs[[spec_key]]$spec)
 
   # Quick tune
-  grid <- dials::grid_latin_hypercube(model_specs[[spec_key]]$params, size = 15)
+  grid <- dials::grid_space_filling(model_specs[[spec_key]]$params, size = 15)
 
   results_with <- tune::tune_grid(
     wf_with,
