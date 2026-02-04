@@ -123,23 +123,152 @@ modeling:
 # VISUALIZATION PARAMETERS
 # ------------------------------------------------------------------------------
 visualization:
-  # Color schemes
+  # ==========================================================================
+  # COLOR SCHEMES - Colorblind-friendly (based on Wong, 2011)
+  # All palettes designed for accessibility with deuteranopia/protanopia
+  # ==========================================================================
+
+  # Clinical outcome colors - blue-orange-vermillion scheme
   outcome_colors:
-    Stable: "#56B4E9"      
-    Borderline: "#E69F00"   
-    Reject:  "#D55E00"     
-  
+    Stable: "#0072B2"       # Blue (safe across all color vision types)
+    Borderline: "#E69F00"   # Orange/amber (distinguishable)
+    Reject: "#D55E00"       # Vermillion/red-orange
+
+  # Tissue type colors - high contrast pair
   tissue_colors:
-    PBMC: "#E41A1C"      
-    Kidney: "#377EB8"        
-  
+    PBMC: "#0072B2"         # Blue
+    Kidney: "#CC79A7"       # Reddish purple (safe alternative to green)
+
+  # Timepoint colors - sequential blue palette (months post-transplant)
+  timepoint_colors:
+    "0": "#C6DBEF"          # Light blue (baseline)
+    "3": "#6BAED6"          # Medium blue
+    "6": "#2171B5"          # Dark blue
+    "12": "#08306B"         # Very dark blue
+
+  # Induction therapy colors
+  induction_colors:
+    atg: "#D55E00"          # Vermillion - T-cell depleting (alias: campath)
+    alemtuzumab: "#D55E00"  # Vermillion - T-cell depleting (alias: campath)
+    basiliximab: "#0072B2"  # Blue - IL-2R antagonist (alias: simulect)
+    none: "#009E73"         # Bluish green - No induction/steroids only
+    # Legacy aliases for display names
+    campath: "#D55E00"
+    simulect: "#0072B2"
+    solumedrol: "#009E73"
+
+  # HLA mismatch number colors - sequential warm palette
+  hla_mismatch_colors:
+    "0": "#009E73"          # Bluish green (perfect match)
+    "1-2": "#F0E442"        # Yellow
+    "3-4": "#E69F00"        # Orange
+    "5-6": "#D55E00"        # Vermillion (high mismatch)
+
+  # ==========================================================================
+  # ADDITIONAL COLOR SCHEMES FOR SPECIFIC ANALYSES
+  # ==========================================================================
+
+  # DRTC (Donor-Reactive T Cell) type colors
+  drtc_colors:
+    CD4: "#009E73"          # Bluish green
+    CD8: "#D55E00"          # Vermillion
+
+  # HLA class colors
+  hla_class_colors:
+    "Class I": "#0072B2"    # Blue (HLA-A, HLA-B)
+    "Class II": "#D55E00"   # Vermillion (HLA-DR, HLA-DQ)
+
+  # HLA locus colors
+  hla_locus_colors:
+    A: "#E69F00"            # Orange
+    B: "#56B4E9"            # Sky blue
+    DR: "#009E73"           # Bluish green
+    DQ: "#CC79A7"           # Reddish purple
+
+  # HLA zygosity/dosage colors
+  hla_dosage_colors:
+    "0": "#009E73"          # Bluish green (homozygous reference)
+    "1": "#E69F00"          # Orange (heterozygous)
+    "2": "#D55E00"          # Vermillion (homozygous alternate)
+
+  # Binary outcome colors (for prediction plots)
+  binary_outcome_colors:
+    Stable: "#0072B2"       # Blue
+    "Non-Stable": "#D55E00" # Vermillion
+
+  # Risk direction colors (for effect size plots)
+  risk_direction_colors:
+    "Higher=More Risk": "#D55E00"   # Vermillion
+    "Higher=Less Risk": "#0072B2"   # Blue
+
+  # Boolean/binary colors (for TRUE/FALSE indicators)
+  boolean_colors:
+    "TRUE": "#009E73"       # Bluish green
+    "FALSE": "#CC79A7"      # Reddish purple
+
+  # Model comparison colors
+  model_colors:
+    "Network-Only": "#D55E00"       # Vermillion
+    "Induction-Adjusted": "#0072B2" # Blue
+    "LOIO-CV": "#009E73"            # Bluish green
+    "Combined": "#2C3E50"           # Dark slate
+
+  # Feature category colors (for feature importance plots)
+  feature_colors:
+    Combined: "#2C3E50"     # Dark slate
+    Features: "#D55E00"     # Vermillion
+    Network: "#0072B2"      # Blue
+    Clinical: "#009E73"     # Bluish green
+    HLA: "#E69F00"          # Orange
+    Interaction: "#CC79A7"  # Reddish purple
+
+  # ==========================================================================
+  # GRADIENT SCALES (for continuous variables)
+  # ==========================================================================
+  gradients:
+    # Sequential gradient (low to high)
+    sequential:
+      low: "#F7FBFF"
+      mid: "#6BAED6"
+      high: "#08306B"
+
+    # Diverging gradient (negative to positive)
+    diverging:
+      low: "#D55E00"        # Vermillion (negative/bad)
+      mid: "#F5F5F5"        # Light gray (neutral)
+      high: "#0072B2"       # Blue (positive/good)
+
+    # Heatmap gradient
+    heatmap:
+      low: "#FDE0DD"
+      mid: "#FA9FB5"
+      high: "#C51B8A"
+
+    # Performance gradient (bad to good)
+    performance:
+      low: "#D55E00"        # Vermillion (poor)
+      mid: "#E69F00"        # Orange (moderate)
+      high: "#009E73"       # Bluish green (good)
+
+  # ==========================================================================
+  # SANKEY DIAGRAM COLORS
+  # ==========================================================================
+  sankey_colors:
+    # Tissue nodes
+    PBMC: "#0072B2"
+    Kidney: "#CC79A7"
+    # Outcome nodes
+    Stable: "#0072B2"
+    Borderline: "#E69F00"
+    Reject: "#D55E00"
+
   # Plot dimensions (inches)
   plot_width: 10
   plot_height: 7
-  
+
   # Theme settings
   base_font_size: 11
-  
+
   # Output formats
   save_pdf: TRUE
   save_png: TRUE
@@ -440,12 +569,6 @@ sample_summary:
 
   # Sankey/flow diagram settings
   generate_sankey: TRUE
-  sankey_colors:
-    PBMC: "#3498DB"
-    Kidney: "#E74C3C"
-    Stable: "#27AE60"
-    Borderline: "#F39C12"
-    Reject: "#E74C3C"
 
   # Cross-tabulation summaries to generate
   cross_tabs:

@@ -39,6 +39,82 @@
 # ==============================================================================
 
 # ==============================================================================
+# METRIC DEFINITIONS FOR HLA ANALYSIS
+# ==============================================================================
+# Define all metrics used across HLA analyses in one place for consistency.
+# Prioritizes size-normalized (residual) and z-score metrics over raw metrics.
+# ==============================================================================
+
+#' Get comprehensive list of network metrics for HLA analysis
+#'
+#' Returns a list of available metrics organized by type. This function ensures
+#' consistency across all HLA analysis functions and prioritizes size-normalized
+#' metrics to avoid confounding with sequencing depth.
+#'
+#' @param df Optional dataframe to filter by available columns
+#' @return List with metric vectors by category
+#' @noRd
+get_hla_analysis_metrics <- function(df = NULL) {
+  # Size-normalized residual metrics (PREFERRED - remove sequencing depth confounding)
+  resid_metrics <- c(
+    "modularity_resid", "density_resid", "mean_degree_resid",
+    "degree_entropy_resid", "giant_comp_frac_resid",
+    "global_clust_coef_resid", "mean_local_clust_resid",
+    "mean_local_clust_weighted_resid", "degree_cv_resid",
+    "mean_betweenness_resid", "max_betweenness_resid",
+    "betweenness_centralization_resid", "global_efficiency_resid",
+    "avg_path_length_resid", "diameter_resid",
+    "mean_strength_resid", "sd_strength_resid"
+  )
+
+  # Z-score metrics from null model comparison (how network differs from random)
+  z_metrics <- c(
+    "z_modularity", "z_transitivity", "z_mean_path_length",
+    "z_mean_local_clustering", "z_n_communities", "z_giant_comp_frac"
+  )
+
+  # Raw metrics (use with caution - confounded with sequencing depth)
+  raw_metrics <- c(
+    "modularity", "density", "mean_degree", "n_nodes", "n_edges",
+    "degree_entropy", "giant_comp_frac", "n_communities",
+    "global_clust_coef", "mean_local_clust", "avg_path_length"
+  )
+
+  # DRTC (Donor-Reactive T Cell) metrics - biological signal
+  drtc_metrics <- c(
+    "CD8_DRTC_fraction", "CD4_DRTC_fraction",
+    "CD8_DRTC_connectivity", "CD4_DRTC_connectivity",
+    "assortativity_drtc",
+    # Residualized DRTC
+    "CD8_DRTC_fraction_resid", "CD4_DRTC_fraction_resid",
+    "CD8_DRTC_connectivity_resid", "CD4_DRTC_connectivity_resid",
+    "assortativity_drtc_resid"
+  )
+
+  # Combine all metrics (ordered by preference)
+  all_metrics <- c(resid_metrics, z_metrics, raw_metrics, drtc_metrics)
+
+  # Filter by available columns if dataframe provided
+  if (!is.null(df)) {
+    resid_metrics <- intersect(resid_metrics, names(df))
+    z_metrics <- intersect(z_metrics, names(df))
+    raw_metrics <- intersect(raw_metrics, names(df))
+    drtc_metrics <- intersect(drtc_metrics, names(df))
+    all_metrics <- intersect(all_metrics, names(df))
+  }
+
+  list(
+    resid = resid_metrics,
+    z_score = z_metrics,
+    raw = raw_metrics,
+    drtc = drtc_metrics,
+    all = all_metrics,
+    # Combined preferred metrics (normalized only)
+    preferred = c(resid_metrics, z_metrics, drtc_metrics)
+  )
+}
+
+# ==============================================================================
 # MAIN ENTRY POINT
 # ==============================================================================
 
@@ -471,10 +547,32 @@ analyze_recipient_zygosity <- function(analysis_df, hla_processed, output_dir) {
 
   log_message(sprintf("    Baseline samples: %d", nrow(baseline_df)))
 
-  # Diversity metrics to test
-  diversity_metrics <- c("n_nodes", "n_edges", "degree_entropy", "n_communities",
-                         "modularity", "mean_degree", "density")
+  # Diversity metrics to test - including size-normalized (residual) and z-score versions
+  # Raw metrics (for comparison, but may be confounded with sequencing depth)
+  raw_metrics <- c("n_nodes", "n_edges", "degree_entropy", "n_communities",
+                   "modularity", "mean_degree", "density", "giant_comp_frac",
+                   "global_clust_coef", "mean_local_clust")
+
+  # Size-normalized residual metrics (preferred)
+  resid_metrics <- c("modularity_resid", "density_resid", "mean_degree_resid",
+                     "degree_entropy_resid", "giant_comp_frac_resid",
+                     "global_clust_coef_resid", "mean_local_clust_resid",
+                     "mean_betweenness_resid", "degree_cv_resid")
+
+  # Z-score metrics from null model comparison
+  z_metrics <- c("z_modularity", "z_transitivity", "z_mean_path_length",
+                 "z_mean_local_clustering", "z_n_communities", "z_giant_comp_frac")
+
+  # DRTC metrics
+  drtc_metrics <- c("CD8_DRTC_fraction", "CD4_DRTC_fraction",
+                    "CD8_DRTC_connectivity", "CD4_DRTC_connectivity",
+                    "assortativity_drtc")
+
+  # Combine all candidate metrics (prioritizing normalized versions)
+  diversity_metrics <- c(resid_metrics, z_metrics, raw_metrics, drtc_metrics)
   available_metrics <- intersect(diversity_metrics, names(baseline_df))
+
+  log_message(sprintf("    Available metrics for analysis: %d", length(available_metrics)))
 
   # ===========================================================================
   # 1. Overall zygosity effect (categorical: Fully Het vs Partially vs Fully Hom)
@@ -507,10 +605,12 @@ analyze_recipient_zygosity <- function(analysis_df, hla_processed, output_dir) {
         ggplot2::geom_violin(alpha = 0.7, trim = FALSE) +
         ggplot2::geom_boxplot(width = 0.15, fill = "white", outlier.shape = NA) +
         ggplot2::geom_jitter(width = 0.1, alpha = 0.5, size = 2) +
+        # Use dosage colors from config for zygosity (0=hetero, 1=partial, 2=homo)
+        dosage_cols <- get_colors("hla_dosage", cfg)
         ggplot2::scale_fill_manual(values = c(
-          "Fully Heterozygous" = "#0072B2",
-          "Partially Homozygous" = "#E69F00",
-          "Fully Homozygous" = "#D55E00"
+          "Fully Heterozygous" = dosage_cols["0"],
+          "Partially Homozygous" = dosage_cols["1"],
+          "Fully Homozygous" = dosage_cols["2"]
         )) +
         ggplot2::labs(
           title = sprintf("Baseline %s by Recipient HLA Zygosity",
@@ -566,12 +666,13 @@ analyze_recipient_zygosity <- function(analysis_df, hla_processed, output_dir) {
         p <- ggplot2::ggplot(baseline_df,
                               ggplot2::aes(x = factor(recip_homozygous_count),
                                            y = .data[[metric]])) +
-          ggplot2::geom_violin(fill = "#0072B2", alpha = 0.5) +
+          dosage_cols <- get_colors("hla_dosage", cfg)
+          ggplot2::geom_violin(fill = dosage_cols["0"], alpha = 0.5) +
           ggplot2::geom_boxplot(width = 0.2, fill = "white", outlier.shape = NA) +
           ggplot2::geom_jitter(width = 0.1, alpha = 0.5, size = 2) +
           ggplot2::geom_smooth(ggplot2::aes(x = recip_homozygous_count,
                                              y = .data[[metric]]),
-                               method = "lm", se = TRUE, color = "#D55E00",
+                               method = "lm", se = TRUE, color = dosage_cols["2"],
                                linetype = "dashed") +
           ggplot2::labs(
             title = sprintf("HLA Homozygosity Dosage Effect on %s",
@@ -627,7 +728,9 @@ analyze_recipient_zygosity <- function(analysis_df, hla_processed, output_dir) {
           ggplot2::geom_violin(alpha = 0.7) +
           ggplot2::geom_boxplot(width = 0.15, fill = "white", outlier.shape = NA) +
           ggplot2::geom_jitter(width = 0.1, alpha = 0.5, size = 2) +
-          ggplot2::scale_fill_manual(values = c("TRUE" = "#D55E00", "FALSE" = "#0072B2")) +
+          # Use boolean colors (TRUE=homozygous, FALSE=heterozygous)
+          bool_cols <- get_colors("boolean", cfg)
+          ggplot2::scale_fill_manual(values = c("TRUE" = bool_cols["FALSE"], "FALSE" = bool_cols["TRUE"])) +
           ggplot2::labs(
             title = sprintf("HLA-%s Zygosity Effect on %s",
                             toupper(locus), gsub("_", " ", tools::toTitleCase(metric))),
@@ -675,15 +778,35 @@ analyze_mismatch_effects <- function(analysis_df, hla_processed, output_dir) {
 
   results <- list(figures = list(), statistics = list())
 
-  # Key network metrics
-  metrics <- c("modularity", "density", "mean_degree", "n_nodes", "degree_entropy",
-               "giant_comp_frac", "n_communities")
+  # Key network metrics - including size-normalized (residual) and z-score versions
+  # Raw metrics
+  raw_metrics <- c("modularity", "density", "mean_degree", "n_nodes", "degree_entropy",
+                   "giant_comp_frac", "n_communities", "global_clust_coef")
+
+  # Size-normalized residual metrics (preferred)
+  resid_metrics <- c("modularity_resid", "density_resid", "mean_degree_resid",
+                     "degree_entropy_resid", "giant_comp_frac_resid",
+                     "global_clust_coef_resid", "mean_local_clust_resid",
+                     "mean_betweenness_resid")
+
+  # Z-score metrics from null model
+  z_metrics <- c("z_modularity", "z_transitivity", "z_mean_path_length",
+                 "z_mean_local_clustering", "z_n_communities", "z_giant_comp_frac")
+
+  # DRTC metrics
+  drtc_metrics <- c("CD8_DRTC_fraction", "CD4_DRTC_fraction",
+                    "CD8_DRTC_connectivity", "CD4_DRTC_connectivity")
+
+  # Combine all (prioritizing normalized versions)
+  metrics <- c(resid_metrics, z_metrics, raw_metrics, drtc_metrics)
   available_metrics <- intersect(metrics, names(analysis_df))
 
   if (length(available_metrics) == 0) {
     log_warning("  No network metrics available for mismatch analysis")
     return(results)
   }
+
+  log_message(sprintf("    Available metrics for mismatch analysis: %d", length(available_metrics)))
 
   # ===========================================================================
   # 1. Total mismatch effects (categorical and continuous)
@@ -985,8 +1108,10 @@ analyze_mismatch_effects <- function(analysis_df, hla_processed, output_dir) {
                                                          fill = class)) +
           ggplot2::geom_col(position = "dodge", alpha = 0.8) +
           ggplot2::geom_hline(yintercept = 0, linetype = "dashed") +
-          ggplot2::scale_fill_manual(values = c("Class I (A+B)" = "#3498DB",
-                                                "Class II (DR+DQ)" = "#E74C3C")) +
+          # Use HLA class colors from config
+          hla_class_cols <- get_colors("hla_class", cfg)
+          ggplot2::scale_fill_manual(values = c("Class I (A+B)" = hla_class_cols["Class I"],
+                                                "Class II (DR+DQ)" = hla_class_cols["Class II"])) +
           ggplot2::coord_flip() +
           ggplot2::labs(
             title = "HLA Class I vs Class II Effects on Network Metrics",
@@ -1032,10 +1157,17 @@ analyze_locus_specific_effects <- function(analysis_df, hla_processed, output_di
 
   results <- list(figures = list(), statistics = list())
 
-  metrics <- c("modularity", "density", "mean_degree", "degree_entropy")
+  # Metrics for locus-specific analysis - include normalized versions
+  raw_metrics <- c("modularity", "density", "mean_degree", "degree_entropy")
+  resid_metrics <- c("modularity_resid", "density_resid", "mean_degree_resid", "degree_entropy_resid")
+  z_metrics <- c("z_modularity", "z_transitivity", "z_mean_local_clustering")
+
+  metrics <- c(resid_metrics, z_metrics, raw_metrics)
   available_metrics <- intersect(metrics, names(analysis_df))
 
   loci <- c("a", "b", "dr")
+
+  log_message(sprintf("    Available metrics for locus analysis: %d", length(available_metrics)))
 
   # ===========================================================================
   # 1. Compare locus effects on same metric
@@ -1079,7 +1211,7 @@ analyze_locus_specific_effects <- function(analysis_df, hla_processed, output_di
         ggplot2::geom_boxplot(width = 0.2, fill = "white",
                               outlier.shape = NA, position = position_dodge(0.9)) +
         ggplot2::facet_wrap(~locus) +
-        ggplot2::scale_fill_manual(values = c("A" = "#E69F00", "B" = "#56B4E9", "DR" = "#009E73")) +
+        ggplot2::scale_fill_manual(values = get_colors("hla_locus", cfg)) +
         ggplot2::labs(
           title = sprintf("Locus-Specific Mismatch Effects on %s",
                           gsub("_", " ", tools::toTitleCase(metric))),
@@ -1129,7 +1261,7 @@ analyze_locus_specific_effects <- function(analysis_df, hla_processed, output_di
           ggplot2::geom_violin(alpha = 0.7) +
           ggplot2::geom_boxplot(width = 0.15, fill = "white", outlier.shape = NA) +
           ggplot2::geom_jitter(width = 0.1, alpha = 0.3, size = 1.5) +
-          ggplot2::scale_fill_manual(values = c("0" = "#009E73", "1" = "#E69F00", "2" = "#D55E00")) +
+          ggplot2::scale_fill_manual(values = get_colors("hla_dosage", cfg)) +
           ggplot2::labs(
             title = sprintf("HLA-%s Mismatch Dosage Effect on %s",
                             toupper(locus), gsub("_", " ", tools::toTitleCase(metric))),
@@ -1255,7 +1387,7 @@ analyze_specific_mismatches <- function(analysis_df, hla_processed, output_dir) 
       p <- ggplot2::ggplot(mismatch_freq,
                             ggplot2::aes(x = reorder(allele, freq),
                                          y = freq)) +
-        ggplot2::geom_col(fill = "#D55E00", alpha = 0.8) +
+        ggplot2::geom_col(fill = get_colors("hla_dosage", cfg)["2"], alpha = 0.8) +
         ggplot2::coord_flip() +
         ggplot2::labs(
           title = "Most Frequently Mismatched Donor Alleles",
@@ -1321,7 +1453,9 @@ analyze_specific_mismatches <- function(analysis_df, hla_processed, output_dir) 
           ggplot2::geom_violin(alpha = 0.7) +
           ggplot2::geom_boxplot(width = 0.15, fill = "white", outlier.shape = NA) +
           ggplot2::geom_jitter(width = 0.1, alpha = 0.3, size = 1.5) +
-          ggplot2::scale_fill_manual(values = c("TRUE" = "#D55E00", "FALSE" = "#0072B2")) +
+          # Use boolean colors (TRUE=mismatch present)
+          bool_cols <- get_colors("boolean", cfg)
+          ggplot2::scale_fill_manual(values = c("TRUE" = bool_cols["FALSE"], "FALSE" = bool_cols["TRUE"])) +
           ggplot2::labs(
             title = sprintf("Effect of %s Mismatch on Network Modularity", allele),
             subtitle = sprintf("Wilcoxon p = %.4f, Cohen's d = %.3f (n = %d vs %d)",
@@ -1452,7 +1586,7 @@ analyze_specific_mismatches <- function(analysis_df, hla_processed, output_dir) 
       p <- ggplot2::ggplot(direction_df,
                             ggplot2::aes(x = n_mismatches, y = modularity)) +
         ggplot2::geom_jitter(alpha = 0.3, width = 0.2) +
-        ggplot2::geom_smooth(method = "lm", se = TRUE, color = "#E41A1C") +
+        ggplot2::geom_smooth(method = "lm", se = TRUE, color = get_colors("model", cfg)["Network-Only"]) +
         ggplot2::facet_wrap(~direction) +
         ggplot2::labs(
           title = "Mismatch Direction Effects on Network Modularity",
@@ -1565,10 +1699,28 @@ analyze_allele_specific_effects <- function(analysis_df, hla_processed, output_d
     return(results)
   }
 
-  # Metrics to analyze
-  diversity_metrics <- c("n_nodes", "degree_entropy", "n_communities",
-                         "modularity", "mean_degree", "density")
+  # Metrics to analyze - including size-normalized (residual) and z-score versions
+  # Raw metrics
+  raw_metrics <- c("n_nodes", "degree_entropy", "n_communities",
+                   "modularity", "mean_degree", "density")
+
+  # Size-normalized residual metrics (preferred)
+  resid_metrics <- c("modularity_resid", "density_resid", "mean_degree_resid",
+                     "degree_entropy_resid", "giant_comp_frac_resid",
+                     "global_clust_coef_resid")
+
+  # Z-score metrics from null model
+  z_metrics <- c("z_modularity", "z_transitivity", "z_mean_local_clustering",
+                 "z_n_communities", "z_giant_comp_frac")
+
+  # DRTC metrics
+  drtc_metrics <- c("CD8_DRTC_fraction", "CD4_DRTC_fraction")
+
+  # Combine (prioritizing normalized versions)
+  diversity_metrics <- c(resid_metrics, z_metrics, raw_metrics, drtc_metrics)
   available_metrics <- intersect(diversity_metrics, names(baseline_df))
+
+  log_message(sprintf("    Available metrics for allele-specific analysis: %d", length(available_metrics)))
 
   # ===========================================================================
   # 1. LOCUS-SPECIFIC HETEROZYGOTE VS HOMOZYGOTE ANALYSIS
@@ -1770,10 +1922,29 @@ analyze_longitudinal_mismatch_effects <- function(analysis_df, hla_processed, ou
                       nrow(pbmc_df), longitudinal_tissue,
                       paste(longitudinal_timepoints, collapse = ", ")))
 
-  # Metrics to analyze
-  metrics <- c("modularity", "density", "mean_degree", "n_nodes",
-               "degree_entropy", "giant_comp_frac")
+  # Metrics to analyze - including size-normalized (residual) and z-score versions
+  # Raw metrics
+  raw_metrics <- c("modularity", "density", "mean_degree", "n_nodes",
+                   "degree_entropy", "giant_comp_frac")
+
+  # Size-normalized residual metrics (preferred)
+  resid_metrics <- c("modularity_resid", "density_resid", "mean_degree_resid",
+                     "degree_entropy_resid", "giant_comp_frac_resid",
+                     "global_clust_coef_resid")
+
+  # Z-score metrics from null model
+  z_metrics <- c("z_modularity", "z_transitivity", "z_mean_path_length",
+                 "z_mean_local_clustering", "z_giant_comp_frac")
+
+  # DRTC metrics
+  drtc_metrics <- c("CD8_DRTC_fraction", "CD4_DRTC_fraction",
+                    "CD8_DRTC_connectivity", "CD4_DRTC_connectivity")
+
+  # Combine (prioritizing normalized versions)
+  metrics <- c(resid_metrics, z_metrics, raw_metrics, drtc_metrics)
   available_metrics <- intersect(metrics, names(pbmc_df))
+
+  log_message(sprintf("    Available metrics for longitudinal analysis: %d", length(available_metrics)))
 
   # ===========================================================================
   # 1. MIXED MODEL: Mismatch main effect + Time interaction

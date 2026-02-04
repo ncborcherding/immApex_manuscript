@@ -1149,48 +1149,148 @@ get_bh_corrected_pvalues <- function(data, y_var, group_var,
 }
 
 # ==============================================================================
-# COLOR PALETTES - Colorblind-friendly discrete and viridis for continuous
+# COLOR PALETTES - Loaded from config for consistency across all visualizations
 # ==============================================================================
 
-# Discrete categorical palettes - colorblind-friendly (based on Wong, 2011)
-# These colors are distinguishable by people with common forms of color blindness
-
-# Clinical outcome colors - optimized for colorblind accessibility
-# Using blue-orange-vermillion scheme that works for deuteranopia/protanopia
-OUTCOME_COLORS <- c(
- "Stable" = "#0072B2",      # Blue (safe across all types)
- "Borderline" = "#E69F00",  # Orange/amber (distinguishable)
- "Reject" = "#D55E00"       # Vermillion/red-orange (distinguishable from orange)
+# Default colors (used as fallback if config not loaded)
+# Based on Wong, 2011 colorblind-friendly palette
+.DEFAULT_COLORS <- list(
+  outcome = c("Stable" = "#0072B2", "Borderline" = "#E69F00", "Reject" = "#D55E00"),
+  tissue = c("PBMC" = "#0072B2", "Kidney" = "#CC79A7"),
+  timepoint = c("0" = "#C6DBEF", "3" = "#6BAED6", "6" = "#2171B5", "12" = "#08306B"),
+  induction = c("atg" = "#D55E00", "alemtuzumab" = "#D55E00", "basiliximab" = "#0072B2",
+                "none" = "#009E73", "campath" = "#D55E00", "simulect" = "#0072B2",
+                "solumedrol" = "#009E73"),
+  hla_mismatch = c("0" = "#009E73", "1-2" = "#F0E442", "3-4" = "#E69F00", "5-6" = "#D55E00"),
+  drtc = c("CD4" = "#009E73", "CD8" = "#D55E00"),
+  hla_class = c("Class I" = "#0072B2", "Class II" = "#D55E00"),
+  hla_locus = c("A" = "#E69F00", "B" = "#56B4E9", "DR" = "#009E73", "DQ" = "#CC79A7"),
+  hla_dosage = c("0" = "#009E73", "1" = "#E69F00", "2" = "#D55E00"),
+  binary_outcome = c("Stable" = "#0072B2", "Non-Stable" = "#D55E00"),
+  risk_direction = c("Higher=More Risk" = "#D55E00", "Higher=Less Risk" = "#0072B2"),
+  boolean = c("TRUE" = "#009E73", "FALSE" = "#CC79A7"),
+  model = c("Network-Only" = "#D55E00", "Induction-Adjusted" = "#0072B2",
+            "LOIO-CV" = "#009E73", "Combined" = "#2C3E50"),
+  feature = c("Combined" = "#2C3E50", "Features" = "#D55E00", "Network" = "#0072B2",
+              "Clinical" = "#009E73", "HLA" = "#E69F00", "Interaction" = "#CC79A7"),
+  sankey = c("PBMC" = "#0072B2", "Kidney" = "#CC79A7", "Stable" = "#0072B2",
+             "Borderline" = "#E69F00", "Reject" = "#D55E00"),
+  gradients = list(
+    sequential = c(low = "#F7FBFF", mid = "#6BAED6", high = "#08306B"),
+    diverging = c(low = "#D55E00", mid = "#F5F5F5", high = "#0072B2"),
+    heatmap = c(low = "#FDE0DD", mid = "#FA9FB5", high = "#C51B8A"),
+    performance = c(low = "#D55E00", mid = "#E69F00", high = "#009E73")
+  )
 )
 
-# Tissue colors - high contrast colorblind-safe pair
-TISSUE_COLORS <- c(
- "PBMC" = "#0072B2",        # Blue
- "Kidney" = "#CC79A7"       # Reddish purple (safe alternative to green)
-)
+#' Get color palette from config
+#'
+#' Retrieves color palettes from the config file. Falls back to defaults if
+#' config not available or palette not defined.
+#'
+#' @param palette_name Name of the palette (e.g., "outcome", "tissue", "timepoint")
+#' @param cfg Optional config object. If NULL, attempts to load from default path.
+#' @return Named character vector of colors
+#' @export
+get_colors <- function(palette_name, cfg = NULL) {
+  # Map palette names to config paths
+  config_map <- list(
+    outcome = "outcome_colors",
+    tissue = "tissue_colors",
+    timepoint = "timepoint_colors",
+    induction = "induction_colors",
+    hla_mismatch = "hla_mismatch_colors",
+    drtc = "drtc_colors",
+    hla_class = "hla_class_colors",
+    hla_locus = "hla_locus_colors",
+    hla_dosage = "hla_dosage_colors",
+    binary_outcome = "binary_outcome_colors",
+    risk_direction = "risk_direction_colors",
+    boolean = "boolean_colors",
+    model = "model_colors",
+    feature = "feature_colors",
+    sankey = "sankey_colors"
+  )
 
-# HLA mismatch colors - sequential colorblind-safe palette
-HLA_MM_COLORS <- c(
- "0" = "#009E73",           # Bluish green
- "1-2" = "#F0E442",         # Yellow
- "3-4" = "#E69F00",         # Orange
- "5-6" = "#D55E00"          # Vermillion
-)
+  # Try to get from config
+  if (!is.null(cfg) && !is.null(cfg$visualization)) {
+    config_key <- config_map[[palette_name]]
+    if (!is.null(config_key) && !is.null(cfg$visualization[[config_key]])) {
+      colors <- unlist(cfg$visualization[[config_key]])
+      return(colors)
+    }
+  }
 
-# Induction therapy colors - colorblind-safe
-INDUCTION_COLORS <- c(
- "campath" = "#D55E00",     # Vermillion - T-cell depleting
- "simulect" = "#0072B2",    # Blue - IL-2R antagonist
- "solumedrol" = "#009E73"   # Bluish green - Corticosteroid only
-)
+  # Fall back to defaults
+  if (palette_name %in% names(.DEFAULT_COLORS)) {
+    return(.DEFAULT_COLORS[[palette_name]])
+  }
 
-# Timepoint colors - sequential blue palette
-TIMEPOINT_COLORS <- c(
- "0" = "#C6DBEF",           # Light blue
- "3" = "#6BAED6",           # Medium blue
- "6" = "#2171B5",           # Dark blue
- "12" = "#08306B"           # Very dark blue
-)
+  warning(sprintf("Unknown color palette: %s", palette_name))
+  return(NULL)
+}
+
+#' Get gradient colors from config
+#'
+#' @param gradient_name Name of gradient ("sequential", "diverging", "heatmap", "performance")
+#' @param cfg Optional config object
+#' @return Named character vector with low, mid, high colors
+#' @export
+get_gradient <- function(gradient_name, cfg = NULL) {
+  if (!is.null(cfg) && !is.null(cfg$visualization$gradients[[gradient_name]])) {
+    return(unlist(cfg$visualization$gradients[[gradient_name]]))
+  }
+
+  if (gradient_name %in% names(.DEFAULT_COLORS$gradients)) {
+    return(.DEFAULT_COLORS$gradients[[gradient_name]])
+  }
+
+  warning(sprintf("Unknown gradient: %s", gradient_name))
+  return(.DEFAULT_COLORS$gradients$sequential)
+}
+
+# Legacy constants for backward compatibility - these now use defaults
+# Scripts should migrate to using get_colors() with config
+OUTCOME_COLORS <- .DEFAULT_COLORS$outcome
+TISSUE_COLORS <- .DEFAULT_COLORS$tissue
+HLA_MM_COLORS <- .DEFAULT_COLORS$hla_mismatch
+INDUCTION_COLORS <- .DEFAULT_COLORS$induction
+TIMEPOINT_COLORS <- .DEFAULT_COLORS$timepoint
+
+#' Initialize color palettes from config
+#'
+#' Call this function after loading config to update the global color constants.
+#' This ensures backward compatibility while allowing config-based colors.
+#'
+#' @param cfg Config object from load_config()
+#' @return NULL (invisible), updates global color constants
+#' @export
+init_colors_from_config <- function(cfg) {
+  if (is.null(cfg) || is.null(cfg$visualization)) {
+    log_warning("Config visualization section not found, using default colors")
+    return(invisible(NULL))
+  }
+
+  # Update global constants from config
+  if (!is.null(cfg$visualization$outcome_colors)) {
+    OUTCOME_COLORS <<- unlist(cfg$visualization$outcome_colors)
+  }
+  if (!is.null(cfg$visualization$tissue_colors)) {
+    TISSUE_COLORS <<- unlist(cfg$visualization$tissue_colors)
+  }
+  if (!is.null(cfg$visualization$hla_mismatch_colors)) {
+    HLA_MM_COLORS <<- unlist(cfg$visualization$hla_mismatch_colors)
+  }
+  if (!is.null(cfg$visualization$induction_colors)) {
+    INDUCTION_COLORS <<- unlist(cfg$visualization$induction_colors)
+  }
+  if (!is.null(cfg$visualization$timepoint_colors)) {
+    TIMEPOINT_COLORS <<- unlist(cfg$visualization$timepoint_colors)
+  }
+
+  log_message("Color palettes initialized from config")
+  invisible(NULL)
+}
 
 #' Get viridis color scale for continuous variables
 #' @param n Number of colors

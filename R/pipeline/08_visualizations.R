@@ -798,7 +798,7 @@ generate_drtc_figures_single <- function(plot_df, stat_results, output_dir) {
           ggplot2::geom_violin(alpha = 0.7) +
           ggplot2::geom_boxplot(width = 0.15, fill = "white", outlier.shape = NA) +
           ggplot2::geom_jitter(width = 0.1, alpha = 0.3, size = 1) +
-          ggplot2::scale_fill_manual(values = c("CD4" = "#2ECC71", "CD8" = "#E41A1C")) +
+          ggplot2::scale_fill_manual(values = get_colors("drtc", cfg)) +
           ggplot2::facet_grid(tissue ~ status_3mo) +
           ggplot2::labs(
             title = "CD4 vs CD8 DRTC Fractions",
@@ -1263,11 +1263,13 @@ generate_size_analysis_figures <- function(plot_df, output_dir) {
       ggplot2::geom_col(alpha = 0.8) +
       ggplot2::geom_hline(yintercept = c(10, 25, 50), linetype = "dashed", color = "gray50") +
       ggplot2::coord_flip() +
+      # Use performance gradient colors for severity levels
+      perf_grad <- get_gradient("performance", cfg)
       ggplot2::scale_fill_manual(values = c(
-        "CRITICAL: >50% variance from size - must normalize" = "#E41A1C",
-        "HIGH: 25-50% variance from size - should normalize" = "#F39C12",
-        "MODERATE: 10-25% variance from size - consider normalizing" = "#F1C40F",
-        "LOW: <10% variance from size - likely robust" = "#4DAF4A"
+        "CRITICAL: >50% variance from size - must normalize" = perf_grad["low"],
+        "HIGH: 25-50% variance from size - should normalize" = perf_grad["mid"],
+        "MODERATE: 10-25% variance from size - consider normalizing" = get_colors("hla_mismatch", cfg)["1-2"],
+        "LOW: <10% variance from size - likely robust" = perf_grad["high"]
       )) +
       ggplot2::labs(
         title = "Size Confounding Diagnostic",
@@ -1787,11 +1789,12 @@ generate_prediction_figures_single <- function(plot_df, prediction_results, outp
       opt_sens <- prediction_results$sensitivity
       opt_spec <- prediction_results$specificity
 
+      model_cols <- get_colors("model", cfg)
       p <- ggplot2::ggplot(roc_df, ggplot2::aes(x = fpr, y = sensitivity)) +
-        ggplot2::geom_line(color = "#2C3E50", linewidth = 1.5) +
+        ggplot2::geom_line(color = model_cols["Combined"], linewidth = 1.5) +
         ggplot2::geom_abline(intercept = 0, slope = 1, linetype = "dashed", color = "gray50") +
         ggplot2::geom_point(data = data.frame(fpr = 1 - opt_spec, sensitivity = opt_sens),
-                            color = "#E41A1C", size = 4) +
+                            color = model_cols["Network-Only"], size = 4) +
         ggplot2::annotate("text", x = 0.6, y = 0.3,
                           label = sprintf("AUC = %.3f\n95%% CI: %.3f - %.3f\nSens: %.1f%%\nSpec: %.1f%%",
                                           auc_val, ci_val[1], ci_val[3],
@@ -1829,9 +1832,11 @@ generate_prediction_figures_single <- function(plot_df, prediction_results, outp
         model = "Combined Model"
       )
 
-      # Add individual feature ROCs
-      colors <- c("Combined Model" = "#2C3E50")  # Dark blue for combined
-      feature_colors <- RColorBrewer::brewer.pal("Set1", n=5)
+      # Add individual feature ROCs - use config colors
+      model_cols <- get_colors("model", cfg)
+      feat_cols <- get_colors("feature", cfg)
+      colors <- c("Combined Model" = model_cols["Combined"])
+      feature_colors <- unname(feat_cols[c("Features", "Network", "Clinical", "HLA", "Interaction")])
 
       auc_labels <- sprintf("Combined Model (AUC = %.3f)", cv_auc)
 
@@ -1929,8 +1934,7 @@ generate_prediction_figures_single <- function(plot_df, prediction_results, outp
                                                     y = importance, fill = direction)) +
           ggplot2::geom_col(alpha = 0.8) +
           ggplot2::coord_flip() +
-          ggplot2::scale_fill_manual(values = c("Higher = More Risk" = "#E41A1C",
-                                                 "Higher = Less Risk" = "#377EB8")) +
+          ggplot2::scale_fill_manual(values = get_colors("risk_direction", cfg)) +
           ggplot2::labs(
             title = "Feature Importance for Outcome Prediction",
             subtitle = "Absolute coefficient values from elastic net model",
@@ -1968,8 +1972,8 @@ generate_prediction_figures_single <- function(plot_df, prediction_results, outp
       if (nrow(cal_df) > 0) {
         p <- ggplot2::ggplot(cal_df, ggplot2::aes(x = mean_predicted, y = mean_actual)) +
           ggplot2::geom_abline(intercept = 0, slope = 1, linetype = "dashed", color = "gray50") +
-          ggplot2::geom_point(ggplot2::aes(size = n), color = "#2C3E50", alpha = 0.7) +
-          ggplot2::geom_smooth(method = "loess", se = TRUE, color = "#E41A1C") +
+          ggplot2::geom_point(ggplot2::aes(size = n), color = get_colors("model", cfg)["Combined"], alpha = 0.7) +
+          ggplot2::geom_smooth(method = "loess", se = TRUE, color = get_colors("model", cfg)["Network-Only"]) +
           ggplot2::scale_size_continuous(range = c(2, 8)) +
           ggplot2::labs(
             title = "Model Calibration Plot",
@@ -1997,8 +2001,8 @@ generate_prediction_figures_single <- function(plot_df, prediction_results, outp
       p <- ggplot2::ggplot(pred_df, ggplot2::aes(x = predicted_prob, fill = status_3mo)) +
         ggplot2::geom_histogram(bins = 15, alpha = 0.7, position = "identity") +
         ggplot2::geom_vline(xintercept = prediction_results$optimal_threshold,
-                            linetype = "dashed", color = "#E41A1C", linewidth = 1) +
-        ggplot2::scale_fill_manual(values = OUTCOME_COLORS) +
+                            linetype = "dashed", color = get_colors("model", cfg)["Network-Only"], linewidth = 1) +
+        ggplot2::scale_fill_manual(values = get_colors("outcome", cfg)) +
         ggplot2::labs(
           title = "Distribution of Predicted Rejection Probabilities",
           subtitle = "Red dashed line = optimal classification threshold",
@@ -2087,7 +2091,7 @@ generate_prediction_figures_single <- function(plot_df, prediction_results, outp
         ggplot2::geom_tile(color = "white", linewidth = 2) +
         ggplot2::geom_text(ggplot2::aes(label = sprintf("%d\n(%.1f%%)", Freq, Percentage)),
                            size = 6, fontface = "bold") +
-        ggplot2::scale_fill_gradient(low = "white", high = "#2C3E50") +
+        ggplot2::scale_fill_gradient(low = "white", high = get_colors("model", cfg)["Combined"]) +
         ggplot2::labs(
           title = "Confusion Matrix",
           subtitle = sprintf("Optimal threshold = %.3f", threshold),
@@ -2214,7 +2218,7 @@ generate_prediction_figures_single <- function(plot_df, prediction_results, outp
             ggplot2::geom_violin(alpha = 0.7, trim = FALSE) +
             ggplot2::geom_boxplot(width = 0.15, fill = "white", outlier.shape = NA) +
             ggplot2::geom_jitter(width = 0.1, alpha = 0.4, size = 1.5) +
-            ggplot2::scale_fill_manual(values = c("Stable" = "#0072B2", "Non-Stable" = "#D55E00")) +
+            ggplot2::scale_fill_manual(values = get_colors("binary_outcome", cfg)) +
             ggplot2::labs(
               title = gsub("_", " ", tools::toTitleCase(feat)),
               subtitle = sprintf("Single-feature AUC = %.3f", single_auc),
@@ -2267,9 +2271,9 @@ generate_prediction_figures_single <- function(plot_df, prediction_results, outp
                                            y = predicted_prob, fill = actual_outcome)) +
           ggplot2::geom_col(alpha = 0.8) +
           ggplot2::geom_hline(yintercept = prediction_results$optimal_threshold,
-                              linetype = "dashed", color = "#E41A1C", linewidth = 1) +
+                              linetype = "dashed", color = get_colors("model", cfg)["Network-Only"], linewidth = 1) +
           ggplot2::facet_wrap(~category, scales = "free_x") +
-          ggplot2::scale_fill_manual(values = c("Stable" = "#0072B2", "Non-Stable" = "#D55E00")) +
+          ggplot2::scale_fill_manual(values = get_colors("binary_outcome", cfg)) +
           ggplot2::labs(
             title = "Individual Patient Predictions",
             subtitle = "Top and bottom predicted risk patients",
@@ -2444,8 +2448,8 @@ generate_supplementary_figures_single <- function(plot_df, stat_results, output_
       ggplot2::geom_hline(yintercept = c(-0.5, 0.5), linetype = "dashed", color = "gray30") +
       ggplot2::geom_hline(yintercept = c(-0.8, 0.8), linetype = "dashed", color = "black") +
       ggplot2::coord_flip() +
-      ggplot2::scale_fill_manual(values = c("Higher in Reject" = "#E41A1C",
-                                             "Lower in Reject" = "#377EB8")) +
+      ggplot2::scale_fill_manual(values = c("Higher in Reject" = get_colors("risk_direction", cfg)["Higher=More Risk"],
+                                             "Lower in Reject" = get_colors("risk_direction", cfg)["Higher=Less Risk"])) +
       ggplot2::labs(
         title = "Effect Sizes: Reject vs Stable",
         subtitle = "Cohen's d. Dashed lines: small (0.2), medium (0.5), large (0.8)",
@@ -2497,7 +2501,7 @@ generate_supplementary_figures_single <- function(plot_df, stat_results, output_
 
     if (nrow(na_summary) > 0) {
       p <- ggplot2::ggplot(na_summary, ggplot2::aes(x = reorder(variable, pct_missing), y = pct_missing)) +
-        ggplot2::geom_col(fill = "#E41A1C", alpha = 0.7) +
+        ggplot2::geom_col(fill = get_colors("model", cfg)["Network-Only"], alpha = 0.7) +
         ggplot2::coord_flip() +
         ggplot2::labs(
           title = "Missing Data Summary",
@@ -2930,12 +2934,8 @@ generate_main_summary_figures <- function(plot_df, stat_results, output_dir) {
 # INDUCTION THERAPY ANALYSIS FIGURES
 # ==============================================================================
 
-#' Define colors for induction types
-INDUCTION_COLORS <- c(
-  "campath" = "#E41A1C",     # Red - T-cell depleting
-  "simulect" = "#377EB8",    # Blue - IL-2R antagonist
-  "solumedrol" = "#4DAF4A"   # Green - Corticosteroid only
-)
+# Induction colors are now loaded from config via get_colors("induction", cfg)
+# Legacy constant for backward compatibility - will be overwritten by init_colors_from_config()
 
 #' Generate comprehensive induction therapy analysis figures
 #'
@@ -3552,8 +3552,9 @@ generate_representative_network_figures <- function(plot_df, cfg, output_dir) {
   weight_scale_min <- net_viz_cfg$weight_scale_min %||% 0.5
   weight_scale_max <- net_viz_cfg$weight_scale_max %||% 2.0
 
-  # Node appearance
-  node_color <- net_viz_cfg$node_color %||% "#2C3E50"
+  # Node appearance - use config defaults
+  model_cols <- get_colors("model", cfg)
+  node_color <- net_viz_cfg$node_color %||% model_cols["Combined"]
   node_size <- net_viz_cfg$node_size %||% 2.5
   node_frame_color <- net_viz_cfg$node_frame_color %||% "#34495E"
   node_frame_width <- net_viz_cfg$node_frame_width %||% 0.6
@@ -3659,12 +3660,8 @@ generate_representative_network_figures <- function(plot_df, cfg, output_dir) {
     log_warning(sprintf("Network directory not found: %s", network_dir))
     return(figures)
   }
-  # Outcome colors for network visualization
-  outcome_vertex_colors <- c(
-    "Stable" = "#56B4E9",      # Green
-    "Borderline" = "#E69F00",  # Orange
-    "Reject" = "#D55E00"       # Red
-  )
+  # Outcome colors for network visualization - use config colors
+  outcome_vertex_colors <- get_colors("outcome", cfg)
 
   # Helper function to load and prepare network for visualization
   load_network_graph <- function(network_file) {
@@ -4226,9 +4223,9 @@ generate_benchmarking_figures <- function(benchmark_results, output_dir) {
                             ggplot2::aes(x = model, y = Value, fill = Metric)) +
         ggplot2::geom_col(position = "dodge", alpha = 0.8) +
         ggplot2::geom_hline(yintercept = 0.5, linetype = "dashed", color = "gray50") +
-        ggplot2::scale_fill_manual(values = c("ROC-AUC" = "#2C3E50",
-                                               "PR-AUC" = "#E74C3C",
-                                               "Accuracy" = "#27AE60")) +
+        ggplot2::scale_fill_manual(values = c("ROC-AUC" = get_colors("model", cfg)["Combined"],
+                                               "PR-AUC" = get_colors("model", cfg)["Network-Only"],
+                                               "Accuracy" = get_colors("model", cfg)["LOIO-CV"])) +
         ggplot2::scale_y_continuous(limits = c(0, 1)) +
         ggplot2::labs(
           title = "Predictive Model Comparison",
@@ -4274,7 +4271,7 @@ generate_benchmarking_figures <- function(benchmark_results, output_dir) {
         ggplot2::geom_alluvium(ggplot2::aes(fill = actual == predicted), alpha = 0.7) +
         ggplot2::geom_stratum() +
         ggplot2::geom_text(stat = "stratum", ggplot2::aes(label = after_stat(stratum))) +
-        ggplot2::scale_fill_manual(values = c("TRUE" = "#27AE60", "FALSE" = "#E74C3C"),
+        ggplot2::scale_fill_manual(values = get_colors("boolean", cfg),
                                     labels = c("TRUE" = "Correct", "FALSE" = "Incorrect")) +
         ggplot2::scale_x_discrete(limits = c("Actual", "Predicted"), expand = c(0.15, 0.05)) +
         ggplot2::labs(
@@ -4291,7 +4288,8 @@ generate_benchmarking_figures <- function(benchmark_results, output_dir) {
         p_flow <- ggplot2::ggplot(alluvial_data,
                                    ggplot2::aes(x = actual, y = freq, fill = predicted)) +
           ggplot2::geom_col(position = "dodge", alpha = 0.8) +
-          ggplot2::scale_fill_manual(values = c("Stable" = "#27AE60", "NonStable" = "#E74C3C")) +
+          ggplot2::scale_fill_manual(values = c("Stable" = get_colors("binary_outcome", cfg)["Stable"],
+                                                "NonStable" = get_colors("binary_outcome", cfg)["Non-Stable"])) +
           ggplot2::labs(
             title = "Prediction Results by Actual Outcome",
             subtitle = sprintf("Best Model: %s", benchmark_results$best_model$model_name),
@@ -4363,11 +4361,11 @@ generate_benchmarking_figures <- function(benchmark_results, output_dir) {
 
       p_cal <- ggplot2::ggplot(cal_data, ggplot2::aes(x = mean_predicted, y = observed_rate)) +
         ggplot2::geom_abline(intercept = 0, slope = 1, linetype = "dashed", color = "gray50") +
-        ggplot2::geom_point(ggplot2::aes(size = n), color = "#2C3E50", alpha = 0.8) +
+        ggplot2::geom_point(ggplot2::aes(size = n), color = get_colors("model", cfg)["Combined"], alpha = 0.8) +
         ggplot2::geom_errorbar(ggplot2::aes(ymin = pmax(0, observed_rate - 1.96*se),
                                              ymax = pmin(1, observed_rate + 1.96*se)),
                                width = 0.02, alpha = 0.5) +
-        ggplot2::geom_smooth(method = "loess", se = TRUE, color = "#E74C3C", alpha = 0.3) +
+        ggplot2::geom_smooth(method = "loess", se = TRUE, color = get_colors("model", cfg)["Network-Only"], alpha = 0.3) +
         ggplot2::scale_x_continuous(limits = c(0, 1)) +
         ggplot2::scale_y_continuous(limits = c(0, 1)) +
         ggplot2::labs(
@@ -4474,7 +4472,7 @@ generate_advanced_hla_figures <- function(hla_results, hla_advanced, hla_contrib
         ggplot2::geom_errorbarh(ggplot2::aes(xmin = ci_lower, xmax = ci_upper),
                                  height = 0.2, alpha = 0.7) +
         ggplot2::geom_point(size = 3) +
-        ggplot2::scale_color_manual(values = c("TRUE" = "#E74C3C", "FALSE" = "#95A5A6")) +
+        ggplot2::scale_color_manual(values = c("TRUE" = get_colors("model", cfg)["Network-Only"], "FALSE" = "#95A5A6")) +
         ggplot2::labs(
           title = "HLA Mismatch Effects on Network Metrics",
           subtitle = "Mixed-effects models (random intercept for patient)",
@@ -4508,7 +4506,7 @@ generate_advanced_hla_figures <- function(hla_results, hla_advanced, hla_contrib
         ggplot2::geom_col(alpha = 0.8, width = 0.6) +
         ggplot2::geom_text(ggplot2::aes(label = sprintf("%.3f", AUC)),
                            vjust = -0.5, size = 5) +
-        ggplot2::scale_fill_manual(values = c("Without HLA" = "#95A5A6", "With HLA" = "#3498DB")) +
+        ggplot2::scale_fill_manual(values = c("Without HLA" = "#95A5A6", "With HLA" = get_colors("model", cfg)["Induction-Adjusted"])) +
         ggplot2::scale_y_continuous(limits = c(0, 1)) +
         ggplot2::annotate("text", x = 1.5, y = 0.95,
                           label = sprintf("ΔAUC = %.3f\nDeLong p = %.4f",
@@ -4547,7 +4545,7 @@ generate_advanced_hla_figures <- function(hla_results, hla_advanced, hla_contrib
         ggplot2::geom_col(alpha = 0.8) +
         ggplot2::geom_hline(yintercept = 0, linetype = "dashed", color = "gray50") +
         ggplot2::facet_wrap(~metric, scales = "free_y") +
-        ggplot2::scale_fill_manual(values = c("TRUE" = "#E74C3C", "FALSE" = "#95A5A6"),
+        ggplot2::scale_fill_manual(values = c("TRUE" = get_colors("model", cfg)["Network-Only"], "FALSE" = "#95A5A6"),
                                     labels = c("TRUE" = "FDR < 0.1", "FALSE" = "NS")) +
         ggplot2::labs(
           title = "Timepoint-Specific HLA Mismatch Effects (PBMC)",
@@ -5304,12 +5302,8 @@ generate_network_clinical_pca <- function(unified_df, cfg, output_dir = NULL,
   # 4. CREATE BIPLOT
   # ---------------------------------------------------------------------------
 
-  # Define colors
-  outcome_colors <- c(
-    "Stable" = "#56B4E9",
-    "Borderline" = "#E69F00",
-    "Reject" = "#D55E00"
-  )
+  # Use config colors for outcomes
+  outcome_colors <- get_colors("outcome", cfg)
 
   tissue_shapes <- c(
     "PBMC" = 16,    # Filled circle
@@ -5518,7 +5512,7 @@ generate_network_clinical_pca <- function(unified_df, cfg, output_dir = NULL,
     ggplot2::geom_col(alpha = 0.8) +
     ggplot2::facet_wrap(~PC, scales = "free_x") +
     ggplot2::coord_flip() +
-    ggplot2::scale_fill_manual(values = c("TRUE" = "#2E86AB", "FALSE" = "#A23B72"),
+    ggplot2::scale_fill_manual(values = get_colors("boolean", cfg),
                                 labels = c("TRUE" = "Positive", "FALSE" = "Negative"),
                                 name = "Direction") +
     ggplot2::labs(

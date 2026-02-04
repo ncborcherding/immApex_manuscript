@@ -714,60 +714,99 @@ generate_sample_summary <- function(cfg, unified_df) {
 #' @return Path to saved figure or NULL
 #' @export
 generate_sankey_diagram <- function(unified_df, output_dir, cfg = NULL) {
-
+  
   # Check if ggsankey is available
   if (!requireNamespace("ggsankey", quietly = TRUE)) {
     log_message("    Note: ggsankey not installed - using alternative flow visualization")
     return(generate_alluvial_alternative(unified_df, output_dir, cfg))
   }
-
+  
   tryCatch({
-    # Prepare data for Sankey
-    # Flow: Tissue → Timepoint → Diagnosis
-
-    sankey_data <- unified_df %>%
+    # --- PREPARATION: Handle Induction Stratum ---
+    # If 'induction' column is missing, create a placeholder so the flow structure holds
+    plot_df <- unified_df
+    if (!"induction" %in% names(plot_df)) {
+      plot_df$induction <- "All Induction"
+    }
+    
+    # --- DATA PROCESSING ---
+    sankey_data <- plot_df %>%
       dplyr::filter(!is.na(status_3mo)) %>%
       dplyr::mutate(
-        timepoint_label = paste0("Month ", timepoint)
+        # 1. ORGANIZE TIMEPOINTS: Force chronological factor levels
+        timepoint_label = factor(
+          paste0("Month ", timepoint),
+          levels = c("Month 0", "Month 3", "Month 6", "Month 12")
+        ),
+        # Ensure categorical consistency
+        tissue = as.character(tissue),
+        induction = as.character(induction),
+        status_3mo = as.character(status_3mo)
       ) %>%
-      dplyr::count(tissue, timepoint_label, status_3mo, name = "n")
-
-    # Convert to long format for ggsankey
+      # Count with Induction included
+      dplyr::count(tissue, induction, timepoint_label, status_3mo, name = "n")
+    
+    # --- FORMATTING: Convert to Long ---
+    # Flow: Tissue -> Induction -> Timepoint -> Diagnosis
     sankey_long <- sankey_data %>%
-      ggsankey::make_long(tissue, timepoint_label, status_3mo, value = n)
-
-    # Get custom colors from config or use defaults
-    sankey_cfg <- cfg$sample_summary$sankey_colors
-
-    # Define colors (use config colors if available)
-    sankey_colors <- c(
+      ggsankey::make_long(tissue, induction, timepoint_label, status_3mo, value = n)
+    
+    # --- SUMMARIZE DATA: Add Numbers to Labels ---
+    # Calculate total N per node to append to the label
+    node_counts <- sankey_long %>%
+      dplyr::group_by(node) %>%
+      dplyr::summarise(total_n = sum(value)) %>%
+      dplyr::ungroup()
+    
+    # Join counts back to the long data
+    sankey_long <- sankey_long %>%
+      dplyr::left_join(node_counts, by = "node") %>%
+      dplyr::mutate(
+        label_with_n = paste0(node, "\n(n=", total_n, ")")
+      )
+    
+    # --- COLORS ---
+    # Get colors from unified config system
+    tissue_cols <- get_colors("tissue", cfg)
+    timepoint_cols <- get_colors("timepoint", cfg)
+    outcome_cols <- get_colors("outcome", cfg)
+    sankey_cols <- get_colors("sankey", cfg)
+    
+    # Attempt to get induction colors (returns NULL if not defined in config)
+    induction_cols <- tryCatch(get_colors("induction", cfg), error = function(e) NULL)
+    
+    # Define base colors using config (with fallbacks)
+    base_sankey_colors <- c(
       # Tissues
-      "PBMC" = sankey_cfg$PBMC %||% "#3498DB",
-      "Kidney" = sankey_cfg$Kidney %||% "#E74C3C",
-      # Timepoints
-      "Month 0" = "#95A5A6",
-      "Month 3" = "#7F8C8D",
-      "Month 6" = "#566573",
-      "Month 12" = "#2C3E50",
+      "PBMC" = sankey_cols["PBMC"] %||% tissue_cols["PBMC"],
+      "Kidney" = sankey_cols["Kidney"] %||% tissue_cols["Kidney"],
+      # Timepoints (Sequential)
+      "Month 0" = timepoint_cols["0"],
+      "Month 3" = timepoint_cols["3"],
+      "Month 6" = timepoint_cols["6"],
+      "Month 12" = timepoint_cols["12"],
       # Diagnoses
-      "Stable" = sankey_cfg$Stable %||% "#27AE60",
-      "Borderline" = sankey_cfg$Borderline %||% "#F39C12",
-      "Reject" = sankey_cfg$Reject %||% "#C0392B"
+      "Stable" = sankey_cols["Stable"] %||% outcome_cols["Stable"],
+      "Borderline" = sankey_cols["Borderline"] %||% outcome_cols["Borderline"],
+      "Reject" = sankey_cols["Reject"] %||% outcome_cols["Reject"]
     )
-
+    
+    # Merge Induction colors if they exist
+    sankey_colors <- c(base_sankey_colors, induction_cols)
+    
     p_sankey <- ggplot2::ggplot(sankey_long,
-                                 ggplot2::aes(x = x,
-                                              next_x = next_x,
-                                              node = node,
-                                              next_node = next_node,
-                                              fill = factor(node),
-                                              label = node)) +
+                                ggplot2::aes(x = x,
+                                             next_x = next_x,
+                                             node = node,
+                                             next_node = next_node,
+                                             fill = factor(node),
+                                             label = label_with_n)) + # Use label with counts
       ggsankey::geom_sankey(flow.alpha = 0.6, node.color = "gray30") +
       ggsankey::geom_sankey_label(size = 3, color = "white", fill = "gray40") +
-      ggplot2::scale_fill_manual(values = sankey_colors) +
+      ggplot2::scale_fill_manual(values = sankey_colors, na.value = "gray70") +
       ggplot2::labs(
-        title = "Sample Flow: Tissue → Timepoint → Clinical Outcome",
-        subtitle = "TCR repertoire sample tracking through analysis pipeline",
+        title = "Sample Flow: Tissue → Induction → Timepoint → Clinical Outcome",
+        subtitle = "TCR repertoire sample tracking including induction stratum",
         x = NULL
       ) +
       theme_tcr() +
@@ -777,13 +816,13 @@ generate_sankey_diagram <- function(unified_df, output_dir, cfg = NULL) {
         axis.ticks = ggplot2::element_blank(),
         panel.grid = ggplot2::element_blank()
       )
-
+    
     path <- file.path(output_dir, "sample_flow_sankey.pdf")
-    save_plot(path, p_sankey, width = 14, height = 10)
-    log_message("    Generated Sankey diagram")
-
+    save_plot(path, p_sankey, width = 16, height = 10) # Increased width slightly for extra stratum
+    log_message("    Generated Sankey diagram with counts and induction")
+    
     return(path)
-
+    
   }, error = function(e) {
     log_warning(sprintf("Sankey diagram generation failed: %s", e$message))
     return(generate_alluvial_alternative(unified_df, output_dir, cfg))

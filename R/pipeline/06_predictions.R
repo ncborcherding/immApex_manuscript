@@ -1025,7 +1025,7 @@ generate_model_comparison_plots <- function(model_comparison, all_model_results,
                               width = 0.2) +
       ggplot2::geom_text(ggplot2::aes(label = sprintf("%.3f", auc)),
                          hjust = -0.1, size = 4) +
-      ggplot2::scale_fill_manual(values = c("TRUE" = "#2ECC71", "FALSE" = "#3498DB"),
+      ggplot2::scale_fill_manual(values = get_colors("boolean", cfg),
                                   guide = "none") +
       ggplot2::coord_flip() +
       ggplot2::labs(
@@ -1351,8 +1351,11 @@ generate_prediction_plots <- function(roc_obj, predictions, y_true, output_dir,
       )
 
       # Add individual feature ROCs
-      colors <- c("Combined Model" = "#2C3E50")  # Dark blue for combined
-      feature_colors <- c("#E74C3C", "#3498DB", "#27AE60", "#F39C12", "#9B59B6")  # Red, Blue, Green, Orange, Purple
+      # Use config colors for model comparison
+      model_cols <- get_colors("model", cfg)
+      feat_cols <- get_colors("feature", cfg)
+      colors <- c("Combined Model" = model_cols["Combined"])
+      feature_colors <- unname(feat_cols[c("Features", "Network", "Clinical", "HLA", "Interaction")])
 
       auc_labels <- sprintf("Combined Model (AUC = %.3f)", cv_auc)
 
@@ -1435,7 +1438,7 @@ generate_prediction_plots <- function(roc_obj, predictions, y_true, output_dir,
     geom_errorbar(aes(ymin = pmax(0, mean_observed - 1.96 * se),
                       ymax = pmin(1, mean_observed + 1.96 * se)),
                   width = 0.02) +
-    geom_smooth(method = "loess", se = FALSE, color = "#440154") +
+    geom_smooth(method = "loess", se = FALSE, color = get_gradient("sequential", cfg)["high"]) +
     labs(
       title = "Calibration Plot (LOOCV Predictions)",
       x = "Mean Predicted Probability",
@@ -1459,8 +1462,8 @@ generate_prediction_plots <- function(roc_obj, predictions, y_true, output_dir,
   dist_plot <- ggplot(pred_dist, aes(x = prediction, fill = outcome)) +
     geom_density(alpha = 0.6) +
     geom_rug(aes(color = outcome), alpha = 0.5) +
-    scale_fill_manual(values = c("Stable" = "#2E7D32", "Non-Stable" = "#C62828")) +
-    scale_color_manual(values = c("Stable" = "#2E7D32", "Non-Stable" = "#C62828")) +
+    scale_fill_manual(values = get_colors("binary_outcome", cfg)) +
+    scale_color_manual(values = get_colors("binary_outcome", cfg)) +
     labs(
       title = "Predicted Probability Distribution",
       subtitle = "Non-Stable = Borderline + Reject combined",
@@ -1525,24 +1528,28 @@ calculate_feature_importance <- function(model_results, output_dir) {
 # ==============================================================================
 
 # ==============================================================================
-# ROBUSTNESS ANALYSIS: INDUCTION-CONTROLLED MODELS
+# ROBUSTNESS ANALYSIS: MODEL STABILITY AND GENERALIZABILITY
 # ==============================================================================
 #
-# The key insight: Using induction as a PREDICTOR limits translatability
-# because centers use different protocols (Campath less common now).
+# Since the primary model uses NETWORK-ONLY features (no induction therapy),
+# the robustness analysis focuses on:
 #
-# Solution: Control for induction by regressing it out of network metrics,
-# creating "induction-adjusted" features that capture network biology
-# independent of induction protocol.
+# 1. Bootstrap resampling - AUC stability and confidence intervals
+# 2. Feature stability - How often are the same features selected across folds
+# 3. Model type comparison - Consistency across RF, XGBoost, Elastic Net
+# 4. Stratified analysis - Does network signal work within each induction group
+# 5. Leave-one-induction-out - Generalization across protocols
 #
 # ==============================================================================
 
 #' Run comprehensive robustness analysis
 #'
-#' Tests model generalizability by:
-#' 1. Network-only model (no induction features)
-#' 2. Induction-adjusted model (residualized network metrics)
-#' 3. Stratified analysis within induction groups
+#' Tests model stability and generalizability:
+#' 1. Bootstrap resampling for AUC stability
+#' 2. Feature stability analysis across CV folds
+#' 3. Model type comparison (consistency across algorithms)
+#' 4. Stratified analysis within induction groups
+#' 5. Leave-one-induction-out validation
 #'
 #' @param cfg Configuration
 #' @param unified_df Unified metrics dataframe
@@ -1553,11 +1560,11 @@ run_robustness_analysis <- function(cfg, unified_df) {
 
   log_message("")
   log_message("═══════════════════════════════════════════════════════════════════════════")
-  log_message("ROBUSTNESS ANALYSIS: INDUCTION-CONTROLLED MODELS")
+  log_message("ROBUSTNESS ANALYSIS: MODEL STABILITY & GENERALIZABILITY")
   log_message("═══════════════════════════════════════════════════════════════════════════")
   log_message("")
-  log_message("Goal: Create generalizable model that works across induction protocols")
-  log_message("Strategy: Control for induction rather than predict with it")
+  log_message("Goal: Assess stability and generalizability of network-based prediction model")
+  log_message("Strategy: Bootstrap resampling, feature stability, and cross-protocol validation")
   log_message("")
 
   output_dir <- file.path(cfg$paths$summary_dir, "PredictiveModels", "Robustness")
@@ -1571,55 +1578,67 @@ run_robustness_analysis <- function(cfg, unified_df) {
     return(list(error = "Insufficient data"))
   }
 
+  # Get candidate features (same as main model)
+  candidate_features <- get_candidate_features(model_df, cfg)
+
   results <- list()
 
   # ============================================================================
-  # MODEL 1: Network-only (no induction features) - Baseline
+  # ANALYSIS 1: Bootstrap resampling for AUC stability
   # ============================================================================
   log_message("────────────────────────────────────────────────────────────────")
-  log_message("MODEL 1: Network-only (excluding induction features)")
+  log_message("ANALYSIS 1: Bootstrap resampling for AUC stability")
   log_message("────────────────────────────────────────────────────────────────")
 
-  results$network_only <- run_network_only_model(model_df, cfg, output_dir)
+  results$bootstrap <- run_bootstrap_analysis(model_df, candidate_features, cfg, n_boot = 100)
 
   # ============================================================================
-  # MODEL 2: Induction-adjusted (residualized network metrics)
+  # ANALYSIS 2: Feature stability across CV folds
   # ============================================================================
   log_message("")
   log_message("────────────────────────────────────────────────────────────────")
-  log_message("MODEL 2: Induction-adjusted network metrics")
+  log_message("ANALYSIS 2: Feature stability across CV folds")
   log_message("────────────────────────────────────────────────────────────────")
-  log_message("  Regressing out induction effect from network metrics")
-  log_message("  Creates features that capture biology independent of protocol")
 
-  results$induction_adjusted <- run_induction_adjusted_model(model_df, cfg, output_dir)
+  results$feature_stability <- analyze_feature_stability(model_df, candidate_features, cfg)
 
   # ============================================================================
-  # MODEL 3: Stratified analysis within induction groups
+  # ANALYSIS 3: Model type comparison (algorithm stability)
   # ============================================================================
   log_message("")
   log_message("────────────────────────────────────────────────────────────────")
-  log_message("MODEL 3: Stratified analysis by induction type")
+  log_message("ANALYSIS 3: Model type comparison (RF vs XGBoost vs Elastic Net)")
   log_message("────────────────────────────────────────────────────────────────")
+
+  results$model_comparison <- summarize_model_type_consistency(cfg, unified_df)
+
+  # ============================================================================
+  # ANALYSIS 4: Stratified analysis within induction groups
+  # ============================================================================
+  log_message("")
+  log_message("────────────────────────────────────────────────────────────────")
+  log_message("ANALYSIS 4: Stratified analysis by induction type")
+  log_message("────────────────────────────────────────────────────────────────")
+  log_message("  Tests if network signal predicts outcomes within each protocol")
 
   results$stratified <- run_stratified_analysis(model_df, cfg, output_dir)
 
   # ============================================================================
-  # MODEL 4: Leave-one-induction-out cross-validation
+  # ANALYSIS 5: Leave-one-induction-out cross-validation
   # ============================================================================
   log_message("")
   log_message("────────────────────────────────────────────────────────────────")
-  log_message("MODEL 4: Leave-one-induction-out validation")
+  log_message("ANALYSIS 5: Leave-one-induction-out validation")
   log_message("────────────────────────────────────────────────────────────────")
-  log_message("  Tests if model trained on one induction generalizes to others")
+  log_message("  Tests if model generalizes across different induction protocols")
 
   results$loio <- run_leave_induction_out_cv(model_df, cfg, output_dir)
 
   # ============================================================================
-  # Generate comparison report
+  # Generate comparison report and plots
   # ============================================================================
-  generate_robustness_report(results, output_dir)
-  generate_robustness_plots(results, output_dir)
+  generate_robustness_report_updated(results, output_dir)
+  generate_robustness_plots_updated(results, output_dir)
 
   log_message("")
   log_message("═══════════════════════════════════════════════════════════════════════════")
@@ -1627,6 +1646,516 @@ run_robustness_analysis <- function(cfg, unified_df) {
   log_message("═══════════════════════════════════════════════════════════════════════════")
 
   results
+}
+
+#' Bootstrap resampling for AUC stability analysis
+#' @param model_df Prepared model data
+#' @param candidate_features Candidate features
+#' @param cfg Configuration
+#' @param n_boot Number of bootstrap iterations
+#' @return Bootstrap analysis results
+run_bootstrap_analysis <- function(model_df, candidate_features, cfg, n_boot = 100) {
+  log_message(sprintf("  Running %d bootstrap iterations...", n_boot))
+
+  # Binary outcome
+  y <- as.integer(model_df$outcome == "NonStable")
+  n <- nrow(model_df)
+
+  # EPV constraint
+  n_events <- min(sum(y == 0), sum(y == 1))
+  max_features <- max(2, floor(n_events / 5))
+
+  bootstrap_aucs <- numeric(n_boot)
+  bootstrap_features <- list()
+
+  for (b in 1:n_boot) {
+    set.seed(PREDICTION_SEED + b)
+
+    # Bootstrap sample (with replacement)
+    boot_idx <- sample(1:n, n, replace = TRUE)
+    boot_df <- model_df[boot_idx, ]
+    boot_y <- y[boot_idx]
+
+    # Select features in this bootstrap sample
+    boot_features <- tryCatch({
+      select_features_in_fold(
+        train_df = boot_df,
+        candidate_features = candidate_features,
+        max_features = max_features,
+        cfg = cfg
+      )
+    }, error = function(e) character(0))
+
+    if (length(boot_features) < 2) {
+      bootstrap_aucs[b] <- NA
+      next
+    }
+
+    bootstrap_features[[b]] <- boot_features
+
+    # Prepare feature matrix
+    X_boot <- boot_df %>%
+      dplyr::select(dplyr::all_of(boot_features)) %>%
+      as.matrix()
+
+    # Impute NAs
+    for (j in 1:ncol(X_boot)) {
+      X_boot[is.na(X_boot[, j]), j] <- median(X_boot[, j], na.rm = TRUE)
+    }
+
+    # Fit model
+    fit <- tryCatch({
+      glmnet::cv.glmnet(X_boot, boot_y, family = "binomial", alpha = 0.5, nfolds = 5)
+    }, error = function(e) NULL)
+
+    if (is.null(fit)) {
+      bootstrap_aucs[b] <- NA
+      next
+    }
+
+    # OOB AUC (samples not in bootstrap)
+    oob_idx <- setdiff(1:n, unique(boot_idx))
+    if (length(oob_idx) < 5) {
+      bootstrap_aucs[b] <- NA
+      next
+    }
+
+    X_oob <- model_df[oob_idx, boot_features, drop = FALSE] %>% as.matrix()
+    for (j in 1:ncol(X_oob)) {
+      X_oob[is.na(X_oob[, j]), j] <- median(X_boot[, j], na.rm = TRUE)
+    }
+
+    oob_pred <- predict(fit, newx = X_oob, s = "lambda.min", type = "response")[, 1]
+    oob_y <- y[oob_idx]
+
+    bootstrap_aucs[b] <- tryCatch({
+      as.numeric(pROC::auc(pROC::roc(oob_y, oob_pred, quiet = TRUE)))
+    }, error = function(e) NA)
+  }
+
+  # Calculate statistics
+  valid_aucs <- bootstrap_aucs[!is.na(bootstrap_aucs)]
+
+  if (length(valid_aucs) >= 10) {
+    mean_auc <- mean(valid_aucs)
+    sd_auc <- sd(valid_aucs)
+    ci_lower <- quantile(valid_aucs, 0.025)
+    ci_upper <- quantile(valid_aucs, 0.975)
+
+    log_message(sprintf("  Bootstrap AUC: %.3f (SD = %.3f)", mean_auc, sd_auc))
+    log_message(sprintf("  95%% CI: [%.3f, %.3f]", ci_lower, ci_upper))
+    log_message(sprintf("  Successful iterations: %d/%d", length(valid_aucs), n_boot))
+  } else {
+    mean_auc <- NA
+    sd_auc <- NA
+    ci_lower <- NA
+    ci_upper <- NA
+    log_warning("  Insufficient valid bootstrap iterations")
+  }
+
+  list(
+    aucs = bootstrap_aucs,
+    mean_auc = mean_auc,
+    sd_auc = sd_auc,
+    ci_lower = ci_lower,
+    ci_upper = ci_upper,
+    n_valid = length(valid_aucs),
+    features_selected = bootstrap_features
+  )
+}
+
+#' Analyze feature stability across CV folds
+#' @param model_df Prepared model data
+#' @param candidate_features Candidate features
+#' @param cfg Configuration
+#' @return Feature stability analysis results
+analyze_feature_stability <- function(model_df, candidate_features, cfg) {
+  log_message("  Analyzing feature selection consistency across LOOCV folds...")
+
+  # Train elastic net to get fold-wise feature selection
+  y <- as.integer(model_df$outcome == "NonStable")
+  n_events <- min(sum(y == 0), sum(y == 1))
+  max_features <- max(2, floor(n_events / 5))
+
+  n_folds <- nrow(model_df)
+  fold_features <- list()
+
+  for (i in 1:n_folds) {
+    train_idx <- setdiff(1:n_folds, i)
+    train_df <- model_df[train_idx, ]
+
+    fold_features[[i]] <- select_features_in_fold(
+      train_df = train_df,
+      candidate_features = candidate_features,
+      max_features = max_features,
+      cfg = cfg
+    )
+  }
+
+  # Count feature frequencies
+  all_features <- unlist(fold_features)
+  feature_counts <- table(all_features)
+  feature_freq <- data.frame(
+    feature = names(feature_counts),
+    count = as.integer(feature_counts),
+    frequency = as.numeric(feature_counts) / n_folds
+  ) %>%
+    dplyr::arrange(dplyr::desc(count))
+
+  # Stability metrics
+  # Jaccard stability: average pairwise Jaccard similarity
+  jaccard_vals <- c()
+  for (i in 1:(n_folds - 1)) {
+    for (j in (i + 1):n_folds) {
+      f_i <- fold_features[[i]]
+      f_j <- fold_features[[j]]
+      if (length(f_i) > 0 && length(f_j) > 0) {
+        jaccard <- length(intersect(f_i, f_j)) / length(union(f_i, f_j))
+        jaccard_vals <- c(jaccard_vals, jaccard)
+      }
+    }
+  }
+
+  mean_jaccard <- if (length(jaccard_vals) > 0) mean(jaccard_vals) else NA
+
+  # Features selected in >50% of folds are "stable"
+  stable_features <- feature_freq$feature[feature_freq$frequency >= 0.5]
+
+  log_message(sprintf("  Stable features (>50%% of folds): %d", length(stable_features)))
+  if (length(stable_features) > 0) {
+    log_message(sprintf("    %s", paste(stable_features, collapse = ", ")))
+  }
+  log_message(sprintf("  Mean Jaccard stability: %.3f", mean_jaccard))
+
+  list(
+    feature_frequencies = feature_freq,
+    stable_features = stable_features,
+    mean_jaccard = mean_jaccard,
+    fold_features = fold_features
+  )
+}
+
+#' Summarize model type consistency from main analysis
+#' @param cfg Configuration
+#' @param unified_df Unified dataframe
+#' @return Model comparison summary
+summarize_model_type_consistency <- function(cfg, unified_df) {
+  # This function summarizes the model comparison that was done in run_predictions
+  # It reads from saved results if available
+
+  results_path <- file.path(cfg$paths$summary_dir, "PredictiveModels", "prediction_results.rds")
+
+  if (file.exists(results_path)) {
+    saved_results <- tryCatch(readRDS(results_path), error = function(e) NULL)
+
+    if (!is.null(saved_results) && !is.null(saved_results$model$comparison)) {
+      comparison <- saved_results$model$comparison$comparison
+
+      log_message("  Model performance summary:")
+      for (i in 1:nrow(comparison)) {
+        log_message(sprintf("    %s: AUC = %.3f (%.3f - %.3f)",
+                           comparison$model_type[i],
+                           comparison$auc[i],
+                           comparison$auc_ci_lower[i],
+                           comparison$auc_ci_upper[i]))
+      }
+
+      # Calculate agreement metric: range of AUCs
+      auc_range <- max(comparison$auc, na.rm = TRUE) - min(comparison$auc, na.rm = TRUE)
+      log_message(sprintf("  AUC range across models: %.3f", auc_range))
+
+      # Concordance: do all models agree on ranking?
+      if (!is.null(saved_results$model$all_models)) {
+        all_models <- saved_results$model$all_models
+        concordance <- calculate_model_concordance(all_models)
+        log_message(sprintf("  Prediction concordance (mean pairwise correlation): %.3f", concordance))
+      } else {
+        concordance <- NA
+      }
+
+      return(list(
+        comparison = comparison,
+        auc_range = auc_range,
+        concordance = concordance,
+        best_model = saved_results$model$comparison$best_model
+      ))
+    }
+  }
+
+  log_message("  Note: Run main prediction pipeline first to generate model comparison")
+  list(comparison = NULL, auc_range = NA, concordance = NA)
+}
+
+#' Calculate concordance between model predictions
+#' @param all_models List of model results
+#' @return Mean pairwise correlation of predictions
+calculate_model_concordance <- function(all_models) {
+  predictions <- list()
+
+  for (name in names(all_models)) {
+    res <- all_models[[name]]
+    if (!is.null(res$cv_predictions) && !all(is.na(res$cv_predictions))) {
+      predictions[[name]] <- res$cv_predictions
+    }
+  }
+
+  if (length(predictions) < 2) return(NA)
+
+  # Calculate pairwise correlations
+  correlations <- c()
+  model_names <- names(predictions)
+
+  for (i in 1:(length(model_names) - 1)) {
+    for (j in (i + 1):length(model_names)) {
+      pred_i <- predictions[[model_names[i]]]
+      pred_j <- predictions[[model_names[j]]]
+      valid <- !is.na(pred_i) & !is.na(pred_j)
+
+      if (sum(valid) > 5) {
+        corr <- cor(pred_i[valid], pred_j[valid], method = "spearman")
+        correlations <- c(correlations, corr)
+      }
+    }
+  }
+
+  if (length(correlations) > 0) mean(correlations) else NA
+}
+
+#' Generate updated robustness report
+#' @param results Robustness analysis results
+#' @param output_dir Output directory
+generate_robustness_report_updated <- function(results, output_dir) {
+  lines <- c(
+    "================================================================================",
+    "ROBUSTNESS ANALYSIS REPORT: MODEL STABILITY & GENERALIZABILITY",
+    sprintf("Generated: %s", Sys.time()),
+    "================================================================================",
+    "",
+    "PURPOSE:",
+    "  Assess stability and generalizability of network-based prediction model",
+    "  Using size-normalized metrics (no induction therapy in model)",
+    "",
+    "================================================================================",
+    "1. BOOTSTRAP RESAMPLING ANALYSIS",
+    "================================================================================",
+    ""
+  )
+
+  if (!is.null(results$bootstrap) && !is.na(results$bootstrap$mean_auc)) {
+    lines <- c(lines,
+      sprintf("Bootstrap AUC: %.3f (SD = %.3f)", results$bootstrap$mean_auc, results$bootstrap$sd_auc),
+      sprintf("95%% Percentile CI: [%.3f, %.3f]", results$bootstrap$ci_lower, results$bootstrap$ci_upper),
+      sprintf("Valid iterations: %d", results$bootstrap$n_valid),
+      "",
+      "Interpretation: Narrow CI indicates stable model performance"
+    )
+  } else {
+    lines <- c(lines, "Bootstrap analysis not available or insufficient valid iterations")
+  }
+
+  lines <- c(lines,
+    "",
+    "================================================================================",
+    "2. FEATURE STABILITY ANALYSIS",
+    "================================================================================",
+    ""
+  )
+
+  if (!is.null(results$feature_stability)) {
+    lines <- c(lines,
+      sprintf("Mean Jaccard stability: %.3f", results$feature_stability$mean_jaccard),
+      sprintf("Stable features (>50%% of folds): %d", length(results$feature_stability$stable_features)),
+      ""
+    )
+
+    if (length(results$feature_stability$stable_features) > 0) {
+      lines <- c(lines, "Stable features:", paste("  -", results$feature_stability$stable_features))
+    }
+
+    lines <- c(lines,
+      "",
+      "Feature selection frequency:",
+      sprintf("%-30s %s", "Feature", "Frequency")
+    )
+
+    top_features <- head(results$feature_stability$feature_frequencies, 10)
+    for (i in 1:nrow(top_features)) {
+      lines <- c(lines, sprintf("  %-28s %.1f%%",
+                                 top_features$feature[i],
+                                 100 * top_features$frequency[i]))
+    }
+  }
+
+  lines <- c(lines,
+    "",
+    "================================================================================",
+    "3. MODEL TYPE COMPARISON",
+    "================================================================================",
+    ""
+  )
+
+  if (!is.null(results$model_comparison$comparison)) {
+    comp <- results$model_comparison$comparison
+    for (i in 1:nrow(comp)) {
+      lines <- c(lines, sprintf("  %s: AUC = %.3f (%.3f - %.3f)",
+                                 comp$model_type[i], comp$auc[i],
+                                 comp$auc_ci_lower[i], comp$auc_ci_upper[i]))
+    }
+    lines <- c(lines,
+      "",
+      sprintf("AUC range across models: %.3f", results$model_comparison$auc_range),
+      sprintf("Prediction concordance: %.3f", results$model_comparison$concordance),
+      "",
+      "Interpretation: Low AUC range and high concordance indicate algorithm stability"
+    )
+  }
+
+  lines <- c(lines,
+    "",
+    "================================================================================",
+    "4. STRATIFIED ANALYSIS (within induction groups)",
+    "================================================================================",
+    "",
+    "Tests if network features predict outcomes WITHIN each protocol"
+  )
+
+  for (group in c("Campath", "Simulect", "Solumedrol")) {
+    if (!is.null(results$stratified[[group]])) {
+      r <- results$stratified[[group]]
+      if (!"error" %in% names(r) && is.numeric(r$auc)) {
+        lines <- c(lines,
+          sprintf("  %s (n=%d, events=%d): AUC = %.3f (%.3f - %.3f)",
+                  group, r$n, r$events, r$auc, r$ci_lower, r$ci_upper)
+        )
+      } else {
+        lines <- c(lines,
+          sprintf("  %s: %s", group, r$error %||% "Analysis not performed")
+        )
+      }
+    }
+  }
+
+  lines <- c(lines,
+    "",
+    "================================================================================",
+    "5. LEAVE-ONE-INDUCTION-OUT VALIDATION",
+    "================================================================================",
+    "",
+    "Tests generalization: Train on 2 protocols, predict on held-out protocol"
+  )
+
+  for (group in c("Campath", "Simulect", "Solumedrol")) {
+    if (!is.null(results$loio[[group]])) {
+      r <- results$loio[[group]]
+      if (!"error" %in% names(r) && is.numeric(r$auc)) {
+        lines <- c(lines,
+          sprintf("  Held-out %s (n_test=%d): AUC = %.3f (%.3f - %.3f)",
+                  group, r$n_test, r$auc, r$ci_lower, r$ci_upper)
+        )
+      } else {
+        lines <- c(lines, sprintf("  Held-out %s: %s", group, r$error %||% "Failed"))
+      }
+    }
+  }
+
+  if (!is.null(results$loio$overall) && is.numeric(results$loio$overall$auc)) {
+    lines <- c(lines,
+      "",
+      sprintf("OVERALL LOIO-CV AUC: %.3f (%.3f - %.3f)",
+              results$loio$overall$auc, results$loio$overall$ci_lower, results$loio$overall$ci_upper)
+    )
+  }
+
+  lines <- c(lines,
+    "",
+    "================================================================================",
+    "SUMMARY & RECOMMENDATIONS",
+    "================================================================================",
+    "",
+    "Model stability is indicated by:",
+    "  - Narrow bootstrap CI (SD < 0.10 is good)",
+    "  - High Jaccard stability (>0.5 is good)",
+    "  - Low AUC range across algorithms (<0.05 is good)",
+    "  - High prediction concordance (>0.8 is good)",
+    "  - Consistent LOIO-CV performance across protocols",
+    ""
+  )
+
+  writeLines(lines, file.path(output_dir, "robustness_report.txt"))
+  log_message(sprintf("  Saved robustness report: %s", file.path(output_dir, "robustness_report.txt")))
+}
+
+#' Generate updated robustness plots
+#' @param results Robustness analysis results
+#' @param output_dir Output directory
+generate_robustness_plots_updated <- function(results, output_dir) {
+
+  # Plot 1: Bootstrap AUC distribution
+  if (!is.null(results$bootstrap) && sum(!is.na(results$bootstrap$aucs)) > 10) {
+    tryCatch({
+      boot_df <- data.frame(auc = results$bootstrap$aucs[!is.na(results$bootstrap$aucs)])
+
+      perf_grad <- get_gradient("performance", cfg)
+      p_boot <- ggplot2::ggplot(boot_df, ggplot2::aes(x = auc)) +
+        ggplot2::geom_histogram(bins = 30, fill = perf_grad["high"], color = "white", alpha = 0.8) +
+        ggplot2::geom_vline(xintercept = results$bootstrap$mean_auc,
+                            color = perf_grad["low"], linewidth = 1.2, linetype = "solid") +
+        ggplot2::geom_vline(xintercept = c(results$bootstrap$ci_lower, results$bootstrap$ci_upper),
+                            color = perf_grad["low"], linewidth = 0.8, linetype = "dashed") +
+        ggplot2::labs(
+          title = "Bootstrap Distribution of AUC",
+          subtitle = sprintf("Mean = %.3f, 95%% CI = [%.3f, %.3f]",
+                             results$bootstrap$mean_auc,
+                             results$bootstrap$ci_lower,
+                             results$bootstrap$ci_upper),
+          x = "Out-of-Bag AUC",
+          y = "Count"
+        ) +
+        ggplot2::theme_minimal(base_size = 12) +
+        ggplot2::theme(plot.title = ggplot2::element_text(face = "bold"))
+
+      ggplot2::ggsave(file.path(output_dir, "bootstrap_auc_distribution.pdf"),
+                      p_boot, width = 8, height = 5)
+      log_message("  Saved bootstrap AUC distribution plot")
+    }, error = function(e) {
+      log_warning(sprintf("  Could not create bootstrap plot: %s", e$message))
+    })
+  }
+
+  # Plot 2: Feature stability heatmap
+  if (!is.null(results$feature_stability) && nrow(results$feature_stability$feature_frequencies) > 0) {
+    tryCatch({
+      freq_df <- head(results$feature_stability$feature_frequencies, 15) %>%
+        dplyr::mutate(feature = factor(feature, levels = rev(feature)))
+
+      p_feat <- ggplot2::ggplot(freq_df, ggplot2::aes(x = frequency, y = feature, fill = frequency)) +
+        ggplot2::geom_col() +
+        ggplot2::geom_vline(xintercept = 0.5, linetype = "dashed", color = "red") +
+        ggplot2::scale_fill_gradient(low = get_gradient("heatmap", cfg)["low"],
+                                       high = get_gradient("heatmap", cfg)["high"]) +
+        ggplot2::labs(
+          title = "Feature Selection Stability",
+          subtitle = "Frequency of selection across LOOCV folds (red line = 50%)",
+          x = "Selection Frequency",
+          y = NULL,
+          fill = "Freq"
+        ) +
+        ggplot2::theme_minimal(base_size = 12) +
+        ggplot2::theme(
+          plot.title = ggplot2::element_text(face = "bold"),
+          legend.position = "none"
+        )
+
+      ggplot2::ggsave(file.path(output_dir, "feature_stability.pdf"),
+                      p_feat, width = 8, height = 6)
+      log_message("  Saved feature stability plot")
+    }, error = function(e) {
+      log_warning(sprintf("  Could not create feature stability plot: %s", e$message))
+    })
+  }
+
+  # Plot 3: LOIO-CV comparison (keep existing logic)
+  generate_robustness_plots(results, output_dir)
 }
 
 #' Run network-only model (no induction features)
@@ -2269,7 +2798,7 @@ generate_robustness_plots <- function(results, output_dir) {
         geom_vline(xintercept = 0.5, linetype = "dashed", color = "gray50") +
         geom_vline(xintercept = 0.7, linetype = "dotted", color = "gray70") +
         geom_errorbarh(aes(xmin = CI_Lower, xmax = CI_Upper), height = 0.2, linewidth = 0.8) +
-        geom_point(size = 4, color = "#2C3E50") +
+        geom_point(size = 4, color = get_colors("model", cfg)["Combined"]) +
         geom_text(aes(label = sprintf("%.3f", AUC)), hjust = -0.3, size = 3.5) +
         scale_x_continuous(limits = c(0.3, 1), breaks = seq(0.3, 1, 0.1)) +
         labs(
@@ -2306,7 +2835,7 @@ generate_robustness_plots <- function(results, output_dir) {
         tpr = results$network_only$roc_obj$sensitivities,
         model = "Network-Only"
       ))
-      colors["Network-Only"] <- "#E74C3C"
+      colors["Network-Only"] <- get_colors("model", cfg)["Network-Only"]
       auc_labels <- c(auc_labels, sprintf("Network-Only (AUC = %.3f)", results$network_only$auc))
     }
 
@@ -2317,7 +2846,7 @@ generate_robustness_plots <- function(results, output_dir) {
         tpr = results$induction_adjusted$roc_obj$sensitivities,
         model = "Induction-Adjusted"
       ))
-      colors["Induction-Adjusted"] <- "#3498DB"
+      colors["Induction-Adjusted"] <- get_colors("model", cfg)["Induction-Adjusted"]
       auc_labels <- c(auc_labels, sprintf("Induction-Adjusted (AUC = %.3f)", results$induction_adjusted$auc))
     }
 
@@ -2328,7 +2857,7 @@ generate_robustness_plots <- function(results, output_dir) {
         tpr = results$loio$overall$roc_obj$sensitivities,
         model = "LOIO-CV"
       ))
-      colors["LOIO-CV"] <- "#27AE60"
+      colors["LOIO-CV"] <- get_colors("model", cfg)["LOIO-CV"]
       auc_labels <- c(auc_labels, sprintf("LOIO-CV (AUC = %.3f)", results$loio$overall$auc))
     }
 
@@ -2365,7 +2894,10 @@ generate_robustness_plots <- function(results, output_dir) {
   # ============================================================================
   tryCatch({
     loio_rocs <- data.frame()
-    loio_colors <- c("Campath" = "#E74C3C", "Simulect" = "#3498DB", "Solumedrol" = "#F39C12")
+    # Use induction colors from config (map display names to config names)
+    ind_cols <- get_colors("induction", cfg)
+    loio_colors <- c("Campath" = ind_cols["campath"], "Simulect" = ind_cols["simulect"],
+                     "Solumedrol" = ind_cols["solumedrol"])
     loio_labels <- c()
 
     for (group in c("Campath", "Simulect", "Solumedrol")) {
@@ -3356,7 +3888,7 @@ compare_benchmark_models <- function(data, outcome, features, model_specs, cv_fo
       ggplot2::geom_col(width = 0.7) +
       ggplot2::geom_text(ggplot2::aes(label = sprintf("%.3f", auc)),
                          hjust = -0.1, size = 4) +
-      ggplot2::scale_fill_manual(values = c("TRUE" = "#2ECC71", "FALSE" = "#3498DB"),
+      ggplot2::scale_fill_manual(values = get_colors("boolean", cfg),
                                   guide = "none") +
       ggplot2::coord_flip() +
       ggplot2::labs(
@@ -3462,7 +3994,9 @@ compare_benchmark_models <- function(data, outcome, features, model_specs, cv_fo
       ggplot2::geom_tile(color = "white", linewidth = 0.5) +
       ggplot2::geom_text(ggplot2::aes(label = sprintf("%.3f", value)), size = 4) +
       ggplot2::scale_fill_gradient2(
-        low = "#E74C3C", mid = "#F39C12", high = "#2ECC71",
+        low = get_gradient("performance", cfg)["low"],
+        mid = get_gradient("performance", cfg)["mid"],
+        high = get_gradient("performance", cfg)["high"],
         midpoint = 0.6, limits = c(0.4, 1), na.value = "gray80"
       ) +
       ggplot2::labs(
@@ -3505,10 +4039,10 @@ compare_benchmark_models <- function(data, outcome, features, model_specs, cv_fo
 
             p_tune <- ggplot2::ggplot(tune_metrics,
                                        ggplot2::aes(x = .data[[first_param]], y = mean)) +
-              ggplot2::geom_point(size = 3, color = "#3498DB") +
+              ggplot2::geom_point(size = 3, color = get_colors("model", cfg)["Induction-Adjusted"]) +
               ggplot2::geom_errorbar(ggplot2::aes(ymin = mean - std_err, ymax = mean + std_err),
-                                      width = 0.1, color = "#3498DB") +
-              ggplot2::geom_smooth(method = "loess", se = FALSE, color = "#E74C3C",
+                                      width = 0.1, color = get_colors("model", cfg)["Induction-Adjusted"]) +
+              ggplot2::geom_smooth(method = "loess", se = FALSE, color = get_colors("model", cfg)["Network-Only"],
                                     linetype = "dashed", formula = y ~ x) +
               ggplot2::labs(
                 title = sprintf("Hyperparameter Tuning: %s", res$name),
@@ -3787,7 +4321,7 @@ evaluate_benchmarked_model <- function(tuned_model, data, outcome, features, cv_
   )
 
   p_roc <- ggplot2::ggplot(roc_df, ggplot2::aes(x = 1 - specificity, y = sensitivity)) +
-    ggplot2::geom_line(color = "#2C3E50", linewidth = 1.2) +
+    ggplot2::geom_line(color = get_colors("model", cfg)["Combined"], linewidth = 1.2) +
     ggplot2::geom_abline(intercept = 0, slope = 1, linetype = "dashed", color = "gray50") +
     ggplot2::annotate("text", x = 0.7, y = 0.2,
                       label = sprintf("AUC = %.3f\n(95%% CI: %.3f - %.3f)",
@@ -3817,7 +4351,7 @@ evaluate_benchmarked_model <- function(tuned_model, data, outcome, features, cv_
     )
 
   p_pr <- ggplot2::ggplot(pr_df, ggplot2::aes(x = recall, y = precision)) +
-    ggplot2::geom_line(color = "#E74C3C", linewidth = 1.2) +
+    ggplot2::geom_line(color = get_colors("model", cfg)["Network-Only"], linewidth = 1.2) +
     ggplot2::annotate("text", x = 0.7, y = 0.2,
                       label = sprintf("PR-AUC = %.3f", pr_auc),
                       size = 5) +
@@ -3859,7 +4393,7 @@ evaluate_benchmarked_model <- function(tuned_model, data, outcome, features, cv_
       ggplot2::geom_tile(color = "white", linewidth = 2) +
       ggplot2::geom_text(ggplot2::aes(label = label), size = 6) +
       ggplot2::scale_fill_manual(
-        values = c("TRUE" = "#2ECC71", "FALSE" = "#E74C3C"),
+        values = get_colors("boolean", cfg),
         guide = "none"
       ) +
       ggplot2::scale_y_discrete(limits = rev) +
@@ -3897,7 +4431,8 @@ evaluate_benchmarked_model <- function(tuned_model, data, outcome, features, cv_
                         label = sprintf("Threshold\n%.3f", optimal_threshold),
                         vjust = 1.5, size = 3.5) +
       ggplot2::scale_fill_manual(
-        values = c("Stable" = "#3498DB", "NonStable" = "#E74C3C"),
+        values = c("Stable" = get_colors("binary_outcome", cfg)["Stable"],
+                   "NonStable" = get_colors("binary_outcome", cfg)["Non-Stable"]),
         labels = c("Stable", "Non-Stable")
       ) +
       ggplot2::labs(
