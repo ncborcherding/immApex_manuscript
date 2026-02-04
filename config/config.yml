@@ -141,10 +141,10 @@ visualization:
 
   # Timepoint colors - sequential blue palette (months post-transplant)
   timepoint_colors:
-    "0": "#C6DBEF"          # Light blue (baseline)
-    "3": "#6BAED6"          # Medium blue
-    "6": "#2171B5"          # Dark blue
-    "12": "#08306B"         # Very dark blue
+    "0": "#95A5A6"         
+    "3": "#7F8C8D"        
+    "6": "#566573"         
+    "12": "#2C3E50"         
 
   # Induction therapy colors
   induction_colors:

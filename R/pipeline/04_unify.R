@@ -738,18 +738,51 @@ generate_sankey_diagram <- function(unified_df, output_dir, cfg = NULL) {
           paste0("Month ", timepoint),
           levels = c("Month 0", "Month 3", "Month 6", "Month 12")
         ),
-        # Ensure categorical consistency
+        
+        # 2. ORGANIZE OUTCOMES: Force specific clinical order (Stable -> Borderline -> Reject)
+        status_3mo = factor(
+          status_3mo, 
+          levels = c("Stable", "Borderline", "Reject")
+        ),
+        
+        # Ensure other columns are characters or factors as needed
         tissue = as.character(tissue),
-        induction = as.character(induction),
-        status_3mo = as.character(status_3mo)
+        induction = as.character(induction)
       ) %>%
       # Count with Induction included
       dplyr::count(tissue, induction, timepoint_label, status_3mo, name = "n")
+    
+    
     
     # --- FORMATTING: Convert to Long ---
     # Flow: Tissue -> Induction -> Timepoint -> Diagnosis
     sankey_long <- sankey_data %>%
       ggsankey::make_long(tissue, induction, timepoint_label, status_3mo, value = n)
+    
+    # --- FIX ORDER: Re-apply Factor Levels to the Node Column ---
+    # make_long() resets factors to characters. We must re-level the 'node' column here
+    # to force the specific vertical sorting order.
+    
+    # 1. Define the specific order for every possible node
+    desired_order <- c(
+      # Tissues
+      "PBMC", "Kidney",
+      
+      # Induction (Dynamic: alphabetical or specific)
+      sort(unique(as.character(plot_df$induction))), 
+      
+      # Timepoints (Chronological)
+      "Month 12", "Month 6", "Month 3", "Month 0",
+      
+      # Outcomes (Clinical Severity)
+      "Reject", "Borderline", "Stable"
+    )
+    
+    # 2. Apply this order to the 'node' column
+    sankey_long <- sankey_long %>%
+      dplyr::mutate(
+        node = factor(node, levels = desired_order)
+      )
     
     # --- SUMMARIZE DATA: Add Numbers to Labels ---
     # Calculate total N per node to append to the label
@@ -778,17 +811,19 @@ generate_sankey_diagram <- function(unified_df, output_dir, cfg = NULL) {
     # Define base colors using config (with fallbacks)
     base_sankey_colors <- c(
       # Tissues
-      "PBMC" = sankey_cols["PBMC"] %||% tissue_cols["PBMC"],
-      "Kidney" = sankey_cols["Kidney"] %||% tissue_cols["Kidney"],
-      # Timepoints (Sequential)
-      "Month 0" = timepoint_cols["0"],
-      "Month 3" = timepoint_cols["3"],
-      "Month 6" = timepoint_cols["6"],
-      "Month 12" = timepoint_cols["12"],
+      "PBMC" = sankey_cols[["PBMC"]] %||% tissue_cols[["PBMC"]], 
+      "Kidney" = sankey_cols[["Kidney"]] %||% tissue_cols[["Kidney"]],
+      
+      # Timepoints
+      "Month 0"  = timepoint_cols[["0"]],
+      "Month 3"  = timepoint_cols[["3"]],
+      "Month 6"  = timepoint_cols[["6"]],
+      "Month 12" = timepoint_cols[["12"]],
+      
       # Diagnoses
-      "Stable" = sankey_cols["Stable"] %||% outcome_cols["Stable"],
-      "Borderline" = sankey_cols["Borderline"] %||% outcome_cols["Borderline"],
-      "Reject" = sankey_cols["Reject"] %||% outcome_cols["Reject"]
+      "Stable"     = sankey_cols[["Stable"]] %||% outcome_cols[["Stable"]],
+      "Borderline" = sankey_cols[["Borderline"]] %||% outcome_cols[["Borderline"]],
+      "Reject"     = sankey_cols[["Reject"]] %||% outcome_cols[["Reject"]]
     )
     
     # Merge Induction colors if they exist
