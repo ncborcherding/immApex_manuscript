@@ -212,6 +212,7 @@ visualization:
     "Induction-Adjusted": "#0072B2" # Blue
     "LOIO-CV": "#009E73"            # Bluish green
     "Combined": "#2C3E50"           # Dark slate
+    "HLA-Only": "#E69F00"           # Orange
 
   # Feature category colors (for feature importance plots)
   feature_colors:
@@ -290,8 +291,7 @@ run_steps:
   visualize: TRUE
   predict: TRUE
   predict_benchmark: TRUE       # Model benchmarking with tidymodels
-  hla: TRUE
-  hla_advanced: TRUE            # Advanced HLA analysis with mixed models
+  hla: TRUE                     # Comprehensive HLA analysis (consolidated)
   sample_summary: TRUE          # Sample tracking and Sankey diagrams
   representative_networks: TRUE  # Example network visualizations
   report: TRUE
@@ -310,17 +310,41 @@ drtc:
   enrichment_alpha: 0.05
 
 # ------------------------------------------------------------------------------
-# HLA ANALYSIS PARAMETERS
+# HLA ANALYSIS PARAMETERS (CONSOLIDATED)
+# ------------------------------------------------------------------------------
+# All HLA analysis is now in a single unified step (07_hla_analysis.R)
+# Outputs saved to: {summary_dir}/HLA_Analysis/ and {viz_dir}/HLA_Analysis/
 # ------------------------------------------------------------------------------
 hla:
   # Minimum allele frequency to test
   min_allele_frequency: 5
-  
+
   # Resolution for allele parsing (2 or 4 digit)
   resolution: 2
-  
+
   # Loci to analyze
   loci: ["A", "B", "DR"]
+
+  # Run HLA-enhanced predictive modeling (mirrors Step 6)
+  run_predictions: TRUE
+
+  # Run tissue-stratified analysis (PBMC vs Kidney)
+  run_tissue_stratified: TRUE
+
+  # Mixed-effects model settings (for longitudinal analysis)
+  use_mixed_models: TRUE
+  random_effects: "sample_id"  # Patient-level random intercept
+
+  # Longitudinal analysis settings
+  longitudinal_tissue: "PBMC"  # Tissue for longitudinal analysis
+  longitudinal_timepoints: [3, 6, 12]  # Timepoints to analyze (months)
+
+  # Allele-specific analysis settings
+  baseline_timepoint: 0  # Timepoint for baseline diversity analysis
+
+  # Feature extraction for modeling
+  create_interaction_terms: TRUE
+  create_dosage_categories: TRUE
 
 # ------------------------------------------------------------------------------
 # SIZE NORMALIZATION
@@ -536,29 +560,6 @@ benchmarking:
 
   # Performance metric for model selection
   metric: "roc_auc"       # Options: roc_auc, accuracy, sens, spec
-
-# ------------------------------------------------------------------------------
-# ADVANCED HLA ANALYSIS PARAMETERS
-# ------------------------------------------------------------------------------
-hla_advanced:
-  # Whether to run advanced HLA analysis
-  enabled: TRUE
-
-  # Mixed-effects model settings
-  use_mixed_models: TRUE
-  random_effects: "sample_id"  # Patient-level random intercept
-
-  # Longitudinal analysis settings
-  longitudinal_tissue: "PBMC"  # Tissue for longitudinal analysis
-  longitudinal_timepoints: [3, 6, 12]  # Timepoints to analyze (months)
-
-  # Allele-specific analysis settings
-  min_allele_frequency: 5     # Minimum count to test allele associations
-  baseline_timepoint: 0       # Timepoint for baseline diversity analysis
-
-  # Feature extraction for modeling
-  create_interaction_terms: TRUE
-  create_dosage_categories: TRUE
 
 # ------------------------------------------------------------------------------
 # SAMPLE SUMMARY AND TRACKING

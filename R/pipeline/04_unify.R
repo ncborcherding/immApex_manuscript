@@ -1183,7 +1183,7 @@ generate_sample_summary <- function(cfg, unified_df) {
       tissues = paste(sort(unique(tissue)), collapse = ", "),
       status_3mo = dplyr::first(status_3mo),
       induction = dplyr::first(induction),
-      hla_mismatch = dplyr::first(hla_mismatch_num),
+      hla_mismatch = if ("hla_mismatch_num" %in% names(unified_df)) dplyr::first(hla_mismatch_num) else NA_integer_,
       .groups = "drop"
     )
 

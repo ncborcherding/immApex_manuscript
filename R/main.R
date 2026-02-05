@@ -296,13 +296,26 @@ run_pipeline <- function(
   }
 
   # ==========================================================================
-  # STEP 7: HLA ANALYSIS
+
+  # STEP 7: HLA ANALYSIS (CONSOLIDATED)
+  # ==========================================================================
+  #
+  # Unified HLA analysis including:
+  #   - Recipient zygosity analysis
+  #   - Total HLA mismatch effects on ALL metrics
+
+  #   - Locus-specific analysis (A, B, DR)
+  #   - Tissue-stratified analysis (PBMC vs Kidney)
+  #   - Advanced analysis (allele-specific, longitudinal)
+  #   - HLA-enhanced predictive modeling (mirrors Step 6)
+  #
+  # All outputs saved to: {summary_dir}/HLA_Analysis/ and {viz_dir}/HLA_Analysis/
   # ==========================================================================
 
   if ("hla" %in% run_steps) {
     log_message("")
-    log_message("STEP 7: HLA MISMATCH ANALYSIS")
-    log_message("-----------------------------")
+    log_message("STEP 7: COMPREHENSIVE HLA ANALYSIS")
+    log_message("-----------------------------------")
 
     unified_df <- get_unified_df(results, cfg)
 
@@ -338,33 +351,17 @@ run_pipeline <- function(
     }
 
     if (!is.null(hla_data) && nrow(hla_data) > 0) {
-      results$hla <- run_hla_analysis(cfg, unified_df, hla_data)
-
-      # Run advanced HLA analysis (allele-specific, longitudinal mixed models)
-      if (results$hla$status == "completed") {
-        log_message("")
-        log_message("STEP 7b: ADVANCED HLA ANALYSIS")
-        log_message("------------------------------")
-        results$hla_advanced <- tryCatch({
-          run_hla_advanced_analysis(cfg, unified_df, results$hla)
-        }, error = function(e) {
-          log_warning(sprintf("Advanced HLA analysis failed: %s", e$message))
-          list(status = "failed", reason = e$message)
-        })
-
-        # Evaluate HLA contribution to predictive model (if benchmarking was run)
-        if (!is.null(results$benchmarking) && results$benchmarking$status == "completed") {
-          log_message("")
-          log_message("STEP 7c: HLA FEATURE CONTRIBUTION")
-          log_message("----------------------------------")
-          results$hla_contribution <- tryCatch({
-            evaluate_hla_contribution(cfg, unified_df, results$hla, results$benchmarking)
-          }, error = function(e) {
-            log_warning(sprintf("HLA contribution evaluation failed: %s", e$message))
-            list(status = "failed", reason = e$message)
-          })
-        }
-      }
+      # Run consolidated HLA analysis (includes all sub-analyses)
+      # Optional flags controlled by config:
+      #   - run_predictions: HLA-enhanced predictive modeling
+      #   - run_tissue_stratified: PBMC vs Kidney stratified analysis
+      results$hla <- run_hla_analysis(
+        cfg = cfg,
+        unified_df = unified_df,
+        hla_data = hla_data,
+        run_predictions = cfg$hla$run_predictions %||% TRUE,
+        run_tissue_stratified = cfg$hla$run_tissue_stratified %||% TRUE
+      )
     } else {
       log_warning("HLA data not available - skipping HLA analysis")
       results$hla <- list(status = "skipped", reason = "No HLA data available")
@@ -416,22 +413,8 @@ run_pipeline <- function(
       })
     }
 
-    # Generate advanced HLA visualizations (if available)
-    if (!is.null(results$hla_advanced) && results$hla_advanced$status == "completed") {
-      log_message("  Generating advanced HLA visualizations...")
-      hla_adv_viz_dir <- file.path(cfg$paths$viz_dir, "hla_analysis", "advanced_viz")
-      results$visualizations$hla_advanced <- tryCatch({
-        generate_advanced_hla_figures(
-          results$hla,
-          results$hla_advanced,
-          results$hla_contribution,
-          hla_adv_viz_dir
-        )
-      }, error = function(e) {
-        log_warning(sprintf("Advanced HLA visualizations failed: %s", e$message))
-        list()
-      })
-    }
+    # Note: HLA visualizations are now generated within run_hla_analysis()
+    # and saved to {viz_dir}/HLA_Analysis/ for consistency
 
   }
 
@@ -525,12 +508,13 @@ list_steps <- function() {
   cat("                   * Robustness analysis (induction-controlled)\n")
   cat("                   * Model benchmarking (RF, XGBoost, Elastic Net via tidymodels)\n")
   cat("                   * Bayesian hyperparameter optimization\n")
-  cat("  hla            - HLA mismatch analysis including:\n")
-  cat("                   * Zygosity effects on TCR diversity\n")
-  cat("                   * Locus-specific mismatch effects\n")
-  cat("                   * Advanced: Allele-specific analysis\n")
-  cat("                   * Advanced: Longitudinal mixed-effects models\n")
-  cat("                   * HLA feature contribution evaluation\n")
+  cat("  hla            - Comprehensive HLA analysis including:\n")
+  cat("                   * Recipient zygosity effects\n")
+  cat("                   * Total HLA mismatch effects (ALL metrics)\n")
+  cat("                   * Locus-specific analysis (A, B, DR)\n")
+  cat("                   * Tissue-stratified analysis (PBMC vs Kidney)\n")
+  cat("                   * Allele-specific and longitudinal effects\n")
+  cat("                   * HLA-enhanced predictive modeling\n")
   cat("  visualizations - Generate comprehensive visualizations\n")
   cat("\n")
   cat("Usage examples:\n")
