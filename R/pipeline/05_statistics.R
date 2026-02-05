@@ -173,15 +173,27 @@ prepare_analysis_data <- function(unified_df, cfg) {
 # ==============================================================================
 
 #' Run temporal analysis with mixed-effects models
+#'
+#' Performs temporal analysis both pooled (across tissues) and separately for each tissue.
+#' This is critical because PBMC and Kidney repertoires may have fundamentally different
+#' temporal dynamics - PBMC reflects systemic immune response while Kidney reflects local
+#' allograft-infiltrating T cells.
+#'
 #' @param analysis_df Prepared analysis dataframe
 #' @param metrics Metrics to analyze
-#' @return List of temporal analysis results
+#' @return List of temporal analysis results including pooled and tissue-specific
 run_temporal_analysis <- function(analysis_df, metrics) {
-  results <- list()
+  results <- list(
+    pooled = list(),
+    tissue_specific = list(PBMC = list(), Kidney = list()),
+    tissue_comparison = list()
+  )
 
   for (metric in metrics) {
     tryCatch({
-      # Full model with interaction + size adjustment
+      # =========================================================================
+      # POOLED ANALYSIS (original approach - tissue as covariate)
+      # =========================================================================
       formula_full <- as.formula(paste0(
         metric, " ~ timepoint * status_3mo + tissue + log_n_nodes + (1|sample_id)"
       ))
@@ -189,7 +201,7 @@ run_temporal_analysis <- function(analysis_df, metrics) {
       model_full <- safe_lmer(formula_full, analysis_df, REML = FALSE)
 
       if (is.null(model_full)) {
-        results[[metric]] <- list(error = "Model fitting failed")
+        results$pooled[[metric]] <- list(error = "Model fitting failed")
         next
       }
 
@@ -218,7 +230,7 @@ run_temporal_analysis <- function(analysis_df, metrics) {
           pull(estimate)
       } else NA
 
-      results[[metric]] <- list(
+      results$pooled[[metric]] <- list(
         lrt = lrt,
         fixed_effects = fixed_effects,
         emmeans = emm,
@@ -228,16 +240,162 @@ run_temporal_analysis <- function(analysis_df, metrics) {
         p_interaction = if (!is.null(lrt)) lrt$`Pr(>Chisq)`[2] else NA
       )
 
-      log_message(sprintf("  %s: p(interaction) = %.4f, size_effect = %.3f",
-                          metric, results[[metric]]$p_interaction %||% NA,
-                          size_effect %||% NA))
+      # =========================================================================
+      # TISSUE-SPECIFIC ANALYSIS (separate models per tissue)
+      # =========================================================================
+      for (tissue_type in c("PBMC", "Kidney")) {
+        tissue_df <- analysis_df %>% dplyr::filter(tissue == tissue_type)
+
+        # Need sufficient data for mixed model
+        if (nrow(tissue_df) >= 20 && length(unique(tissue_df$sample_id)) >= 10) {
+
+          # Full model with interaction (tissue-specific)
+          formula_tissue_full <- as.formula(paste0(
+            metric, " ~ timepoint * status_3mo + log_n_nodes + (1|sample_id)"
+          ))
+
+          model_tissue_full <- safe_lmer(formula_tissue_full, tissue_df, REML = FALSE)
+
+          if (!is.null(model_tissue_full)) {
+            # Reduced model
+            formula_tissue_reduced <- as.formula(paste0(
+              metric, " ~ timepoint + status_3mo + log_n_nodes + (1|sample_id)"
+            ))
+
+            model_tissue_reduced <- safe_lmer(formula_tissue_reduced, tissue_df, REML = FALSE)
+
+            # LRT for tissue-specific interaction
+            tissue_lrt <- if (!is.null(model_tissue_reduced)) {
+              tryCatch(anova(model_tissue_reduced, model_tissue_full), error = function(e) NULL)
+            } else NULL
+
+            # Tissue-specific fixed effects
+            tissue_fixed <- tryCatch({
+              broom.mixed::tidy(model_tissue_full, effects = "fixed", conf.int = TRUE)
+            }, error = function(e) NULL)
+
+            # Tissue-specific marginal means
+            tissue_emm <- safe_emmeans(model_tissue_full, ~ timepoint * status_3mo)
+
+            # Tissue-specific p-value
+            tissue_p <- if (!is.null(tissue_lrt)) tissue_lrt$`Pr(>Chisq)`[2] else NA
+
+            results$tissue_specific[[tissue_type]][[metric]] <- list(
+              lrt = tissue_lrt,
+              fixed_effects = tissue_fixed,
+              emmeans = tissue_emm,
+              anova = safe_anova(model_tissue_full),
+              n_obs = nrow(tissue_df),
+              n_patients = length(unique(tissue_df$sample_id)),
+              p_interaction = tissue_p
+            )
+          } else {
+            results$tissue_specific[[tissue_type]][[metric]] <- list(
+              error = "Model fitting failed for tissue-specific analysis"
+            )
+          }
+        } else {
+          results$tissue_specific[[tissue_type]][[metric]] <- list(
+            error = sprintf("Insufficient data: %d obs, %d patients",
+                            nrow(tissue_df), length(unique(tissue_df$sample_id)))
+          )
+        }
+      }
+
+      # =========================================================================
+      # TISSUE COMPARISON: Test if temporal trajectories differ between tissues
+      # =========================================================================
+      # Three-way interaction model: timepoint × status × tissue
+      formula_3way <- as.formula(paste0(
+        metric, " ~ timepoint * status_3mo * tissue + log_n_nodes + (1|sample_id)"
+      ))
+
+      model_3way <- safe_lmer(formula_3way, analysis_df, REML = FALSE)
+
+      if (!is.null(model_3way)) {
+        anova_3way <- safe_anova(model_3way)
+        p_3way <- NA
+
+        # Extract 3-way interaction p-value
+        if (!is.null(anova_3way)) {
+          interaction_term <- "timepoint:status_3mo:tissue"
+          if (interaction_term %in% rownames(anova_3way)) {
+            p_col <- if ("Pr(>Chisq)" %in% colnames(anova_3way)) "Pr(>Chisq)" else "Pr(>F)"
+            p_3way <- anova_3way[interaction_term, p_col]
+          }
+        }
+
+        results$tissue_comparison[[metric]] <- list(
+          anova = anova_3way,
+          p_three_way_interaction = p_3way,
+          model = model_3way
+        )
+      }
+
+      # Log results
+      pooled_p <- results$pooled[[metric]]$p_interaction %||% NA
+      pbmc_p <- results$tissue_specific$PBMC[[metric]]$p_interaction %||% NA
+      kidney_p <- results$tissue_specific$Kidney[[metric]]$p_interaction %||% NA
+
+      log_message(sprintf("  %s: Pooled p=%.4f | PBMC p=%.4f | Kidney p=%.4f",
+                          metric, pooled_p, pbmc_p, kidney_p))
 
     }, error = function(e) {
-      results[[metric]] <- list(error = e$message)
+      results$pooled[[metric]] <- list(error = e$message)
     })
   }
 
+  # =========================================================================
+  # GENERATE SUMMARY TABLE comparing tissue-specific results
+  # =========================================================================
+  results$summary <- create_temporal_summary_table(results, metrics)
+
   results
+}
+
+#' Create summary table comparing temporal analysis across tissues
+#' @param results Temporal analysis results
+#' @param metrics Metrics analyzed
+#' @return Summary tibble
+create_temporal_summary_table <- function(results, metrics) {
+  summary_rows <- list()
+
+  for (metric in metrics) {
+    # Skip if error in pooled
+    if (!is.null(results$pooled[[metric]]$error)) next
+
+    row <- tibble::tibble(
+      metric = metric,
+      # Pooled results
+      pooled_p_interaction = results$pooled[[metric]]$p_interaction %||% NA,
+      pooled_n = results$pooled[[metric]]$n_obs %||% NA,
+      # PBMC results
+      pbmc_p_interaction = results$tissue_specific$PBMC[[metric]]$p_interaction %||% NA,
+      pbmc_n = results$tissue_specific$PBMC[[metric]]$n_obs %||% NA,
+      pbmc_n_patients = results$tissue_specific$PBMC[[metric]]$n_patients %||% NA,
+      # Kidney results
+      kidney_p_interaction = results$tissue_specific$Kidney[[metric]]$p_interaction %||% NA,
+      kidney_n = results$tissue_specific$Kidney[[metric]]$n_obs %||% NA,
+      kidney_n_patients = results$tissue_specific$Kidney[[metric]]$n_patients %||% NA,
+      # 3-way interaction
+      p_tissue_diff = results$tissue_comparison[[metric]]$p_three_way_interaction %||% NA,
+      # Interpretation
+      sig_pooled = (!is.na(results$pooled[[metric]]$p_interaction) &&
+                      results$pooled[[metric]]$p_interaction < 0.05),
+      sig_pbmc = (!is.na(results$tissue_specific$PBMC[[metric]]$p_interaction) &&
+                    results$tissue_specific$PBMC[[metric]]$p_interaction < 0.05),
+      sig_kidney = (!is.na(results$tissue_specific$Kidney[[metric]]$p_interaction) &&
+                      results$tissue_specific$Kidney[[metric]]$p_interaction < 0.05)
+    )
+
+    summary_rows <- c(summary_rows, list(row))
+  }
+
+  if (length(summary_rows) > 0) {
+    dplyr::bind_rows(summary_rows)
+  } else {
+    tibble::tibble()
+  }
 }
 
 # ==============================================================================
@@ -1106,6 +1264,13 @@ save_statistical_results <- function(results, output_dir) {
   # Extract effect sizes
   effect_summary <- extract_effect_sizes(results)
   write_csv(effect_summary, file.path(output_dir, "effect_sizes_summary.csv"))
+
+  # Save tissue-specific temporal analysis summary
+  if (!is.null(results$temporal$summary) && nrow(results$temporal$summary) > 0) {
+    write_csv(results$temporal$summary,
+              file.path(output_dir, "temporal_tissue_specific_summary.csv"))
+    log_message("  Saved tissue-specific temporal analysis summary")
+  }
 }
 
 #' Extract all p-values from results
@@ -1114,15 +1279,68 @@ save_statistical_results <- function(results, output_dir) {
 extract_all_p_values <- function(results) {
   p_vals <- list()
 
-  # Temporal
-  for (metric in names(results$temporal)) {
-    if (!is.null(results$temporal[[metric]]$p_interaction)) {
-      p_vals <- c(p_vals, list(tibble(
-        analysis = "temporal",
-        metric = metric,
-        test = "interaction_lrt",
-        p_value = results$temporal[[metric]]$p_interaction
-      )))
+  # Temporal - Pooled
+  if (!is.null(results$temporal$pooled)) {
+    for (metric in names(results$temporal$pooled)) {
+      if (!is.null(results$temporal$pooled[[metric]]$p_interaction)) {
+        p_vals <- c(p_vals, list(tibble(
+          analysis = "temporal_pooled",
+          metric = metric,
+          test = "interaction_lrt",
+          tissue = "All",
+          p_value = results$temporal$pooled[[metric]]$p_interaction
+        )))
+      }
+    }
+  } else {
+    # Backward compatibility with old structure
+    for (metric in names(results$temporal)) {
+      if (metric %in% c("pooled", "tissue_specific", "tissue_comparison", "summary")) next
+      if (!is.null(results$temporal[[metric]]$p_interaction)) {
+        p_vals <- c(p_vals, list(tibble(
+          analysis = "temporal_pooled",
+          metric = metric,
+          test = "interaction_lrt",
+          tissue = "All",
+          p_value = results$temporal[[metric]]$p_interaction
+        )))
+      }
+    }
+  }
+
+  # Temporal - Tissue-specific
+  if (!is.null(results$temporal$tissue_specific)) {
+    for (tissue_type in c("PBMC", "Kidney")) {
+      if (!is.null(results$temporal$tissue_specific[[tissue_type]])) {
+        for (metric in names(results$temporal$tissue_specific[[tissue_type]])) {
+          p_int <- results$temporal$tissue_specific[[tissue_type]][[metric]]$p_interaction
+          if (!is.null(p_int) && !is.na(p_int)) {
+            p_vals <- c(p_vals, list(tibble(
+              analysis = paste0("temporal_", tolower(tissue_type)),
+              metric = metric,
+              test = "interaction_lrt",
+              tissue = tissue_type,
+              p_value = p_int
+            )))
+          }
+        }
+      }
+    }
+  }
+
+  # Temporal - Tissue comparison (3-way interaction)
+  if (!is.null(results$temporal$tissue_comparison)) {
+    for (metric in names(results$temporal$tissue_comparison)) {
+      p_3way <- results$temporal$tissue_comparison[[metric]]$p_three_way_interaction
+      if (!is.null(p_3way) && !is.na(p_3way)) {
+        p_vals <- c(p_vals, list(tibble(
+          analysis = "temporal_tissue_diff",
+          metric = metric,
+          test = "3way_interaction",
+          tissue = "PBMC_vs_Kidney",
+          p_value = p_3way
+        )))
+      }
     }
   }
 
@@ -1133,6 +1351,7 @@ extract_all_p_values <- function(results) {
         analysis = "clinical",
         metric = metric,
         test = "kruskal_wallis",
+        tissue = "All",
         p_value = results$clinical[[metric]]$p_value
       )))
     }
@@ -1145,6 +1364,7 @@ extract_all_p_values <- function(results) {
         analysis = "tissue",
         metric = metric,
         test = "wilcoxon",
+        tissue = "PBMC_vs_Kidney",
         p_value = results$tissue[[metric]]$p_value
       )))
     }
@@ -1155,7 +1375,8 @@ extract_all_p_values <- function(results) {
       mutate(p_adjusted = p.adjust(p_value, method = "BH"))
   } else {
     tibble(analysis = character(), metric = character(),
-           test = character(), p_value = numeric(), p_adjusted = numeric())
+           test = character(), tissue = character(),
+           p_value = numeric(), p_adjusted = numeric())
   }
 }
 
@@ -1201,18 +1422,84 @@ generate_statistics_report <- function(results, output_dir) {
     ""
   )
 
-  # Temporal summary
+  # Temporal summary - POOLED
   report_lines <- c(report_lines,
-                    "TEMPORAL ANALYSIS",
-                    "-----------------")
+                    "TEMPORAL ANALYSIS - POOLED (Both Tissues)",
+                    "-----------------------------------------")
 
-  for (metric in names(results$temporal)) {
-    if (!is.null(results$temporal[[metric]]$p_interaction)) {
-      report_lines <- c(report_lines,
-                        sprintf("  %s: interaction p = %.4f, size_coef = %.3f",
-                                metric,
-                                results$temporal[[metric]]$p_interaction,
-                                results$temporal[[metric]]$size_coefficient %||% NA))
+  if (!is.null(results$temporal$pooled)) {
+    for (metric in names(results$temporal$pooled)) {
+      if (!is.null(results$temporal$pooled[[metric]]$p_interaction)) {
+        report_lines <- c(report_lines,
+                          sprintf("  %s: interaction p = %.4f, size_coef = %.3f",
+                                  metric,
+                                  results$temporal$pooled[[metric]]$p_interaction,
+                                  results$temporal$pooled[[metric]]$size_coefficient %||% NA))
+      }
+    }
+  } else {
+    # Backward compatibility
+    for (metric in names(results$temporal)) {
+      if (metric %in% c("pooled", "tissue_specific", "tissue_comparison", "summary")) next
+      if (!is.null(results$temporal[[metric]]$p_interaction)) {
+        report_lines <- c(report_lines,
+                          sprintf("  %s: interaction p = %.4f, size_coef = %.3f",
+                                  metric,
+                                  results$temporal[[metric]]$p_interaction,
+                                  results$temporal[[metric]]$size_coefficient %||% NA))
+      }
+    }
+  }
+
+  # Temporal summary - PBMC SPECIFIC
+  report_lines <- c(report_lines, "",
+                    "TEMPORAL ANALYSIS - PBMC ONLY",
+                    "-----------------------------")
+
+  if (!is.null(results$temporal$tissue_specific$PBMC)) {
+    for (metric in names(results$temporal$tissue_specific$PBMC)) {
+      p_val <- results$temporal$tissue_specific$PBMC[[metric]]$p_interaction
+      n_pat <- results$temporal$tissue_specific$PBMC[[metric]]$n_patients
+      if (!is.null(p_val) && !is.na(p_val)) {
+        report_lines <- c(report_lines,
+                          sprintf("  %s: interaction p = %.4f (n_patients = %d)",
+                                  metric, p_val, n_pat %||% NA))
+      }
+    }
+  }
+
+  # Temporal summary - KIDNEY SPECIFIC
+  report_lines <- c(report_lines, "",
+                    "TEMPORAL ANALYSIS - KIDNEY ONLY",
+                    "-------------------------------")
+
+  if (!is.null(results$temporal$tissue_specific$Kidney)) {
+    for (metric in names(results$temporal$tissue_specific$Kidney)) {
+      p_val <- results$temporal$tissue_specific$Kidney[[metric]]$p_interaction
+      n_pat <- results$temporal$tissue_specific$Kidney[[metric]]$n_patients
+      if (!is.null(p_val) && !is.na(p_val)) {
+        report_lines <- c(report_lines,
+                          sprintf("  %s: interaction p = %.4f (n_patients = %d)",
+                                  metric, p_val, n_pat %||% NA))
+      }
+    }
+  }
+
+  # Temporal - Tissue comparison
+  report_lines <- c(report_lines, "",
+                    "TEMPORAL ANALYSIS - TISSUE TRAJECTORY COMPARISON",
+                    "------------------------------------------------",
+                    "(Tests if PBMC and Kidney have different temporal trajectories)")
+
+  if (!is.null(results$temporal$tissue_comparison)) {
+    for (metric in names(results$temporal$tissue_comparison)) {
+      p_3way <- results$temporal$tissue_comparison[[metric]]$p_three_way_interaction
+      if (!is.null(p_3way) && !is.na(p_3way)) {
+        sig_marker <- if (p_3way < 0.05) " *" else ""
+        report_lines <- c(report_lines,
+                          sprintf("  %s: 3-way interaction p = %.4f%s",
+                                  metric, p_3way, sig_marker))
+      }
     }
   }
 

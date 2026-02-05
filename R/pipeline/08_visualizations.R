@@ -414,6 +414,16 @@ generate_clinical_outcome_figures <- function(plot_df, stat_results, output_dir)
 # ==============================================================================
 
 #' Generate individual temporal trajectory figures
+#'
+#' Creates temporal trajectory visualizations including:
+#' - Overall (pooled) trajectories
+#' - Tissue-faceted trajectories
+#' - Tissue-specific trajectories with separate p-values
+#' - Smoothed (LOESS) trajectories
+#' - Timepoint boxplots
+#' - Slope analysis
+#' - Summary comparison figure showing tissue-specific dynamics
+#'
 #' @param plot_df Data
 #' @param stat_results Stats
 #' @param output_dir Output directory
@@ -430,19 +440,29 @@ generate_temporal_figures_single <- function(plot_df, stat_results, output_dir) 
 
   figures <- list()
 
+  # Create subdirectories for tissue-specific analyses
+  tissue_dirs <- list(
+    pbmc = file.path(output_dir, "PBMC_specific"),
+    kidney = file.path(output_dir, "Kidney_specific"),
+    comparison = file.path(output_dir, "tissue_comparison")
+  )
+  for (d in tissue_dirs) {
+    dir.create(d, recursive = TRUE, showWarnings = FALSE)
+  }
+
   for (metric in available) {
     tryCatch({
-      # Get interaction p-value
-      int_p <- tryCatch({
-        if (!is.null(stat_results$temporal[[metric]]$p_interaction)) {
-          stat_results$temporal[[metric]]$p_interaction
-        } else {
-          model <- lm(as.formula(paste(metric, "~ timepoint * status_3mo")), data = plot_df)
-          anova(model)["timepoint:status_3mo", "Pr(>F)"]
-        }
-      }, error = function(e) NA)
+      # =========================================================================
+      # GET P-VALUES (pooled and tissue-specific)
+      # =========================================================================
+      int_p_pooled <- get_temporal_pvalue(stat_results, metric, "pooled")
+      int_p_pbmc <- get_temporal_pvalue(stat_results, metric, "PBMC")
+      int_p_kidney <- get_temporal_pvalue(stat_results, metric, "Kidney")
+      p_tissue_diff <- get_temporal_pvalue(stat_results, metric, "tissue_diff")
 
-      # Individual trajectories with group means
+      # =========================================================================
+      # PLOT 1: Overall trajectories (pooled)
+      # =========================================================================
       p <- ggplot2::ggplot(plot_df, ggplot2::aes(x = timepoint, y = .data[[metric]],
                                                    color = status_3mo, group = sample_id)) +
         ggplot2::geom_line(alpha = 0.25, linewidth = 0.5) +
@@ -455,7 +475,7 @@ generate_temporal_figures_single <- function(plot_df, stat_results, output_dir) 
         ggplot2::scale_fill_manual(values = OUTCOME_COLORS) +
         ggplot2::labs(
           title = sprintf("Temporal Trajectories: %s", gsub("_", " ", tools::toTitleCase(metric))),
-          subtitle = if (!is.na(int_p)) sprintf("Time x Outcome interaction p = %.4f", int_p)
+          subtitle = if (!is.na(int_p_pooled)) sprintf("Time × Outcome interaction p = %.4f (pooled across tissues)", int_p_pooled)
                      else "Individual trajectories with group means (± SE)",
           x = "Months Post-Transplant",
           y = gsub("_", " ", metric),
@@ -463,18 +483,85 @@ generate_temporal_figures_single <- function(plot_df, stat_results, output_dir) 
         ) +
         theme_tcr()
 
-      # Overall trajectories
       path_overall <- file.path(output_dir, sprintf("temporal_%s.pdf", metric))
       save_plot(path_overall, p, width = 10, height = 6)
       figures[[paste0("trajectory_", metric)]] <- path_overall
 
-      # Tissue-faceted version
-      p_tissue <- p + ggplot2::facet_wrap(~tissue)
+      # =========================================================================
+      # PLOT 2: Tissue-faceted with separate p-values
+      # =========================================================================
+      # Create facet labels with tissue-specific p-values
+      facet_labels <- c(
+        PBMC = sprintf("PBMC (interaction p = %.4f)", int_p_pbmc %||% NA),
+        Kidney = sprintf("Kidney (interaction p = %.4f)", int_p_kidney %||% NA)
+      )
+
+      p_tissue <- ggplot2::ggplot(plot_df, ggplot2::aes(x = timepoint, y = .data[[metric]],
+                                                         color = status_3mo, group = sample_id)) +
+        ggplot2::geom_line(alpha = 0.25, linewidth = 0.5) +
+        ggplot2::geom_point(alpha = 0.4, size = 1.5) +
+        ggplot2::stat_summary(ggplot2::aes(group = status_3mo), fun = mean,
+                              geom = "line", linewidth = 2) +
+        ggplot2::stat_summary(ggplot2::aes(group = status_3mo, fill = status_3mo),
+                              fun.data = mean_se, geom = "ribbon", alpha = 0.15, color = NA) +
+        ggplot2::scale_color_manual(values = OUTCOME_COLORS) +
+        ggplot2::scale_fill_manual(values = OUTCOME_COLORS) +
+        ggplot2::facet_wrap(~tissue, labeller = ggplot2::labeller(tissue = facet_labels)) +
+        ggplot2::labs(
+          title = sprintf("Temporal Trajectories by Tissue: %s", gsub("_", " ", tools::toTitleCase(metric))),
+          subtitle = sprintf("Tissue trajectory difference (3-way interaction): p = %.4f",
+                            p_tissue_diff %||% NA),
+          x = "Months Post-Transplant",
+          y = gsub("_", " ", metric),
+          color = "Outcome"
+        ) +
+        theme_tcr()
+
       path_tissue <- file.path(output_dir, sprintf("temporal_%s_by_tissue.pdf", metric))
       save_plot(path_tissue, p_tissue, width = 14, height = 6)
       figures[[paste0("trajectory_", metric, "_tissue")]] <- path_tissue
 
-      # Smoothed trajectories (LOESS)
+      # =========================================================================
+      # PLOT 3 & 4: TISSUE-SPECIFIC individual plots (PBMC and Kidney separately)
+      # =========================================================================
+      for (tissue_type in c("PBMC", "Kidney")) {
+        tissue_df <- plot_df %>% dplyr::filter(tissue == tissue_type)
+        tissue_p <- if (tissue_type == "PBMC") int_p_pbmc else int_p_kidney
+        tissue_dir <- if (tissue_type == "PBMC") tissue_dirs$pbmc else tissue_dirs$kidney
+
+        if (nrow(tissue_df) >= 20) {
+          sig_marker <- if (!is.na(tissue_p) && tissue_p < 0.05) " *" else ""
+
+          p_tissue_only <- ggplot2::ggplot(tissue_df, ggplot2::aes(x = timepoint, y = .data[[metric]],
+                                                                     color = status_3mo, group = sample_id)) +
+            ggplot2::geom_line(alpha = 0.3, linewidth = 0.5) +
+            ggplot2::geom_point(alpha = 0.5, size = 2) +
+            ggplot2::stat_summary(ggplot2::aes(group = status_3mo), fun = mean,
+                                  geom = "line", linewidth = 2.5) +
+            ggplot2::stat_summary(ggplot2::aes(group = status_3mo, fill = status_3mo),
+                                  fun.data = mean_se, geom = "ribbon", alpha = 0.2, color = NA) +
+            ggplot2::scale_color_manual(values = OUTCOME_COLORS) +
+            ggplot2::scale_fill_manual(values = OUTCOME_COLORS) +
+            ggplot2::labs(
+              title = sprintf("%s Temporal Trajectories: %s", tissue_type,
+                             gsub("_", " ", tools::toTitleCase(metric))),
+              subtitle = sprintf("Time × Outcome interaction p = %.4f%s | n = %d patients",
+                               tissue_p %||% NA, sig_marker, length(unique(tissue_df$sample_id))),
+              x = "Months Post-Transplant",
+              y = gsub("_", " ", metric),
+              color = "Outcome"
+            ) +
+            theme_tcr()
+
+          path_tissue_only <- file.path(tissue_dir, sprintf("temporal_%s_%s.pdf", tolower(tissue_type), metric))
+          save_plot(path_tissue_only, p_tissue_only, width = 10, height = 6)
+          figures[[paste0("trajectory_", metric, "_", tolower(tissue_type), "_only")]] <- path_tissue_only
+        }
+      }
+
+      # =========================================================================
+      # PLOT 5: Smoothed trajectories (LOESS) by tissue
+      # =========================================================================
       p_smooth <- ggplot2::ggplot(plot_df, ggplot2::aes(x = timepoint, y = .data[[metric]],
                                                          color = status_3mo)) +
         ggplot2::geom_line(ggplot2::aes(group = sample_id), alpha = 0.15) +
@@ -484,7 +571,8 @@ generate_temporal_figures_single <- function(plot_df, stat_results, output_dir) 
         ggplot2::facet_wrap(~tissue) +
         ggplot2::labs(
           title = sprintf("%s: Smoothed Trajectories", gsub("_", " ", tools::toTitleCase(metric))),
-          subtitle = "LOESS smoothing with 95% confidence bands",
+          subtitle = sprintf("LOESS smoothing | PBMC p=%.4f, Kidney p=%.4f",
+                            int_p_pbmc %||% NA, int_p_kidney %||% NA),
           x = "Months Post-Transplant",
           y = gsub("_", " ", metric),
           color = "Outcome"
@@ -495,7 +583,9 @@ generate_temporal_figures_single <- function(plot_df, stat_results, output_dir) 
       save_plot(path_smooth, p_smooth, width = 12, height = 6)
       figures[[paste0("smoothed_", metric)]] <- path_smooth
 
-      # Timepoint boxplots
+      # =========================================================================
+      # PLOT 6: Timepoint boxplots by tissue
+      # =========================================================================
       p_timepoint <- ggplot2::ggplot(plot_df, ggplot2::aes(x = factor(timepoint),
                                                             y = .data[[metric]], fill = status_3mo)) +
         ggplot2::geom_boxplot(position = position_dodge(0.8), alpha = 0.7, outlier.shape = NA) +
@@ -520,8 +610,53 @@ generate_temporal_figures_single <- function(plot_df, stat_results, output_dir) 
     })
   }
 
-  # Slope analysis
+  # =========================================================================
+  # TISSUE-SPECIFIC SLOPE ANALYSIS
+  # =========================================================================
+  figures <- c(figures, generate_temporal_slope_analysis(plot_df, output_dir, tissue_dirs))
+
+  # =========================================================================
+  # TISSUE COMPARISON SUMMARY FIGURE
+  # =========================================================================
+  figures$tissue_temporal_summary <- generate_tissue_temporal_summary(
+    plot_df, stat_results, tissue_dirs$comparison
+  )
+
+  figures
+}
+
+#' Helper to extract temporal p-values from stat_results
+#' @keywords internal
+get_temporal_pvalue <- function(stat_results, metric, type = "pooled") {
+  if (is.null(stat_results) || is.null(stat_results$temporal)) return(NA)
+
   tryCatch({
+    if (type == "pooled") {
+      if (!is.null(stat_results$temporal$pooled[[metric]]$p_interaction)) {
+        return(stat_results$temporal$pooled[[metric]]$p_interaction)
+      } else if (!is.null(stat_results$temporal[[metric]]$p_interaction)) {
+        # Backward compatibility
+        return(stat_results$temporal[[metric]]$p_interaction)
+      }
+    } else if (type == "PBMC") {
+      return(stat_results$temporal$tissue_specific$PBMC[[metric]]$p_interaction)
+    } else if (type == "Kidney") {
+      return(stat_results$temporal$tissue_specific$Kidney[[metric]]$p_interaction)
+    } else if (type == "tissue_diff") {
+      return(stat_results$temporal$tissue_comparison[[metric]]$p_three_way_interaction)
+    }
+    NA
+  }, error = function(e) NA)
+}
+
+#' Generate temporal slope analysis figures
+#' @keywords internal
+generate_temporal_slope_analysis <- function(plot_df, output_dir, tissue_dirs) {
+
+  figures <- list()
+
+  tryCatch({
+    # Calculate slopes per patient per tissue
     slope_df <- plot_df %>%
       dplyr::group_by(sample_id, tissue, status_3mo) %>%
       dplyr::filter(dplyr::n() >= 2) %>%
@@ -532,6 +667,7 @@ generate_temporal_figures_single <- function(plot_df, stat_results, output_dir) 
       )
 
     if (nrow(slope_df) > 10) {
+      # Overall slope analysis
       kw_p <- kruskal.test(modularity_slope ~ status_3mo, slope_df)$p.value
 
       p <- ggplot2::ggplot(slope_df, ggplot2::aes(x = status_3mo, y = modularity_slope, fill = status_3mo)) +
@@ -543,7 +679,7 @@ generate_temporal_figures_single <- function(plot_df, stat_results, output_dir) 
         ggplot2::facet_wrap(~tissue) +
         ggplot2::labs(
           title = "Modularity Trajectory Slopes by Outcome",
-          subtitle = sprintf("Positive slope = increasing modularity | Kruskal-Wallis p = %.4f", kw_p),
+          subtitle = sprintf("Positive slope = increasing modularity | Kruskal-Wallis p = %.4f (pooled)", kw_p),
           x = "Clinical Outcome",
           y = "Modularity Slope (per month)"
         ) +
@@ -553,10 +689,152 @@ generate_temporal_figures_single <- function(plot_df, stat_results, output_dir) 
       path_slopes <- file.path(output_dir, "trajectory_slopes_modularity.pdf")
       save_plot(path_slopes, p, width = 10, height = 6)
       figures$slopes_modularity <- path_slopes
+
+      # Tissue-specific slope tests
+      for (tissue_type in c("PBMC", "Kidney")) {
+        tissue_slopes <- slope_df %>% dplyr::filter(tissue == tissue_type)
+        if (nrow(tissue_slopes) >= 10) {
+          kw_p_tissue <- kruskal.test(modularity_slope ~ status_3mo, tissue_slopes)$p.value
+
+          p_tissue <- ggplot2::ggplot(tissue_slopes,
+                                       ggplot2::aes(x = status_3mo, y = modularity_slope, fill = status_3mo)) +
+            ggplot2::geom_hline(yintercept = 0, linetype = "dashed", color = "gray50") +
+            ggplot2::geom_violin(alpha = 0.7) +
+            ggplot2::geom_boxplot(width = 0.2, fill = "white", outlier.shape = NA) +
+            ggplot2::geom_jitter(width = 0.15, alpha = 0.6, size = 2) +
+            ggplot2::scale_fill_manual(values = OUTCOME_COLORS) +
+            ggplot2::labs(
+              title = sprintf("%s: Modularity Trajectory Slopes", tissue_type),
+              subtitle = sprintf("Kruskal-Wallis p = %.4f | n = %d patients",
+                               kw_p_tissue, length(unique(tissue_slopes$sample_id))),
+              x = "Clinical Outcome",
+              y = "Modularity Slope (per month)"
+            ) +
+            theme_tcr() +
+            ggplot2::theme(legend.position = "none")
+
+          tissue_dir <- if (tissue_type == "PBMC") tissue_dirs$pbmc else tissue_dirs$kidney
+          path <- file.path(tissue_dir, sprintf("trajectory_slopes_modularity_%s.pdf", tolower(tissue_type)))
+          save_plot(path, p_tissue, width = 8, height = 6)
+          figures[[paste0("slopes_modularity_", tolower(tissue_type))]] <- path
+        }
+      }
     }
-  }, error = function(e) NULL)
+  }, error = function(e) {
+    log_warning(sprintf("Slope analysis failed: %s", e$message))
+  })
 
   figures
+}
+
+#' Generate tissue temporal summary comparison figure
+#' @keywords internal
+generate_tissue_temporal_summary <- function(plot_df, stat_results, output_dir) {
+
+  tryCatch({
+    # Key metrics for comparison
+    key_metrics <- c("modularity", "density", "mean_degree", "giant_comp_frac")
+    available_metrics <- intersect(key_metrics, names(plot_df))
+
+    if (length(available_metrics) == 0) return(NULL)
+
+    # Calculate mean trajectories per tissue x outcome x timepoint
+    trajectory_summary <- plot_df %>%
+      dplyr::filter(!is.na(status_3mo)) %>%
+      dplyr::group_by(tissue, status_3mo, timepoint) %>%
+      dplyr::summarise(
+        dplyr::across(dplyr::all_of(available_metrics),
+                      list(mean = ~mean(., na.rm = TRUE),
+                           se = ~sd(., na.rm = TRUE)/sqrt(dplyr::n()))),
+        n = dplyr::n(),
+        .groups = "drop"
+      )
+
+    # Create comparison plot for each metric
+    for (metric in available_metrics) {
+      mean_col <- paste0(metric, "_mean")
+      se_col <- paste0(metric, "_se")
+
+      # Get tissue-specific p-values
+      p_pbmc <- get_temporal_pvalue(stat_results, metric, "PBMC")
+      p_kidney <- get_temporal_pvalue(stat_results, metric, "Kidney")
+      p_diff <- get_temporal_pvalue(stat_results, metric, "tissue_diff")
+
+      p_compare <- ggplot2::ggplot(trajectory_summary,
+                                    ggplot2::aes(x = timepoint, y = .data[[mean_col]],
+                                                 color = status_3mo, linetype = tissue)) +
+        ggplot2::geom_line(linewidth = 1.2) +
+        ggplot2::geom_point(size = 3) +
+        ggplot2::geom_errorbar(
+          ggplot2::aes(ymin = .data[[mean_col]] - .data[[se_col]],
+                       ymax = .data[[mean_col]] + .data[[se_col]]),
+          width = 0.3, linewidth = 0.8
+        ) +
+        ggplot2::scale_color_manual(values = OUTCOME_COLORS) +
+        ggplot2::scale_linetype_manual(values = c("PBMC" = "solid", "Kidney" = "dashed")) +
+        ggplot2::labs(
+          title = sprintf("Tissue Comparison: %s Trajectories",
+                         gsub("_", " ", tools::toTitleCase(metric))),
+          subtitle = sprintf("PBMC p=%.4f | Kidney p=%.4f | Tissue diff p=%.4f",
+                            p_pbmc %||% NA, p_kidney %||% NA, p_diff %||% NA),
+          x = "Months Post-Transplant",
+          y = sprintf("Mean %s (± SE)", gsub("_", " ", metric)),
+          color = "Outcome",
+          linetype = "Tissue"
+        ) +
+        theme_tcr() +
+        ggplot2::theme(legend.position = "bottom")
+
+      path <- file.path(output_dir, sprintf("tissue_trajectory_comparison_%s.pdf", metric))
+      save_plot(path, p_compare, width = 10, height = 7)
+    }
+
+    # Create a multi-metric summary comparing PBMC vs Kidney effect sizes
+    if (!is.null(stat_results$temporal$summary) && nrow(stat_results$temporal$summary) > 0) {
+      summary_df <- stat_results$temporal$summary %>%
+        dplyr::select(metric, pbmc_p_interaction, kidney_p_interaction, p_tissue_diff) %>%
+        dplyr::filter(!is.na(pbmc_p_interaction) | !is.na(kidney_p_interaction)) %>%
+        tidyr::pivot_longer(
+          cols = c(pbmc_p_interaction, kidney_p_interaction),
+          names_to = "tissue",
+          values_to = "p_value"
+        ) %>%
+        dplyr::mutate(
+          tissue = ifelse(grepl("pbmc", tissue), "PBMC", "Kidney"),
+          neg_log_p = -log10(p_value + 1e-10),
+          metric_label = gsub("_", " ", tools::toTitleCase(metric))
+        )
+
+      p_summary <- ggplot2::ggplot(summary_df,
+                                    ggplot2::aes(x = reorder(metric_label, neg_log_p),
+                                                 y = neg_log_p, fill = tissue)) +
+        ggplot2::geom_col(position = ggplot2::position_dodge(width = 0.8), alpha = 0.8, width = 0.7) +
+        ggplot2::geom_hline(yintercept = -log10(0.05), linetype = "dashed", color = "red") +
+        ggplot2::coord_flip() +
+        ggplot2::scale_fill_manual(values = TISSUE_COLORS) +
+        ggplot2::labs(
+          title = "Tissue-Specific Temporal Interactions",
+          subtitle = "Comparison of time × outcome interaction p-values by tissue",
+          x = "Network Metric",
+          y = "-log10(p-value)",
+          fill = "Tissue"
+        ) +
+        ggplot2::annotate("text", x = Inf, y = -log10(0.05), label = "p = 0.05",
+                          hjust = -0.1, vjust = -0.5, color = "red", size = 3.5) +
+        theme_tcr()
+
+      path_summary <- file.path(output_dir, "tissue_temporal_pvalue_comparison.pdf")
+      save_plot(path_summary, p_summary, width = 10, height = 8)
+
+      return(path_summary)
+    }
+
+    file.path(output_dir, sprintf("tissue_trajectory_comparison_%s.pdf", available_metrics[1]))
+
+  }, error = function(e) {
+    log_warning(sprintf("Tissue temporal summary failed: %s", e$message))
+    NULL
+  })
 }
 
 
@@ -3686,59 +3964,59 @@ generate_representative_network_figures <- function(plot_df, cfg, output_dir) {
   }
 
   # Helper function to prepare visualization subset with improved structure visibility
-  # ALWAYS subsamples to target_nodes for consistent comparison across networks
-  # Set force_exact = TRUE to ensure all networks have exactly target_nodes nodes
+  # ALWAYS subsamples to EXACTLY target_nodes for consistent comparison across networks
+  # When force_exact = TRUE, networks larger than target will be subsampled to EXACTLY target
+  # This is critical for fair visual comparison - all panels should show the same number of nodes
   prepare_viz_network <- function(g, max_nodes = 10000, force_exact = FALSE) {
     full_n_nodes <- igraph::vcount(g)
     full_n_edges <- igraph::ecount(g)
 
     # Determine if we need to subsample
-    # If force_exact is TRUE, always subsample to exactly max_nodes (if larger)
-    # Otherwise only subsample if larger than max_nodes
-    needs_sampling <- full_n_nodes > max_nodes || (force_exact && full_n_nodes > max_nodes)
+    needs_sampling <- full_n_nodes > max_nodes
 
     if (needs_sampling) {
-      # Get giant component first
+      # Get giant component first (if smaller networks have no giant component issues)
       components <- igraph::components(g)
       giant_idx <- which.max(components$csize)
-      g_viz <- igraph::induced_subgraph(g, which(components$membership == giant_idx))
+      g_work <- igraph::induced_subgraph(g, which(components$membership == giant_idx))
 
-      # If still larger than target, sample preserving community structure
-      if (igraph::vcount(g_viz) > max_nodes) {
-        # Detect communities first
-        comm <- tryCatch(igraph::cluster_louvain(g_viz), error = function(e) NULL)
+      current_nodes <- igraph::vcount(g_work)
 
-        if (!is.null(comm)) {
-          # Sample proportionally from each community to preserve structure
-          membership <- igraph::membership(comm)
-          comm_sizes <- table(membership)
+      # If still larger than target, subsample to EXACTLY max_nodes
+      if (current_nodes > max_nodes) {
 
-          # Calculate how many nodes to sample from each community
-          total_sample <- max_nodes
-          comm_samples <- round(comm_sizes / sum(comm_sizes) * total_sample)
-          comm_samples[comm_samples < 5] <- min(5, comm_sizes[comm_samples < 5])
+        # Use degree-weighted sampling to preserve structure
+        # This is more reliable than community-based sampling for exact counts
+        degrees <- igraph::degree(g_work)
 
-          sampled_nodes <- c()
-          for (comm_id in names(comm_samples)) {
-            comm_nodes <- names(membership)[membership == as.numeric(comm_id)]
-            n_sample <- min(comm_samples[comm_id], length(comm_nodes))
-            # Sample higher-degree nodes preferentially
-            degrees <- igraph::degree(g_viz, v = comm_nodes)
-            probs <- (degrees + 1) / sum(degrees + 1)
-            sampled <- sample(comm_nodes, size = n_sample, prob = probs, replace = FALSE)
-            sampled_nodes <- c(sampled_nodes, sampled)
-          }
-
-          g_viz <- igraph::induced_subgraph(g_viz, unique(sampled_nodes))
-        } else {
-          # Fallback to degree-based sampling
-          degrees <- igraph::degree(g_viz)
-          probs <- (degrees + 1) / sum(degrees + 1)
-          sampled_nodes <- sample(igraph::V(g_viz)$name, size = max_nodes, prob = probs, replace = FALSE)
-          g_viz <- igraph::induced_subgraph(g_viz, sampled_nodes)
+        # Get node names (or indices if no names)
+        node_names <- igraph::V(g_work)$name
+        if (is.null(node_names) || length(node_names) == 0) {
+          node_names <- as.character(seq_len(current_nodes))
         }
+
+        # Weight by degree (higher degree = more likely to be sampled)
+        # This preserves hub structure and general topology
+        probs <- (degrees + 1) / sum(degrees + 1)
+
+        # Sample EXACTLY max_nodes nodes
+        sampled_indices <- sample(seq_len(current_nodes), size = max_nodes,
+                                   prob = probs, replace = FALSE)
+
+        g_viz <- igraph::induced_subgraph(g_work, sampled_indices)
+
+        # Verify exact count
+        if (igraph::vcount(g_viz) != max_nodes) {
+          # Fallback: direct vertex sampling if induced_subgraph changed count
+          g_viz <- igraph::induced_subgraph(g_work, sort(sampled_indices)[1:max_nodes])
+        }
+
+      } else {
+        # Giant component is already at or below target
+        g_viz <- g_work
       }
     } else {
+      # Network is already smaller than or equal to target - use full network
       g_viz <- g
     }
 
@@ -3976,7 +4254,7 @@ generate_representative_network_figures <- function(plot_df, cfg, output_dir) {
   # ===========================================================================
 
   log_message("  Creating comparison panels...")
-  log_message("  (Sampling all networks to GLOBAL minimum node count across ALL tissues)")
+  log_message("  (Sampling all networks to GLOBAL minimum node count for fair visual comparison)")
 
   # ===========================================================================
   # First, load ALL networks (both tissues) to determine GLOBAL minimum
@@ -4024,17 +4302,28 @@ generate_representative_network_figures <- function(plot_df, cfg, output_dir) {
   global_target_nodes <- min(global_min_nodes, max_nodes_for_viz)
 
   log_message(sprintf("    Global node counts: %s", paste(names(all_node_counts), "=", all_node_counts, collapse=", ")))
-  log_message(sprintf("    GLOBAL MINIMUM: %d nodes - ALL networks will be sampled to this size", global_target_nodes))
+  log_message(sprintf("    GLOBAL TARGET: %d nodes - ALL networks will be sampled to this size", global_target_nodes))
 
   # ===========================================================================
   # Pre-compute visualization data for ALL networks using GLOBAL target
   # This ensures consistent node counts across both tissues
+  # Networks smaller than target use their full size (can't upsample)
+  # Networks larger than target are subsampled to exactly target
   # ===========================================================================
   all_viz_data <- list()
   for (key in names(all_networks)) {
     all_viz_data[[key]] <- prepare_viz_network(all_networks[[key]], max_nodes = global_target_nodes, force_exact = TRUE)
     log_message(sprintf("      %s: %d nodes -> %d nodes for visualization",
                         key, all_metrics[[key]]$n_nodes, all_viz_data[[key]]$n_viz))
+  }
+
+  # Verify all viz networks have the same node count (or report which ones are smaller)
+  viz_counts <- sapply(all_viz_data, function(x) x$n_viz)
+  if (length(unique(viz_counts)) > 1) {
+    log_message(sprintf("    NOTE: Some networks have fewer than %d nodes and cannot be upsampled", global_target_nodes))
+    log_message(sprintf("    Visualization node counts: %s", paste(names(viz_counts), "=", viz_counts, collapse=", ")))
+  } else {
+    log_message(sprintf("    All networks successfully sampled to %d nodes", unique(viz_counts)))
   }
 
   # Create side-by-side comparison for each tissue
@@ -4083,12 +4372,23 @@ generate_representative_network_figures <- function(plot_df, cfg, output_dir) {
       # Title with full network size and visualization size
       title(main = sprintf("%s (%s)", outcome, metrics$patient_id), cex.main = 1.4, line = 2)
 
-      # Show both original and visualized node counts
-      # Always show both since we subsample to global target for consistency
-      mtext(sprintf("n=%d (showing %d), d=%.4f, Q=%.3f",
-                    metrics$n_nodes, igraph::vcount(g_viz), metrics$density,
-                    ifelse(is.na(metrics$modularity), NA, metrics$modularity)),
-            side = 3, line = 0.5, cex = 0.75)
+      # Show metrics from FULL network (not subsampled)
+      # Clarify that statistics are from full network while visualization may be subsampled
+      n_viz <- igraph::vcount(g_viz)
+      if (n_viz < metrics$n_nodes) {
+        # Network was subsampled for visualization
+        mtext(sprintf("Full network: n=%d, d=%.4f, Q=%.3f | Showing: %d nodes",
+                      metrics$n_nodes, metrics$density,
+                      ifelse(is.na(metrics$modularity), NA, metrics$modularity),
+                      n_viz),
+              side = 3, line = 0.5, cex = 0.7)
+      } else {
+        # Full network is displayed
+        mtext(sprintf("n=%d, d=%.4f, Q=%.3f",
+                      metrics$n_nodes, metrics$density,
+                      ifelse(is.na(metrics$modularity), NA, metrics$modularity)),
+              side = 3, line = 0.5, cex = 0.75)
+      }
     }
 
     dev.off()

@@ -432,33 +432,99 @@ calculate_tissue_overlap <- function(cfg, sample_id, timepoint, network_dir) {
 }
 
 #' Generate summary statistics for overlap analysis
+#'
+#' Creates comprehensive summaries of PBMC-Kidney clone overlap including:
+#' - Overall summary across all comparisons
+#' - Timepoint-specific summaries with statistical tests
+#' - Clinical outcome stratified summaries
+#' - Timepoint × Outcome interaction analysis
+#' - Visualizations for overlap dynamics
+#'
 #' @param overlap_results Overlap results tibble
 #' @param output_dir Output directory
-#' @return Summary tibble
+#' @return List with summary tibbles and figure paths
 generate_overlap_summary <- function(overlap_results, output_dir) {
 
-  # Overall summary
+  results <- list()
+
+  # ===========================================================================
+  # 1. OVERALL SUMMARY
+  # ===========================================================================
   overall_summary <- overlap_results %>%
     summarise(
       n_comparisons = n(),
+      n_patients = n_distinct(sample_id),
+      # Jaccard similarity
       mean_jaccard = mean(jaccard_similarity, na.rm = TRUE),
       sd_jaccard = sd(jaccard_similarity, na.rm = TRUE),
+      median_jaccard = median(jaccard_similarity, na.rm = TRUE),
+      iqr_jaccard = IQR(jaccard_similarity, na.rm = TRUE),
+      # Sorensen-Dice
       mean_sorensen = mean(sorensen_dice, na.rm = TRUE),
-      mean_kidney_unique_frac = mean(frac_kidney_unique, na.rm = TRUE)
+      sd_sorensen = sd(sorensen_dice, na.rm = TRUE),
+      # Overlap coefficient
+      mean_overlap_coef = mean(overlap_coefficient, na.rm = TRUE),
+      sd_overlap_coef = sd(overlap_coefficient, na.rm = TRUE),
+      # Directional metrics
+      mean_frac_pbmc_shared = mean(frac_pbmc_shared, na.rm = TRUE),
+      mean_frac_kidney_shared = mean(frac_kidney_shared, na.rm = TRUE),
+      mean_kidney_unique_frac = mean(frac_kidney_unique, na.rm = TRUE),
+      # Size metrics
+      mean_pbmc_nodes = mean(n_pbmc_nodes, na.rm = TRUE),
+      mean_kidney_nodes = mean(n_kidney_nodes, na.rm = TRUE),
+      mean_shared_nodes = mean(n_shared, na.rm = TRUE)
     )
 
-  # Summary by timepoint
+  results$overall <- overall_summary
+  write_csv(overall_summary, file.path(output_dir, "overlap_summary_overall.csv"))
+
+  # ===========================================================================
+  # 2. TIMEPOINT-SPECIFIC SUMMARY WITH STATISTICS
+  # ===========================================================================
   timepoint_summary <- overlap_results %>%
     group_by(timepoint) %>%
     summarise(
       n = n(),
+      n_patients = n_distinct(sample_id),
+      # Jaccard
       mean_jaccard = mean(jaccard_similarity, na.rm = TRUE),
       se_jaccard = sd(jaccard_similarity, na.rm = TRUE) / sqrt(n()),
+      median_jaccard = median(jaccard_similarity, na.rm = TRUE),
+      # Sorensen
+      mean_sorensen = mean(sorensen_dice, na.rm = TRUE),
+      se_sorensen = sd(sorensen_dice, na.rm = TRUE) / sqrt(n()),
+      # Directional
+      mean_pbmc_shared = mean(frac_pbmc_shared, na.rm = TRUE),
+      mean_kidney_shared = mean(frac_kidney_shared, na.rm = TRUE),
       mean_kidney_unique = mean(frac_kidney_unique, na.rm = TRUE),
+      se_kidney_unique = sd(frac_kidney_unique, na.rm = TRUE) / sqrt(n()),
+      # Shared count
+      mean_n_shared = mean(n_shared, na.rm = TRUE),
       .groups = "drop"
     )
 
-  # Summary by status if available
+  # Test for temporal trend in overlap (Spearman correlation)
+  temporal_cor_jaccard <- cor.test(overlap_results$timepoint,
+                                    overlap_results$jaccard_similarity,
+                                    method = "spearman")
+  temporal_cor_kidney_unique <- cor.test(overlap_results$timepoint,
+                                          overlap_results$frac_kidney_unique,
+                                          method = "spearman")
+
+  timepoint_summary <- timepoint_summary %>%
+    mutate(
+      temporal_trend_jaccard_rho = temporal_cor_jaccard$estimate,
+      temporal_trend_jaccard_p = temporal_cor_jaccard$p.value,
+      temporal_trend_kidney_unique_rho = temporal_cor_kidney_unique$estimate,
+      temporal_trend_kidney_unique_p = temporal_cor_kidney_unique$p.value
+    )
+
+  results$by_timepoint <- timepoint_summary
+  write_csv(timepoint_summary, file.path(output_dir, "overlap_summary_by_timepoint.csv"))
+
+  # ===========================================================================
+  # 3. CLINICAL OUTCOME SUMMARY
+  # ===========================================================================
   status_summary <- NULL
   if ("status_3mo" %in% names(overlap_results)) {
     status_summary <- overlap_results %>%
@@ -466,25 +532,456 @@ generate_overlap_summary <- function(overlap_results, output_dir) {
       group_by(status_3mo) %>%
       summarise(
         n = n(),
+        n_patients = n_distinct(sample_id),
+        # Jaccard
         mean_jaccard = mean(jaccard_similarity, na.rm = TRUE),
         se_jaccard = sd(jaccard_similarity, na.rm = TRUE) / sqrt(n()),
+        median_jaccard = median(jaccard_similarity, na.rm = TRUE),
+        # Sorensen
+        mean_sorensen = mean(sorensen_dice, na.rm = TRUE),
+        # Directional
+        mean_pbmc_shared = mean(frac_pbmc_shared, na.rm = TRUE),
+        mean_kidney_shared = mean(frac_kidney_shared, na.rm = TRUE),
         mean_kidney_unique = mean(frac_kidney_unique, na.rm = TRUE),
+        se_kidney_unique = sd(frac_kidney_unique, na.rm = TRUE) / sqrt(n()),
         .groups = "drop"
       )
-  }
 
-  # Save summaries
-  write_csv(overall_summary, file.path(output_dir, "overlap_summary_overall.csv"))
-  write_csv(timepoint_summary, file.path(output_dir, "overlap_summary_by_timepoint.csv"))
-  if (!is.null(status_summary)) {
+    # Test for outcome differences
+    kw_jaccard <- kruskal.test(jaccard_similarity ~ status_3mo,
+                                data = overlap_results %>% filter(!is.na(status_3mo)))
+    kw_kidney_unique <- kruskal.test(frac_kidney_unique ~ status_3mo,
+                                      data = overlap_results %>% filter(!is.na(status_3mo)))
+
+    status_summary <- status_summary %>%
+      mutate(
+        kw_jaccard_p = kw_jaccard$p.value,
+        kw_kidney_unique_p = kw_kidney_unique$p.value
+      )
+
+    results$by_status <- status_summary
     write_csv(status_summary, file.path(output_dir, "overlap_summary_by_status.csv"))
   }
 
-  list(
-    overall = overall_summary,
-    by_timepoint = timepoint_summary,
-    by_status = status_summary
-  )
+  # ===========================================================================
+  # 4. TIMEPOINT × OUTCOME INTERACTION ANALYSIS
+  # ===========================================================================
+  if ("status_3mo" %in% names(overlap_results)) {
+    tp_status_summary <- overlap_results %>%
+      filter(!is.na(status_3mo)) %>%
+      group_by(timepoint, status_3mo) %>%
+      summarise(
+        n = n(),
+        mean_jaccard = mean(jaccard_similarity, na.rm = TRUE),
+        se_jaccard = sd(jaccard_similarity, na.rm = TRUE) / sqrt(n()),
+        mean_kidney_unique = mean(frac_kidney_unique, na.rm = TRUE),
+        se_kidney_unique = sd(frac_kidney_unique, na.rm = TRUE) / sqrt(n()),
+        mean_n_shared = mean(n_shared, na.rm = TRUE),
+        .groups = "drop"
+      )
+
+    # Test for interaction effect using linear model
+    interaction_test_jaccard <- tryCatch({
+      model <- lm(jaccard_similarity ~ timepoint * status_3mo,
+                  data = overlap_results %>% filter(!is.na(status_3mo)))
+      anova(model)["timepoint:status_3mo", "Pr(>F)"]
+    }, error = function(e) NA)
+
+    interaction_test_kidney_unique <- tryCatch({
+      model <- lm(frac_kidney_unique ~ timepoint * status_3mo,
+                  data = overlap_results %>% filter(!is.na(status_3mo)))
+      anova(model)["timepoint:status_3mo", "Pr(>F)"]
+    }, error = function(e) NA)
+
+    tp_status_summary <- tp_status_summary %>%
+      mutate(
+        interaction_p_jaccard = interaction_test_jaccard,
+        interaction_p_kidney_unique = interaction_test_kidney_unique
+      )
+
+    results$by_timepoint_status <- tp_status_summary
+    write_csv(tp_status_summary, file.path(output_dir, "overlap_summary_by_timepoint_status.csv"))
+
+    # ===========================================================================
+    # 5. PAIRWISE OUTCOME COMPARISONS AT EACH TIMEPOINT (BH-corrected)
+    # ===========================================================================
+    timepoints <- unique(overlap_results$timepoint)
+    pairwise_results <- list()
+
+    for (tp in timepoints) {
+      tp_data <- overlap_results %>%
+        filter(timepoint == tp, !is.na(status_3mo))
+
+      if (nrow(tp_data) >= 10 && length(unique(tp_data$status_3mo)) >= 2) {
+        # Pairwise Wilcoxon tests for Jaccard
+        pw_jaccard <- tryCatch({
+          pairwise.wilcox.test(tp_data$jaccard_similarity, tp_data$status_3mo,
+                               p.adjust.method = "none")
+        }, error = function(e) NULL)
+
+        # Pairwise Wilcoxon tests for kidney unique fraction
+        pw_kidney <- tryCatch({
+          pairwise.wilcox.test(tp_data$frac_kidney_unique, tp_data$status_3mo,
+                               p.adjust.method = "none")
+        }, error = function(e) NULL)
+
+        if (!is.null(pw_jaccard)) {
+          pairwise_results[[as.character(tp)]] <- list(
+            timepoint = tp,
+            jaccard_pvals = as.data.frame(as.table(pw_jaccard$p.value)),
+            kidney_unique_pvals = if (!is.null(pw_kidney)) as.data.frame(as.table(pw_kidney$p.value)) else NULL
+          )
+        }
+      }
+    }
+
+    # Compile pairwise results and apply BH correction across all timepoints
+    if (length(pairwise_results) > 0) {
+      all_pairwise <- purrr::map_dfr(pairwise_results, function(x) {
+        if (!is.null(x$jaccard_pvals)) {
+          x$jaccard_pvals %>%
+            filter(!is.na(Freq)) %>%
+            mutate(
+              timepoint = x$timepoint,
+              metric = "jaccard_similarity"
+            ) %>%
+            rename(group1 = Var1, group2 = Var2, p_value = Freq)
+        }
+      })
+
+      if (nrow(all_pairwise) > 0) {
+        all_pairwise <- all_pairwise %>%
+          mutate(p_adj = p.adjust(p_value, method = "BH"))
+
+        results$pairwise_by_timepoint <- all_pairwise
+        write_csv(all_pairwise, file.path(output_dir, "overlap_pairwise_by_timepoint.csv"))
+      }
+    }
+  }
+
+  # ===========================================================================
+  # 6. GENERATE COMPREHENSIVE OVERLAP VISUALIZATIONS
+  # ===========================================================================
+  log_message("  Generating overlap visualizations...")
+  results$figures <- generate_overlap_visualizations(overlap_results, output_dir, results)
+
+  results
+}
+
+#' Generate comprehensive overlap visualizations
+#'
+#' Creates a suite of visualizations for PBMC-Kidney clone overlap analysis:
+#' - Jaccard similarity by timepoint
+#' - Jaccard similarity by outcome
+#' - Timepoint × Outcome heatmap
+#' - Temporal trajectories by outcome
+#' - Kidney-unique fraction dynamics
+#' - Overlap coefficient comparisons
+#'
+#' @param overlap_results Overlap results tibble
+#' @param output_dir Output directory
+#' @param summary_results Summary statistics from generate_overlap_summary
+#' @return List of figure paths
+#' @keywords internal
+generate_overlap_visualizations <- function(overlap_results, output_dir, summary_results) {
+
+  figures <- list()
+
+  # Ensure status order
+  if ("status_3mo" %in% names(overlap_results)) {
+    overlap_results <- overlap_results %>%
+      mutate(status_3mo = factor(status_3mo, levels = c("Stable", "Borderline", "Reject")))
+  }
+
+  # ===========================================================================
+  # 1. JACCARD SIMILARITY BY TIMEPOINT
+  # ===========================================================================
+  tryCatch({
+    cor_result <- cor.test(overlap_results$timepoint, overlap_results$jaccard_similarity,
+                           method = "spearman")
+
+    p_tp_jaccard <- ggplot2::ggplot(overlap_results,
+                                     ggplot2::aes(x = factor(timepoint), y = jaccard_similarity)) +
+      ggplot2::geom_violin(fill = "#3498db", alpha = 0.5) +
+      ggplot2::geom_boxplot(width = 0.15, fill = "white", outlier.shape = NA) +
+      ggplot2::geom_jitter(width = 0.1, alpha = 0.4, size = 1.5) +
+      ggplot2::stat_summary(fun = mean, geom = "point", shape = 18, size = 4, color = "red") +
+      ggplot2::labs(
+        title = "PBMC-Kidney Clone Overlap by Timepoint",
+        subtitle = sprintf("Spearman rho = %.3f, p = %.4f | n = %d comparisons",
+                          cor_result$estimate, cor_result$p.value, nrow(overlap_results)),
+        x = "Months Post-Transplant",
+        y = "Jaccard Similarity"
+      ) +
+      theme_tcr()
+
+    path <- file.path(output_dir, "overlap_jaccard_by_timepoint.pdf")
+    save_plot(path, p_tp_jaccard, width = 9, height = 6)
+    figures$jaccard_by_timepoint <- path
+  }, error = function(e) log_warning(sprintf("Jaccard by timepoint plot failed: %s", e$message)))
+
+  # ===========================================================================
+  # 2. JACCARD SIMILARITY BY CLINICAL OUTCOME
+  # ===========================================================================
+  if ("status_3mo" %in% names(overlap_results)) {
+    tryCatch({
+      outcome_data <- overlap_results %>% filter(!is.na(status_3mo))
+      kw_result <- kruskal.test(jaccard_similarity ~ status_3mo, data = outcome_data)
+
+      p_outcome_jaccard <- ggplot2::ggplot(outcome_data,
+                                            ggplot2::aes(x = status_3mo, y = jaccard_similarity,
+                                                         fill = status_3mo)) +
+        ggplot2::geom_violin(alpha = 0.6, trim = FALSE) +
+        ggplot2::geom_boxplot(width = 0.15, fill = "white", outlier.shape = NA) +
+        ggplot2::geom_jitter(width = 0.15, alpha = 0.4, size = 1.5) +
+        ggplot2::scale_fill_manual(values = OUTCOME_COLORS) +
+        ggplot2::labs(
+          title = "PBMC-Kidney Clone Overlap by Clinical Outcome",
+          subtitle = sprintf("Kruskal-Wallis p = %.4f | Higher overlap = more clonal sharing",
+                            kw_result$p.value),
+          x = "Clinical Outcome (3 months)",
+          y = "Jaccard Similarity"
+        ) +
+        theme_tcr() +
+        ggplot2::theme(legend.position = "none")
+
+      # Add pairwise comparisons
+      if (requireNamespace("ggsignif", quietly = TRUE)) {
+        pvals <- get_bh_corrected_pvalues(outcome_data, "jaccard_similarity", "status_3mo")
+        y_max <- max(outcome_data$jaccard_similarity, na.rm = TRUE)
+        y_range <- diff(range(outcome_data$jaccard_similarity, na.rm = TRUE))
+
+        comparisons <- list(c("Stable", "Borderline"), c("Borderline", "Reject"), c("Stable", "Reject"))
+        for (i in seq_along(comparisons)) {
+          match_idx <- which((pvals$group1 == comparisons[[i]][1] & pvals$group2 == comparisons[[i]][2]) |
+                             (pvals$group1 == comparisons[[i]][2] & pvals$group2 == comparisons[[i]][1]))
+          if (length(match_idx) > 0) {
+            p_outcome_jaccard <- p_outcome_jaccard + ggsignif::geom_signif(
+              comparisons = list(comparisons[[i]]),
+              annotations = sprintf("p=%.3f", pvals$p_adj[match_idx]),
+              y_position = y_max + (i * 0.08 * y_range),
+              textsize = 3.2, tip_length = 0.02
+            )
+          }
+        }
+      }
+
+      path <- file.path(output_dir, "overlap_jaccard_by_outcome.pdf")
+      save_plot(path, p_outcome_jaccard, width = 8, height = 7)
+      figures$jaccard_by_outcome <- path
+    }, error = function(e) log_warning(sprintf("Jaccard by outcome plot failed: %s", e$message)))
+
+    # ===========================================================================
+    # 3. TIMEPOINT × OUTCOME HEATMAP
+    # ===========================================================================
+    tryCatch({
+      heatmap_data <- overlap_results %>%
+        filter(!is.na(status_3mo)) %>%
+        group_by(timepoint, status_3mo) %>%
+        summarise(
+          mean_jaccard = mean(jaccard_similarity, na.rm = TRUE),
+          n = n(),
+          .groups = "drop"
+        )
+
+      p_heatmap <- ggplot2::ggplot(heatmap_data,
+                                    ggplot2::aes(x = factor(timepoint), y = status_3mo,
+                                                 fill = mean_jaccard)) +
+        ggplot2::geom_tile(color = "white", linewidth = 0.8) +
+        ggplot2::geom_text(
+          ggplot2::aes(label = sprintf("%.3f\n(n=%d)", mean_jaccard, n)),
+          color = "white", size = 4, fontface = "bold"
+        ) +
+        ggplot2::scale_fill_viridis_c(option = "D", name = "Mean Jaccard") +
+        ggplot2::labs(
+          title = "PBMC-Kidney Overlap: Timepoint × Outcome",
+          subtitle = "Mean Jaccard similarity by clinical outcome and timepoint",
+          x = "Months Post-Transplant",
+          y = "Clinical Outcome"
+        ) +
+        theme_tcr()
+
+      path <- file.path(output_dir, "overlap_heatmap_timepoint_outcome.pdf")
+      save_plot(path, p_heatmap, width = 10, height = 6)
+      figures$heatmap_timepoint_outcome <- path
+    }, error = function(e) log_warning(sprintf("Heatmap plot failed: %s", e$message)))
+
+    # ===========================================================================
+    # 4. TEMPORAL TRAJECTORIES BY OUTCOME
+    # ===========================================================================
+    tryCatch({
+      # Test for interaction
+      interaction_p <- tryCatch({
+        model <- lm(jaccard_similarity ~ timepoint * status_3mo,
+                    data = overlap_results %>% filter(!is.na(status_3mo)))
+        anova(model)["timepoint:status_3mo", "Pr(>F)"]
+      }, error = function(e) NA)
+
+      trajectory_data <- overlap_results %>%
+        filter(!is.na(status_3mo)) %>%
+        group_by(status_3mo, timepoint) %>%
+        summarise(
+          mean_jaccard = mean(jaccard_similarity, na.rm = TRUE),
+          se_jaccard = sd(jaccard_similarity, na.rm = TRUE) / sqrt(n()),
+          n = n(),
+          .groups = "drop"
+        )
+
+      p_trajectory <- ggplot2::ggplot(trajectory_data,
+                                       ggplot2::aes(x = timepoint, y = mean_jaccard,
+                                                    color = status_3mo, group = status_3mo)) +
+        ggplot2::geom_line(linewidth = 1.5) +
+        ggplot2::geom_point(size = 4) +
+        ggplot2::geom_errorbar(
+          ggplot2::aes(ymin = mean_jaccard - se_jaccard, ymax = mean_jaccard + se_jaccard),
+          width = 0.3, linewidth = 0.8
+        ) +
+        # Add individual points with jitter
+        ggplot2::geom_jitter(
+          data = overlap_results %>% filter(!is.na(status_3mo)),
+          ggplot2::aes(x = timepoint, y = jaccard_similarity),
+          alpha = 0.25, width = 0.2, size = 1.5
+        ) +
+        ggplot2::scale_color_manual(values = OUTCOME_COLORS) +
+        ggplot2::labs(
+          title = "PBMC-Kidney Overlap Trajectories by Outcome",
+          subtitle = sprintf("Time × Outcome interaction p = %.4f | Mean ± SE", interaction_p %||% NA),
+          x = "Months Post-Transplant",
+          y = "Jaccard Similarity",
+          color = "Outcome"
+        ) +
+        theme_tcr() +
+        ggplot2::theme(legend.position = "bottom")
+
+      path <- file.path(output_dir, "overlap_trajectory_by_outcome.pdf")
+      save_plot(path, p_trajectory, width = 10, height = 7)
+      figures$trajectory_by_outcome <- path
+    }, error = function(e) log_warning(sprintf("Trajectory plot failed: %s", e$message)))
+
+    # ===========================================================================
+    # 5. KIDNEY-UNIQUE FRACTION DYNAMICS
+    # ===========================================================================
+    tryCatch({
+      interaction_p_ku <- tryCatch({
+        model <- lm(frac_kidney_unique ~ timepoint * status_3mo,
+                    data = overlap_results %>% filter(!is.na(status_3mo)))
+        anova(model)["timepoint:status_3mo", "Pr(>F)"]
+      }, error = function(e) NA)
+
+      p_kidney_unique <- ggplot2::ggplot(overlap_results %>% filter(!is.na(status_3mo)),
+                                          ggplot2::aes(x = factor(timepoint), y = frac_kidney_unique,
+                                                       fill = status_3mo)) +
+        ggplot2::geom_boxplot(position = ggplot2::position_dodge(width = 0.8), alpha = 0.7, outlier.shape = NA) +
+        ggplot2::geom_point(
+          position = ggplot2::position_jitterdodge(jitter.width = 0.1, dodge.width = 0.8),
+          alpha = 0.4, size = 1.5
+        ) +
+        ggplot2::scale_fill_manual(values = OUTCOME_COLORS) +
+        ggplot2::labs(
+          title = "Kidney-Unique Clone Fraction Over Time",
+          subtitle = sprintf("Time × Outcome interaction p = %.4f | Higher = more kidney-specific clones",
+                            interaction_p_ku %||% NA),
+          x = "Months Post-Transplant",
+          y = "Fraction of Kidney Clones Unique to Kidney",
+          fill = "Outcome"
+        ) +
+        theme_tcr() +
+        ggplot2::theme(legend.position = "bottom")
+
+      path <- file.path(output_dir, "overlap_kidney_unique_dynamics.pdf")
+      save_plot(path, p_kidney_unique, width = 11, height = 7)
+      figures$kidney_unique_dynamics <- path
+    }, error = function(e) log_warning(sprintf("Kidney unique plot failed: %s", e$message)))
+  }
+
+  # ===========================================================================
+  # 6. OVERLAP METRICS COMPARISON
+  # ===========================================================================
+  tryCatch({
+    # Compare different overlap metrics
+    overlap_long <- overlap_results %>%
+      select(sample_id, timepoint, jaccard_similarity, sorensen_dice, overlap_coefficient) %>%
+      tidyr::pivot_longer(
+        cols = c(jaccard_similarity, sorensen_dice, overlap_coefficient),
+        names_to = "metric",
+        values_to = "value"
+      ) %>%
+      mutate(metric = case_when(
+        metric == "jaccard_similarity" ~ "Jaccard Similarity",
+        metric == "sorensen_dice" ~ "Sorensen-Dice",
+        metric == "overlap_coefficient" ~ "Overlap Coefficient"
+      ))
+
+    p_metrics <- ggplot2::ggplot(overlap_long,
+                                  ggplot2::aes(x = factor(timepoint), y = value, fill = metric)) +
+      ggplot2::geom_boxplot(position = ggplot2::position_dodge(width = 0.8), alpha = 0.7) +
+      ggplot2::scale_fill_brewer(palette = "Set2") +
+      ggplot2::labs(
+        title = "Comparison of Overlap Metrics",
+        subtitle = "Multiple measures of PBMC-Kidney clone sharing",
+        x = "Months Post-Transplant",
+        y = "Overlap Score",
+        fill = "Metric"
+      ) +
+      theme_tcr() +
+      ggplot2::theme(legend.position = "bottom")
+
+    path <- file.path(output_dir, "overlap_metrics_comparison.pdf")
+    save_plot(path, p_metrics, width = 11, height = 7)
+    figures$metrics_comparison <- path
+  }, error = function(e) log_warning(sprintf("Metrics comparison plot failed: %s", e$message)))
+
+  # ===========================================================================
+  # 7. SHARED CLONE COUNTS
+  # ===========================================================================
+  tryCatch({
+    p_shared_counts <- ggplot2::ggplot(overlap_results,
+                                        ggplot2::aes(x = factor(timepoint), y = n_shared)) +
+      ggplot2::geom_violin(fill = "#27ae60", alpha = 0.5) +
+      ggplot2::geom_boxplot(width = 0.15, fill = "white", outlier.shape = NA) +
+      ggplot2::geom_jitter(width = 0.1, alpha = 0.4, size = 1.5) +
+      ggplot2::scale_y_log10() +
+      ggplot2::labs(
+        title = "Shared Clone Counts by Timepoint",
+        subtitle = "Number of clones present in both PBMC and Kidney",
+        x = "Months Post-Transplant",
+        y = "Number of Shared Clones (log scale)"
+      ) +
+      theme_tcr()
+
+    path <- file.path(output_dir, "overlap_shared_clone_counts.pdf")
+    save_plot(path, p_shared_counts, width = 9, height = 6)
+    figures$shared_counts <- path
+  }, error = function(e) log_warning(sprintf("Shared counts plot failed: %s", e$message)))
+
+  # ===========================================================================
+  # 8. PBMC vs KIDNEY SIZE RELATIONSHIP WITH OVERLAP
+  # ===========================================================================
+  tryCatch({
+    p_size_overlap <- ggplot2::ggplot(overlap_results,
+                                       ggplot2::aes(x = n_pbmc_nodes, y = n_kidney_nodes,
+                                                    color = jaccard_similarity)) +
+      ggplot2::geom_point(alpha = 0.7, size = 3) +
+      ggplot2::geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "gray50") +
+      ggplot2::scale_x_log10(labels = scales::comma) +
+      ggplot2::scale_y_log10(labels = scales::comma) +
+      ggplot2::scale_color_viridis_c(option = "C", name = "Jaccard\nSimilarity") +
+      ggplot2::labs(
+        title = "Network Size vs Clone Overlap",
+        subtitle = "Relationship between tissue network sizes and overlap similarity",
+        x = "PBMC Clonotypes (log scale)",
+        y = "Kidney Clonotypes (log scale)"
+      ) +
+      theme_tcr()
+
+    path <- file.path(output_dir, "overlap_size_relationship.pdf")
+    save_plot(path, p_size_overlap, width = 9, height = 7)
+    figures$size_overlap <- path
+  }, error = function(e) log_warning(sprintf("Size overlap plot failed: %s", e$message)))
+
+  log_message(sprintf("    Generated %d overlap visualizations", length(figures)))
+
+  figures
 }
 
 
@@ -699,6 +1196,13 @@ generate_sample_summary <- function(cfg, unified_df) {
                       sum(patient_summary$n_timepoints >= min_timepoints_complete &
                           patient_summary$n_tissues >= min_tissues_complete)))
 
+  # ===========================================================================
+  # 6. Sequence-Level Summary Visualizations
+  # ===========================================================================
+  results$figures$sequence_level <- generate_sequence_level_visualizations(
+    unified_df, output_dir, cfg
+  )
+
   results
 }
 
@@ -908,6 +1412,1105 @@ generate_alluvial_alternative <- function(unified_df, output_dir, cfg = NULL) {
 
   }, error = function(e) {
     log_warning(sprintf("Alternative flow visualization failed: %s", e$message))
+    return(NULL)
+  })
+}
+
+
+# ==============================================================================
+# SEQUENCE-LEVEL SUMMARY VISUALIZATIONS
+# ==============================================================================
+
+#' Generate sequence-level summary visualizations
+#'
+#' Creates individual visualizations summarizing sequence-level information
+#' stratified by tissue, clinical outcome, timepoint, and other variables.
+#' Each visualization includes appropriate statistical testing with BH correction.
+#' These serve as high-yield introductory figures before network analyses.
+#'
+#' @param unified_df Unified metrics dataframe
+#' @param output_dir Output directory for figures
+#' @param cfg Configuration list
+#' @return List with paths to generated figures
+#' @export
+generate_sequence_level_visualizations <- function(unified_df, output_dir, cfg = NULL) {
+
+  log_message("  Generating sequence-level summary visualizations...")
+  dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
+
+  results <- list()
+
+  # Get color palettes
+  outcome_cols <- get_colors("outcome", cfg)
+  tissue_cols <- get_colors("tissue", cfg)
+  timepoint_cols <- get_colors("timepoint", cfg)
+
+  # ===========================================================================
+  # 1. SIZE BY OUTCOME (with stats)
+  # ===========================================================================
+  results$size_by_outcome <- generate_size_by_outcome_plot(
+    unified_df, output_dir, outcome_cols, cfg
+  )
+
+  # ===========================================================================
+  # 2. SIZE BY TISSUE (with stats)
+  # ===========================================================================
+  results$size_by_tissue <- generate_size_by_tissue_plot(
+    unified_df, output_dir, tissue_cols, cfg
+  )
+
+  # ===========================================================================
+  # 3. SIZE-DENSITY RELATIONSHIP
+  # ===========================================================================
+  results$size_density <- generate_size_density_plot(
+    unified_df, output_dir, outcome_cols, cfg
+  )
+
+  # ===========================================================================
+  # 4. SIZE BY TISSUE × OUTCOME (with stats)
+  # ===========================================================================
+  results$size_tissue_outcome <- generate_size_tissue_outcome_plot(
+    unified_df, output_dir, outcome_cols, tissue_cols, cfg
+  )
+
+  # ===========================================================================
+  # 5. KEY TOPOLOGY METRICS BY OUTCOME (individual plots with stats)
+  # ===========================================================================
+  topology_metrics <- c("modularity", "mean_degree", "degree_entropy", "giant_comp_frac")
+  for (metric in topology_metrics) {
+    results[[paste0("topology_", metric)]] <- generate_metric_by_outcome_plot(
+      unified_df, output_dir, metric, outcome_cols, cfg
+    )
+  }
+
+  # ===========================================================================
+  # 6. KEY TOPOLOGY METRICS BY TISSUE (individual plots with stats)
+  # ===========================================================================
+  for (metric in topology_metrics) {
+    results[[paste0("tissue_", metric)]] <- generate_metric_by_tissue_plot(
+      unified_df, output_dir, metric, tissue_cols, cfg
+    )
+  }
+
+  # ===========================================================================
+  # 7. TEMPORAL TRAJECTORIES (individual metrics)
+  # ===========================================================================
+  results$trajectory_size <- generate_trajectory_plot(
+    unified_df, output_dir, "n_nodes", "Network Size", outcome_cols, cfg
+  )
+  results$trajectory_modularity <- generate_trajectory_plot(
+    unified_df, output_dir, "modularity", "Modularity", outcome_cols, cfg
+  )
+
+  # ===========================================================================
+  # 8. INDIVIDUAL PATIENT TRAJECTORIES (spaghetti plot)
+  # ===========================================================================
+  results$spaghetti_pbmc <- generate_spaghetti_plot(
+    unified_df, output_dir, "PBMC", outcome_cols, cfg
+  )
+  results$spaghetti_kidney <- generate_spaghetti_plot(
+    unified_df, output_dir, "Kidney", outcome_cols, cfg
+  )
+
+  # ===========================================================================
+  # 9. PBMC VS KIDNEY CORRELATION
+  # ===========================================================================
+  results$tissue_correlation <- generate_tissue_correlation_plot(
+    unified_df, output_dir, cfg
+
+  )
+
+  # ===========================================================================
+  # 10. TISSUE RATIO OVER TIME
+  # ===========================================================================
+  results$tissue_ratio <- generate_tissue_ratio_plot(
+    unified_df, output_dir, outcome_cols, cfg
+  )
+
+  # ===========================================================================
+  # 11. COHORT CHARACTERISTICS
+  # ===========================================================================
+  results$cohort_outcome_dist <- generate_outcome_distribution_plot(
+    unified_df, output_dir, outcome_cols, cfg
+  )
+  results$cohort_completeness <- generate_completeness_plot(
+    unified_df, output_dir, outcome_cols, cfg
+  )
+  results$cohort_induction <- generate_induction_plot(
+    unified_df, output_dir, outcome_cols, cfg
+  )
+  results$cohort_hla <- generate_hla_distribution_plot(
+    unified_df, output_dir, outcome_cols, cfg
+  )
+
+  # ===========================================================================
+  # 12. SAMPLE DISTRIBUTION HEATMAP
+  # ===========================================================================
+  results$sample_heatmap <- generate_sample_distribution_heatmap(
+    unified_df, output_dir, cfg
+  )
+
+  n_generated <- sum(!sapply(results, is.null))
+  log_message(sprintf("    Generated %d sequence-level visualizations", n_generated))
+
+  results
+}
+
+
+# ==============================================================================
+# INDIVIDUAL VISUALIZATION FUNCTIONS WITH STATISTICAL TESTING
+# ==============================================================================
+
+#' Ensure status_3mo is properly ordered as factor
+#' @param df Data frame containing status_3mo column
+#' @param cfg Configuration (optional, for custom levels)
+#' @return Data frame with ordered status_3mo factor
+#' @keywords internal
+ensure_status_order <- function(df, cfg = NULL) {
+  status_levels <- cfg$factors$status_levels %||% c("Stable", "Borderline", "Reject")
+  if ("status_3mo" %in% colnames(df)) {
+    df$status_3mo <- factor(df$status_3mo, levels = status_levels)
+  }
+  df
+}
+
+#' Generate size by outcome plot with BH-corrected statistics
+#' @keywords internal
+generate_size_by_outcome_plot <- function(unified_df, output_dir, outcome_cols, cfg) {
+  tryCatch({
+    plot_df <- unified_df %>%
+      dplyr::filter(!is.na(status_3mo), !is.na(n_nodes)) %>%
+      ensure_status_order(cfg)
+
+    # Get BH-corrected p-values
+    pvals <- get_bh_corrected_pvalues(plot_df, "n_nodes", "status_3mo")
+
+    # Calculate y positions for significance bars
+    y_max <- max(plot_df$n_nodes, na.rm = TRUE)
+    y_range <- diff(range(plot_df$n_nodes, na.rm = TRUE))
+
+    # Build base plot
+    p <- ggplot2::ggplot(plot_df, ggplot2::aes(x = status_3mo, y = n_nodes, fill = status_3mo)) +
+      ggplot2::geom_violin(alpha = 0.7, trim = FALSE) +
+      ggplot2::geom_jitter(width = 0.15, alpha = 0.4, size = 1.5) +
+      ggplot2::stat_summary(fun = median, geom = "crossbar",
+                            width = 0.3, color = "black", linewidth = 0.6) +
+      ggplot2::scale_fill_manual(values = outcome_cols) +
+      ggplot2::scale_y_log10(labels = scales::comma) +
+      ggplot2::labs(
+        title = "Network Size by Clinical Outcome",
+        subtitle = sprintf("Kruskal-Wallis with BH-corrected pairwise comparisons (n=%d)", nrow(plot_df)),
+        x = "Clinical Outcome",
+        y = "Number of Clonotypes (log scale)"
+      ) +
+      theme_tcr() +
+      ggplot2::theme(legend.position = "none")
+
+    # Add significance annotations using ggsignif
+    if (requireNamespace("ggsignif", quietly = TRUE)) {
+      comparisons <- list(c("Stable", "Borderline"), c("Borderline", "Reject"), c("Stable", "Reject"))
+      annotations <- sapply(seq_len(nrow(pvals)), function(i) {
+        sprintf("p=%.3f%s", pvals$p_adj[i], pvals$label[i])
+      })
+
+      for (i in seq_along(comparisons)) {
+        y_pos <- log10(y_max) + (i * 0.15)
+        p <- p + ggsignif::geom_signif(
+          comparisons = list(comparisons[[i]]),
+          annotations = annotations[i],
+          y_position = y_pos,
+          textsize = 3.5,
+          tip_length = 0.02
+        )
+      }
+    }
+
+    path <- file.path(output_dir, "size_by_outcome.pdf")
+    save_plot(path, p, width = 5, height = 7)
+    log_message("    Generated: size_by_outcome.pdf")
+
+    return(path)
+
+  }, error = function(e) {
+    log_warning(sprintf("Size by outcome plot failed: %s", e$message))
+    return(NULL)
+  })
+}
+
+
+#' Generate size by tissue plot with statistics
+#' @keywords internal
+generate_size_by_tissue_plot <- function(unified_df, output_dir, tissue_cols, cfg) {
+  tryCatch({
+    plot_df <- unified_df %>%
+      dplyr::filter(!is.na(tissue), !is.na(n_nodes))
+
+    # Wilcoxon test for 2-group comparison
+    pbmc_vals <- plot_df$n_nodes[plot_df$tissue == "PBMC"]
+    kidney_vals <- plot_df$n_nodes[plot_df$tissue == "Kidney"]
+    test_result <- wilcox.test(pbmc_vals, kidney_vals, exact = FALSE)
+    effect <- cohens_d(pbmc_vals, kidney_vals)
+
+    p <- ggplot2::ggplot(plot_df, ggplot2::aes(x = tissue, y = n_nodes, fill = tissue)) +
+      ggplot2::geom_violin(alpha = 0.7, trim = FALSE) +
+      ggplot2::geom_jitter(width = 0.15, alpha = 0.4, size = 1.5) +
+      ggplot2::stat_summary(fun = median, geom = "crossbar",
+                            width = 0.3, color = "black", linewidth = 0.6) +
+      ggplot2::scale_fill_manual(values = tissue_cols) +
+      ggplot2::scale_y_log10(labels = scales::comma) +
+      ggplot2::labs(
+        title = "Network Size by Tissue Type",
+        subtitle = sprintf("Wilcoxon p=%.3f, Cohen's d=%.2f (n=%d)",
+                          test_result$p.value, effect, nrow(plot_df)),
+        x = "Tissue",
+        y = "Number of Clonotypes (log scale)"
+      ) +
+      theme_tcr() +
+      ggplot2::theme(legend.position = "none")
+
+    # Add significance annotation
+    if (requireNamespace("ggsignif", quietly = TRUE)) {
+      y_max <- max(plot_df$n_nodes, na.rm = TRUE)
+      sig_label <- ifelse(test_result$p.value < 0.001, "***",
+                   ifelse(test_result$p.value < 0.01, "**",
+                   ifelse(test_result$p.value < 0.05, "*", "ns")))
+
+      p <- p + ggsignif::geom_signif(
+        comparisons = list(c("PBMC", "Kidney")),
+        annotations = sprintf("p=%.3f%s", test_result$p.value, sig_label),
+        y_position = log10(y_max) + 0.15,
+        textsize = 4,
+        tip_length = 0.02
+      )
+    }
+
+    path <- file.path(output_dir, "size_by_tissue.pdf")
+    save_plot(path, p, width = 3.5, height = 7)
+    log_message("    Generated: size_by_tissue.pdf")
+
+    return(path)
+
+  }, error = function(e) {
+    log_warning(sprintf("Size by tissue plot failed: %s", e$message))
+    return(NULL)
+  })
+}
+
+
+#' Generate size-density relationship plot
+#' @keywords internal
+generate_size_density_plot <- function(unified_df, output_dir, outcome_cols, cfg) {
+  tryCatch({
+    plot_df <- unified_df %>%
+      dplyr::filter(!is.na(status_3mo), !is.na(n_nodes), !is.na(density)) %>%
+      ensure_status_order(cfg)
+
+    # Calculate correlation
+    cor_test <- cor.test(log10(plot_df$n_nodes), plot_df$density, method = "spearman")
+
+    p <- ggplot2::ggplot(plot_df, ggplot2::aes(x = n_nodes, y = density, color = status_3mo)) +
+      ggplot2::geom_point(alpha = 0.6, size = 2.5) +
+      ggplot2::geom_smooth(method = "loess", se = TRUE, alpha = 0.2, linewidth = 1) +
+      ggplot2::scale_color_manual(values = outcome_cols) +
+      ggplot2::scale_x_log10(labels = scales::comma) +
+      ggplot2::annotate(
+        "text", x = Inf, y = Inf,
+        label = sprintf("Spearman rho=%.2f\np=%.2e", cor_test$estimate, cor_test$p.value),
+        hjust = 1.1, vjust = 1.5, size = 4
+      ) +
+      ggplot2::labs(
+        title = "Size-Density Relationship",
+        subtitle = "Larger networks tend to be sparser",
+        x = "Network Size (log scale)",
+        y = "Edge Density",
+        color = "Outcome"
+      ) +
+      theme_tcr() +
+      ggplot2::theme(legend.position = "bottom")
+
+    path <- file.path(output_dir, "size_density_relationship.pdf")
+    save_plot(path, p, width = 9, height = 7)
+    log_message("    Generated: size_density_relationship.pdf")
+
+    return(path)
+
+  }, error = function(e) {
+    log_warning(sprintf("Size-density plot failed: %s", e$message))
+    return(NULL)
+  })
+}
+
+
+#' Generate size by tissue and outcome plot with stats
+#' @keywords internal
+generate_size_tissue_outcome_plot <- function(unified_df, output_dir, outcome_cols, tissue_cols, cfg) {
+  tryCatch({
+    plot_df <- unified_df %>%
+      dplyr::filter(!is.na(status_3mo), !is.na(tissue), !is.na(n_nodes)) %>%
+      ensure_status_order(cfg)
+
+    # Run two-way test
+    kruskal_result <- kruskal.test(n_nodes ~ interaction(tissue, status_3mo), data = plot_df)
+
+    p <- ggplot2::ggplot(plot_df, ggplot2::aes(x = status_3mo, y = n_nodes, fill = status_3mo)) +
+      ggplot2::geom_boxplot(alpha = 0.7, outlier.shape = NA) +
+      ggplot2::geom_jitter(width = 0.2, alpha = 0.4, size = 1.2) +
+      ggplot2::facet_wrap(~tissue) +
+      ggplot2::scale_fill_manual(values = outcome_cols) +
+      ggplot2::scale_y_log10(labels = scales::comma) +
+      ggplot2::labs(
+        title = "Network Size by Tissue and Clinical Outcome",
+        subtitle = sprintf("Kruskal-Wallis (tissue × outcome interaction): p=%.3f", kruskal_result$p.value),
+        x = "Clinical Outcome",
+        y = "Number of Clonotypes (log scale)"
+      ) +
+      theme_tcr() +
+      ggplot2::theme(legend.position = "none")
+
+    path <- file.path(output_dir, "size_by_tissue_outcome.pdf")
+    save_plot(path, p, width = 10, height = 6)
+    log_message("    Generated: size_by_tissue_outcome.pdf")
+
+    return(path)
+
+  }, error = function(e) {
+    log_warning(sprintf("Size tissue outcome plot failed: %s", e$message))
+    return(NULL)
+  })
+}
+
+
+#' Generate metric by outcome plot with BH-corrected statistics
+#' @keywords internal
+generate_metric_by_outcome_plot <- function(unified_df, output_dir, metric, outcome_cols, cfg) {
+  tryCatch({
+    if (!metric %in% colnames(unified_df)) {
+      log_warning(sprintf("Metric '%s' not found in data", metric))
+      return(NULL)
+    }
+
+    metric_labels <- c(
+      modularity = "Modularity (Community Structure)",
+      mean_degree = "Mean Degree (Connectivity)",
+      degree_entropy = "Degree Entropy (Diversity)",
+      giant_comp_frac = "Giant Component Fraction (Cohesion)",
+      density = "Edge Density",
+      n_communities = "Number of Communities",
+      global_clust_coef = "Global Clustering Coefficient"
+    )
+
+    metric_title <- metric_labels[metric]
+    if (is.na(metric_title)) metric_title <- gsub("_", " ", tools::toTitleCase(metric))
+
+    plot_df <- unified_df %>%
+      dplyr::filter(!is.na(status_3mo), !is.na(.data[[metric]])) %>%
+      ensure_status_order(cfg)
+
+    if (nrow(plot_df) < 10) {
+      log_warning(sprintf("Insufficient data for %s by outcome", metric))
+      return(NULL)
+    }
+
+    # Get BH-corrected p-values
+    pvals <- get_bh_corrected_pvalues(plot_df, metric, "status_3mo")
+
+    # Kruskal-Wallis overall test
+    kw_test <- kruskal.test(reformulate("status_3mo", metric), data = plot_df)
+
+    p <- ggplot2::ggplot(plot_df, ggplot2::aes(x = status_3mo, y = .data[[metric]], fill = status_3mo)) +
+      ggplot2::geom_violin(alpha = 0.6, trim = FALSE, scale = "width") +
+      ggplot2::geom_boxplot(width = 0.15, alpha = 0.8, outlier.shape = NA) +
+      ggplot2::geom_jitter(width = 0.1, alpha = 0.3, size = 1) +
+      ggplot2::scale_fill_manual(values = outcome_cols) +
+      ggplot2::labs(
+        title = sprintf("%s by Clinical Outcome", metric_title),
+        subtitle = sprintf("Kruskal-Wallis p=%.3f, n=%d | BH-corrected pairwise tests",
+                          kw_test$p.value, nrow(plot_df)),
+        x = "Clinical Outcome",
+        y = metric_title
+      ) +
+      theme_tcr() +
+      ggplot2::theme(legend.position = "none")
+
+    # Add significance annotations
+    if (requireNamespace("ggsignif", quietly = TRUE)) {
+      comparisons <- list(c("Stable", "Borderline"), c("Borderline", "Reject"), c("Stable", "Reject"))
+      y_max <- max(plot_df[[metric]], na.rm = TRUE)
+      y_range <- diff(range(plot_df[[metric]], na.rm = TRUE))
+
+      for (i in seq_along(comparisons)) {
+        # Find matching row in pvals
+        match_idx <- which((pvals$group1 == comparisons[[i]][1] & pvals$group2 == comparisons[[i]][2]) |
+                           (pvals$group1 == comparisons[[i]][2] & pvals$group2 == comparisons[[i]][1]))
+        if (length(match_idx) > 0) {
+          annotation <- sprintf("p=%.3f%s", pvals$p_adj[match_idx], pvals$label[match_idx])
+          y_pos <- y_max + (i * 0.08 * y_range)
+
+          p <- p + ggsignif::geom_signif(
+            comparisons = list(comparisons[[i]]),
+            annotations = annotation,
+            y_position = y_pos,
+            textsize = 3.2,
+            tip_length = 0.02
+          )
+        }
+      }
+    }
+
+    path <- file.path(output_dir, sprintf("%s_by_outcome.pdf", metric))
+    save_plot(path, p, width = 8, height = 7)
+    log_message(sprintf("    Generated: %s_by_outcome.pdf", metric))
+
+    return(path)
+
+  }, error = function(e) {
+    log_warning(sprintf("Metric by outcome plot failed for %s: %s", metric, e$message))
+    return(NULL)
+  })
+}
+
+
+#' Generate metric by tissue plot with statistics
+#' @keywords internal
+generate_metric_by_tissue_plot <- function(unified_df, output_dir, metric, tissue_cols, cfg) {
+  tryCatch({
+    if (!metric %in% colnames(unified_df)) return(NULL)
+
+    metric_labels <- c(
+      modularity = "Modularity",
+      mean_degree = "Mean Degree",
+      degree_entropy = "Degree Entropy",
+      giant_comp_frac = "Giant Component Fraction",
+      density = "Edge Density"
+    )
+
+    metric_title <- metric_labels[metric]
+    if (is.na(metric_title)) metric_title <- gsub("_", " ", tools::toTitleCase(metric))
+
+    plot_df <- unified_df %>%
+      dplyr::filter(!is.na(tissue), !is.na(.data[[metric]]))
+
+    if (nrow(plot_df) < 10) return(NULL)
+
+    # Wilcoxon test
+    pbmc_vals <- plot_df[[metric]][plot_df$tissue == "PBMC"]
+    kidney_vals <- plot_df[[metric]][plot_df$tissue == "Kidney"]
+    test_result <- wilcox.test(pbmc_vals, kidney_vals, exact = FALSE)
+    effect <- cohens_d(pbmc_vals, kidney_vals)
+
+    p <- ggplot2::ggplot(plot_df, ggplot2::aes(x = tissue, y = .data[[metric]], fill = tissue)) +
+      ggplot2::geom_violin(alpha = 0.6, trim = FALSE, scale = "width") +
+      ggplot2::geom_boxplot(width = 0.15, alpha = 0.8, outlier.shape = NA) +
+      ggplot2::geom_jitter(width = 0.1, alpha = 0.3, size = 1) +
+      ggplot2::scale_fill_manual(values = tissue_cols) +
+      ggplot2::labs(
+        title = sprintf("%s by Tissue Type", metric_title),
+        subtitle = sprintf("Wilcoxon p=%.3f, Cohen's d=%.2f (n=%d)",
+                          test_result$p.value, effect, nrow(plot_df)),
+        x = "Tissue",
+        y = metric_title
+      ) +
+      theme_tcr() +
+      ggplot2::theme(legend.position = "none")
+
+    # Add significance annotation
+    if (requireNamespace("ggsignif", quietly = TRUE)) {
+      y_max <- max(plot_df[[metric]], na.rm = TRUE)
+      y_range <- diff(range(plot_df[[metric]], na.rm = TRUE))
+      sig_label <- ifelse(test_result$p.value < 0.001, "***",
+                   ifelse(test_result$p.value < 0.01, "**",
+                   ifelse(test_result$p.value < 0.05, "*", "ns")))
+
+      p <- p + ggsignif::geom_signif(
+        comparisons = list(c("PBMC", "Kidney")),
+        annotations = sprintf("p=%.3f%s", test_result$p.value, sig_label),
+        y_position = y_max + (0.08 * y_range),
+        textsize = 4,
+        tip_length = 0.02
+      )
+    }
+
+    path <- file.path(output_dir, sprintf("%s_by_tissue.pdf", metric))
+    save_plot(path, p, width = 7, height = 7)
+    log_message(sprintf("    Generated: %s_by_tissue.pdf", metric))
+
+    return(path)
+
+  }, error = function(e) {
+    log_warning(sprintf("Metric by tissue plot failed for %s: %s", metric, e$message))
+    return(NULL)
+  })
+}
+
+
+#' Generate temporal trajectory plot for a metric
+#' @keywords internal
+generate_trajectory_plot <- function(unified_df, output_dir, metric, metric_label, outcome_cols, cfg) {
+  tryCatch({
+    if (!metric %in% colnames(unified_df)) return(NULL)
+
+    plot_df <- unified_df %>%
+      dplyr::filter(!is.na(status_3mo), !is.na(timepoint), !is.na(.data[[metric]])) %>%
+      ensure_status_order(cfg)
+
+    if (nrow(plot_df) < 20) return(NULL)
+
+    # Summarize by outcome and timepoint
+    trajectory_data <- plot_df %>%
+      dplyr::group_by(status_3mo, timepoint) %>%
+      dplyr::summarise(
+        mean_val = mean(.data[[metric]], na.rm = TRUE),
+        se_val = sd(.data[[metric]], na.rm = TRUE) / sqrt(dplyr::n()),
+        n = dplyr::n(),
+        .groups = "drop"
+      )
+
+    # Test for time × outcome interaction using Kruskal-Wallis at each timepoint
+    timepoints <- unique(plot_df$timepoint)
+    pval_by_tp <- sapply(timepoints, function(tp) {
+      tp_data <- plot_df %>% dplyr::filter(timepoint == tp)
+      if (nrow(tp_data) < 10) return(NA)
+      kruskal.test(reformulate("status_3mo", metric), data = tp_data)$p.value
+    })
+    names(pval_by_tp) <- timepoints
+
+    # BH correction across timepoints
+    pval_adj <- p.adjust(pval_by_tp, method = "BH")
+
+    # Create annotation string
+    sig_tps <- names(pval_adj)[pval_adj < 0.05 & !is.na(pval_adj)]
+    if (length(sig_tps) > 0) {
+      annot_text <- sprintf("Significant at months: %s (BH-corrected)", paste(sig_tps, collapse = ", "))
+    } else {
+      annot_text <- "No significant timepoint differences (BH-corrected)"
+    }
+
+    p <- ggplot2::ggplot(trajectory_data, ggplot2::aes(
+      x = factor(timepoint), y = mean_val,
+      color = status_3mo, group = status_3mo
+    )) +
+      ggplot2::geom_line(linewidth = 1.2) +
+      ggplot2::geom_point(size = 3.5) +
+      ggplot2::geom_errorbar(
+        ggplot2::aes(ymin = mean_val - se_val, ymax = mean_val + se_val),
+        width = 0.15, linewidth = 0.8
+      ) +
+      ggplot2::scale_color_manual(values = outcome_cols) +
+      ggplot2::labs(
+        title = sprintf("%s Trajectories by Clinical Outcome", metric_label),
+        subtitle = annot_text,
+        x = "Months Post-Transplant",
+        y = sprintf("Mean %s (± SE)", metric_label),
+        color = "Outcome"
+      ) +
+      theme_tcr() +
+      ggplot2::theme(legend.position = "bottom")
+
+    path <- file.path(output_dir, sprintf("trajectory_%s.pdf", metric))
+    save_plot(path, p, width = 9, height = 7)
+    log_message(sprintf("    Generated: trajectory_%s.pdf", metric))
+
+    return(path)
+
+  }, error = function(e) {
+    log_warning(sprintf("Trajectory plot failed for %s: %s", metric, e$message))
+    return(NULL)
+  })
+}
+
+
+#' Generate individual patient trajectory (spaghetti) plot
+#' @keywords internal
+generate_spaghetti_plot <- function(unified_df, output_dir, tissue_type, outcome_cols, cfg) {
+  tryCatch({
+    plot_df <- unified_df %>%
+      dplyr::filter(!is.na(status_3mo), !is.na(timepoint), tissue == tissue_type) %>%
+      ensure_status_order(cfg)
+
+    if (nrow(plot_df) < 20) return(NULL)
+
+    # Count patients per outcome
+    patient_counts <- plot_df %>%
+      dplyr::distinct(sample_id, status_3mo) %>%
+      dplyr::count(status_3mo)
+
+    count_str <- paste(sprintf("%s: n=%d", patient_counts$status_3mo, patient_counts$n), collapse = ", ")
+
+    p <- ggplot2::ggplot(plot_df, ggplot2::aes(
+      x = factor(timepoint), y = n_nodes,
+      group = sample_id, color = status_3mo
+    )) +
+      ggplot2::geom_line(alpha = 0.35, linewidth = 0.6) +
+      ggplot2::geom_point(alpha = 0.5, size = 1.5) +
+      ggplot2::stat_summary(
+        ggplot2::aes(group = status_3mo),
+        fun = median, geom = "line", linewidth = 2.5
+      ) +
+      ggplot2::stat_summary(
+        ggplot2::aes(group = status_3mo),
+        fun = median, geom = "point", size = 4
+      ) +
+      ggplot2::scale_color_manual(values = outcome_cols) +
+      ggplot2::scale_y_log10(labels = scales::comma) +
+      ggplot2::labs(
+        title = sprintf("Individual Patient Trajectories (%s)", tissue_type),
+        subtitle = sprintf("Thin lines = individual patients, thick lines = median | %s", count_str),
+        x = "Months Post-Transplant",
+        y = "Number of Clonotypes (log scale)",
+        color = "Outcome"
+      ) +
+      theme_tcr() +
+      ggplot2::theme(legend.position = "bottom")
+
+    path <- file.path(output_dir, sprintf("spaghetti_%s.pdf", tolower(tissue_type)))
+    save_plot(path, p, width = 9, height = 7)
+    log_message(sprintf("    Generated: spaghetti_%s.pdf", tolower(tissue_type)))
+
+    return(path)
+
+  }, error = function(e) {
+    log_warning(sprintf("Spaghetti plot failed for %s: %s", tissue_type, e$message))
+    return(NULL)
+  })
+}
+
+
+#' Generate sample distribution heatmap
+#' @keywords internal
+generate_sample_distribution_heatmap <- function(unified_df, output_dir, cfg) {
+  tryCatch({
+    heatmap_data <- unified_df %>%
+      dplyr::filter(!is.na(status_3mo), !is.na(timepoint)) %>%
+      ensure_status_order(cfg) %>%
+      dplyr::group_by(status_3mo, timepoint) %>%
+      dplyr::summarise(
+        median_size = median(n_nodes, na.rm = TRUE),
+        n = dplyr::n(),
+        .groups = "drop"
+      )
+
+    p <- ggplot2::ggplot(heatmap_data, ggplot2::aes(
+      x = factor(timepoint), y = status_3mo, fill = log10(median_size)
+    )) +
+      ggplot2::geom_tile(color = "white", linewidth = 0.8) +
+      ggplot2::geom_text(
+        ggplot2::aes(label = sprintf("n=%d\nMedian: %.0f", n, median_size)),
+        size = 3.5, color = "white", fontface = "bold"
+      ) +
+      ggplot2::scale_fill_viridis_c(option = "D", name = "log10(Median Size)") +
+      ggplot2::labs(
+        title = "Sample Distribution by Outcome and Timepoint",
+        subtitle = "Cell values show sample count (n) and median network size",
+        x = "Months Post-Transplant",
+        y = "Clinical Outcome"
+      ) +
+      theme_tcr() +
+      ggplot2::theme(legend.position = "right")
+
+    path <- file.path(output_dir, "sample_distribution_heatmap.pdf")
+    save_plot(path, p, width = 9, height = 6)
+    log_message("    Generated: sample_distribution_heatmap.pdf")
+
+    return(path)
+
+  }, error = function(e) {
+    log_warning(sprintf("Sample distribution heatmap failed: %s", e$message))
+    return(NULL)
+  })
+}
+
+
+#' Generate PBMC vs Kidney correlation plot
+#' @keywords internal
+generate_tissue_correlation_plot <- function(unified_df, output_dir, cfg) {
+  tryCatch({
+    wide_data <- unified_df %>%
+      dplyr::filter(!is.na(tissue)) %>%
+      dplyr::select(sample_id, timepoint, tissue, n_nodes, status_3mo) %>%
+      tidyr::pivot_wider(
+        names_from = tissue,
+        values_from = n_nodes
+      ) %>%
+      dplyr::filter(!is.na(PBMC), !is.na(Kidney)) %>%
+      ensure_status_order(cfg)
+
+    if (nrow(wide_data) < 10) {
+      log_warning("Insufficient paired tissue data for correlation")
+      return(NULL)
+    }
+
+    # Correlation test
+    cor_test <- cor.test(log10(wide_data$PBMC), log10(wide_data$Kidney), method = "pearson")
+
+    # Get outcome colors
+    outcome_cols <- get_colors("outcome", cfg)
+
+    p <- ggplot2::ggplot(wide_data, ggplot2::aes(x = PBMC, y = Kidney)) +
+      ggplot2::geom_point(ggplot2::aes(color = status_3mo), alpha = 0.7, size = 3) +
+      ggplot2::geom_smooth(method = "lm", se = TRUE, color = "#2C3E50", fill = "gray80") +
+      ggplot2::geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "gray50") +
+      ggplot2::scale_x_log10(labels = scales::comma) +
+      ggplot2::scale_y_log10(labels = scales::comma) +
+      ggplot2::scale_color_manual(values = outcome_cols) +
+      ggplot2::annotate(
+        "text", x = Inf, y = -Inf,
+        label = sprintf("Pearson r = %.2f\np = %.2e\nn = %d",
+                       cor_test$estimate, cor_test$p.value, nrow(wide_data)),
+        hjust = 1.1, vjust = -0.5, size = 4
+      ) +
+      ggplot2::labs(
+        title = "PBMC vs Kidney Network Size Correlation",
+        subtitle = "Dashed line shows y=x (equal sizes); solid line shows linear fit",
+        x = "PBMC Clonotypes (log scale)",
+        y = "Kidney Clonotypes (log scale)",
+        color = "Outcome"
+      ) +
+      theme_tcr() +
+      ggplot2::theme(legend.position = "bottom")
+
+    path <- file.path(output_dir, "tissue_correlation.pdf")
+    save_plot(path, p, width = 8, height = 7)
+    log_message("    Generated: tissue_correlation.pdf")
+
+    return(path)
+
+  }, error = function(e) {
+    log_warning(sprintf("Tissue correlation plot failed: %s", e$message))
+    return(NULL)
+  })
+}
+
+
+#' Generate tissue ratio over time plot
+#' @keywords internal
+generate_tissue_ratio_plot <- function(unified_df, output_dir, outcome_cols, cfg) {
+  tryCatch({
+    ratio_data <- unified_df %>%
+      dplyr::filter(!is.na(tissue)) %>%
+      dplyr::select(sample_id, timepoint, tissue, status_3mo, n_nodes) %>%
+      tidyr::pivot_wider(
+        names_from = tissue,
+        values_from = n_nodes
+      ) %>%
+      dplyr::filter(!is.na(PBMC), !is.na(Kidney), !is.na(status_3mo)) %>%
+      dplyr::mutate(ratio = log2(Kidney / PBMC)) %>%
+      ensure_status_order(cfg)
+
+    if (nrow(ratio_data) < 10) {
+      log_warning("Insufficient paired tissue data for ratio plot")
+      return(NULL)
+    }
+
+    # Test if ratio differs by outcome at each timepoint (BH-corrected)
+    timepoints <- unique(ratio_data$timepoint)
+    pvals <- sapply(timepoints, function(tp) {
+      tp_data <- ratio_data %>% dplyr::filter(timepoint == tp)
+      if (nrow(tp_data) < 6) return(NA)
+      kruskal.test(ratio ~ status_3mo, data = tp_data)$p.value
+    })
+    names(pvals) <- timepoints
+    pvals_adj <- p.adjust(pvals, method = "BH")
+
+    # Build annotation
+    sig_tps <- names(pvals_adj)[pvals_adj < 0.05 & !is.na(pvals_adj)]
+    if (length(sig_tps) > 0) {
+      annot <- sprintf("Significant outcome effect at months: %s (BH-corrected)",
+                       paste(sig_tps, collapse = ", "))
+    } else {
+      annot <- "No significant outcome differences at any timepoint"
+    }
+
+    p <- ggplot2::ggplot(ratio_data, ggplot2::aes(
+      x = factor(timepoint), y = ratio, fill = status_3mo
+    )) +
+      ggplot2::geom_hline(yintercept = 0, linetype = "dashed", color = "gray50", linewidth = 0.8) +
+      ggplot2::geom_boxplot(alpha = 0.7, position = ggplot2::position_dodge(width = 0.75)) +
+      ggplot2::geom_point(
+        position = ggplot2::position_jitterdodge(jitter.width = 0.1, dodge.width = 0.75),
+        alpha = 0.4, size = 1.5
+      ) +
+      ggplot2::scale_fill_manual(values = outcome_cols) +
+      ggplot2::annotate(
+        "text", x = -Inf, y = Inf,
+        label = "Positive = Kidney > PBMC\nNegative = PBMC > Kidney",
+        hjust = -0.05, vjust = 1.2, size = 3, color = "gray40"
+      ) +
+      ggplot2::labs(
+        title = "Kidney/PBMC Size Ratio Over Time",
+        subtitle = annot,
+        x = "Months Post-Transplant",
+        y = "log2(Kidney / PBMC)",
+        fill = "Outcome"
+      ) +
+      theme_tcr() +
+      ggplot2::theme(legend.position = "bottom")
+
+    path <- file.path(output_dir, "tissue_ratio_temporal.pdf")
+    save_plot(path, p, width = 10, height = 7)
+    log_message("    Generated: tissue_ratio_temporal.pdf")
+
+    return(path)
+
+  }, error = function(e) {
+    log_warning(sprintf("Tissue ratio plot failed: %s", e$message))
+    return(NULL)
+  })
+}
+
+
+#' Generate outcome distribution plot
+#' @keywords internal
+generate_outcome_distribution_plot <- function(unified_df, output_dir, outcome_cols, cfg) {
+  tryCatch({
+    outcome_counts <- unified_df %>%
+      dplyr::filter(!is.na(status_3mo)) %>%
+      ensure_status_order(cfg) %>%
+      dplyr::distinct(sample_id, .keep_all = TRUE) %>%
+      dplyr::count(status_3mo) %>%
+      dplyr::mutate(
+        pct = n / sum(n) * 100,
+        label = sprintf("%s\nn=%d (%.0f%%)", status_3mo, n, pct)
+      )
+
+    total_n <- sum(outcome_counts$n)
+
+    # Bar chart (more interpretable than pie)
+    p <- ggplot2::ggplot(outcome_counts, ggplot2::aes(x = status_3mo, y = n, fill = status_3mo)) +
+      ggplot2::geom_col(alpha = 0.85, width = 0.7) +
+      ggplot2::geom_text(
+        ggplot2::aes(label = sprintf("n=%d\n(%.1f%%)", n, pct)),
+        vjust = -0.3, size = 4.5, fontface = "bold"
+      ) +
+      ggplot2::scale_fill_manual(values = outcome_cols) +
+      ggplot2::scale_y_continuous(expand = ggplot2::expansion(mult = c(0, 0.15))) +
+      ggplot2::labs(
+        title = "Patient Distribution by Clinical Outcome",
+        subtitle = sprintf("Total patients: n=%d", total_n),
+        x = "Clinical Outcome at 3 Months",
+        y = "Number of Patients"
+      ) +
+      theme_tcr() +
+      ggplot2::theme(legend.position = "none")
+
+    path <- file.path(output_dir, "cohort_outcome_distribution.pdf")
+    save_plot(path, p, width = 8, height = 6)
+    log_message("    Generated: cohort_outcome_distribution.pdf")
+
+    return(path)
+
+  }, error = function(e) {
+    log_warning(sprintf("Outcome distribution plot failed: %s", e$message))
+    return(NULL)
+  })
+}
+
+
+#' Generate sample completeness plot
+#' @keywords internal
+generate_completeness_plot <- function(unified_df, output_dir, outcome_cols, cfg) {
+  tryCatch({
+    completeness_data <- unified_df %>%
+      dplyr::group_by(sample_id) %>%
+      dplyr::summarise(
+        n_timepoints = dplyr::n_distinct(timepoint),
+        n_tissues = dplyr::n_distinct(tissue),
+        status_3mo = dplyr::first(status_3mo),
+        .groups = "drop"
+      ) %>%
+      dplyr::filter(!is.na(status_3mo)) %>%
+      ensure_status_order(cfg)
+
+    # Chi-squared test for association between completeness and outcome
+    chi_test <- tryCatch({
+      tbl <- table(completeness_data$n_timepoints, completeness_data$status_3mo)
+      chisq.test(tbl, simulate.p.value = TRUE, B = 2000)
+    }, error = function(e) NULL)
+
+    chi_text <- if (!is.null(chi_test)) {
+      sprintf("Chi-squared p=%.3f (simulated)", chi_test$p.value)
+    } else {
+      ""
+    }
+
+    p <- ggplot2::ggplot(completeness_data, ggplot2::aes(x = factor(n_timepoints), fill = status_3mo)) +
+      ggplot2::geom_bar(position = "stack", alpha = 0.85) +
+      ggplot2::geom_text(
+        stat = "count",
+        ggplot2::aes(label = ggplot2::after_stat(count)),
+        position = ggplot2::position_stack(vjust = 0.5),
+        size = 3.5, color = "white", fontface = "bold"
+      ) +
+      ggplot2::scale_fill_manual(values = outcome_cols) +
+      ggplot2::labs(
+        title = "Sample Completeness by Outcome",
+        subtitle = sprintf("Number of timepoints sampled per patient | %s", chi_text),
+        x = "Number of Timepoints",
+        y = "Number of Patients",
+        fill = "Outcome"
+      ) +
+      theme_tcr() +
+      ggplot2::theme(legend.position = "bottom")
+
+    path <- file.path(output_dir, "cohort_completeness.pdf")
+    save_plot(path, p, width = 8, height = 6)
+    log_message("    Generated: cohort_completeness.pdf")
+
+    return(path)
+
+  }, error = function(e) {
+    log_warning(sprintf("Completeness plot failed: %s", e$message))
+    return(NULL)
+  })
+}
+
+
+#' Generate induction therapy distribution plot
+#' @keywords internal
+generate_induction_plot <- function(unified_df, output_dir, outcome_cols, cfg) {
+  tryCatch({
+    if (!"induction" %in% colnames(unified_df)) {
+      log_message("    Skipping induction plot: column not found")
+      return(NULL)
+    }
+
+    induction_data <- unified_df %>%
+      dplyr::filter(!is.na(induction), !is.na(status_3mo)) %>%
+      dplyr::distinct(sample_id, .keep_all = TRUE) %>%
+      ensure_status_order(cfg)
+
+    if (nrow(induction_data) < 10) return(NULL)
+
+    # Fisher's exact or chi-squared test
+    tbl <- table(induction_data$induction, induction_data$status_3mo)
+    stat_test <- tryCatch({
+      if (min(dim(tbl)) >= 2) {
+        fisher.test(tbl, simulate.p.value = TRUE, B = 2000)
+      } else {
+        NULL
+      }
+    }, error = function(e) NULL)
+
+    stat_text <- if (!is.null(stat_test)) {
+      sprintf("Fisher's exact p=%.3f (simulated)", stat_test$p.value)
+    } else {
+      ""
+    }
+
+    induction_counts <- induction_data %>%
+      dplyr::count(induction, status_3mo)
+
+    p <- ggplot2::ggplot(induction_counts, ggplot2::aes(x = induction, y = n, fill = status_3mo)) +
+      ggplot2::geom_col(position = "dodge", alpha = 0.85) +
+      ggplot2::geom_text(
+        ggplot2::aes(label = n),
+        position = ggplot2::position_dodge(width = 0.9),
+        vjust = -0.3, size = 3.5
+      ) +
+      ggplot2::scale_fill_manual(values = outcome_cols) +
+      ggplot2::scale_y_continuous(expand = ggplot2::expansion(mult = c(0, 0.15))) +
+      ggplot2::labs(
+        title = "Induction Therapy Distribution by Outcome",
+        subtitle = stat_text,
+        x = "Induction Type",
+        y = "Number of Patients",
+        fill = "Outcome"
+      ) +
+      theme_tcr() +
+      ggplot2::theme(
+        axis.text.x = ggplot2::element_text(angle = 30, hjust = 1),
+        legend.position = "bottom"
+      )
+
+    path <- file.path(output_dir, "cohort_induction.pdf")
+    save_plot(path, p, width = 9, height = 6)
+    log_message("    Generated: cohort_induction.pdf")
+
+    return(path)
+
+  }, error = function(e) {
+    log_warning(sprintf("Induction plot failed: %s", e$message))
+    return(NULL)
+  })
+}
+
+
+#' Generate HLA mismatch distribution plot
+#' @keywords internal
+generate_hla_distribution_plot <- function(unified_df, output_dir, outcome_cols, cfg) {
+  tryCatch({
+    if (!any(c("hla_mismatch_num", "hla_mismatch_cat") %in% colnames(unified_df))) {
+      log_message("    Skipping HLA plot: columns not found")
+      return(NULL)
+    }
+
+    hla_data <- unified_df %>%
+      dplyr::filter(!is.na(status_3mo)) %>%
+      dplyr::distinct(sample_id, .keep_all = TRUE) %>%
+      ensure_status_order(cfg)
+
+    # Use categorical if available, otherwise numeric
+    if ("hla_mismatch_cat" %in% colnames(hla_data)) {
+      hla_data <- hla_data %>%
+        dplyr::filter(!is.na(hla_mismatch_cat))
+
+      if (nrow(hla_data) < 10) return(NULL)
+
+      # Kruskal-Wallis test (treating categories as ordinal)
+      hla_data$hla_numeric <- as.numeric(factor(hla_data$hla_mismatch_cat))
+      kw_test <- kruskal.test(hla_numeric ~ status_3mo, data = hla_data)
+
+      hla_counts <- hla_data %>%
+        dplyr::count(hla_mismatch_cat, status_3mo)
+
+      p <- ggplot2::ggplot(hla_counts, ggplot2::aes(x = hla_mismatch_cat, y = n, fill = status_3mo)) +
+        ggplot2::geom_col(position = "dodge", alpha = 0.85) +
+        ggplot2::geom_text(
+          ggplot2::aes(label = n),
+          position = ggplot2::position_dodge(width = 0.9),
+          vjust = -0.3, size = 3.5
+        ) +
+        ggplot2::scale_fill_manual(values = outcome_cols) +
+        ggplot2::scale_y_continuous(expand = ggplot2::expansion(mult = c(0, 0.15))) +
+        ggplot2::labs(
+          title = "HLA Mismatch Distribution by Outcome",
+          subtitle = sprintf("Kruskal-Wallis p=%.3f", kw_test$p.value),
+          x = "HLA Mismatch Category",
+          y = "Number of Patients",
+          fill = "Outcome"
+        ) +
+        theme_tcr() +
+        ggplot2::theme(legend.position = "bottom")
+
+    } else {
+      hla_data <- hla_data %>%
+        dplyr::filter(!is.na(hla_mismatch_num))
+
+      if (nrow(hla_data) < 10) return(NULL)
+
+      kw_test <- kruskal.test(hla_mismatch_num ~ status_3mo, data = hla_data)
+
+      p <- ggplot2::ggplot(hla_data, ggplot2::aes(x = factor(hla_mismatch_num), fill = status_3mo)) +
+        ggplot2::geom_bar(position = "stack", alpha = 0.85) +
+        ggplot2::scale_fill_manual(values = outcome_cols) +
+        ggplot2::labs(
+          title = "HLA Mismatch Distribution by Outcome",
+          subtitle = sprintf("Kruskal-Wallis p=%.3f", kw_test$p.value),
+          x = "Number of HLA Mismatches",
+          y = "Number of Patients",
+          fill = "Outcome"
+        ) +
+        theme_tcr() +
+        ggplot2::theme(legend.position = "bottom")
+    }
+
+    path <- file.path(output_dir, "cohort_hla_mismatch.pdf")
+    save_plot(path, p, width = 9, height = 6)
+    log_message("    Generated: cohort_hla_mismatch.pdf")
+
+    return(path)
+
+  }, error = function(e) {
+    log_warning(sprintf("HLA distribution plot failed: %s", e$message))
     return(NULL)
   })
 }
