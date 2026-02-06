@@ -118,14 +118,15 @@ run_pipeline <- function(
 
   # Define available steps and their order
   all_steps <- c(
-    "import",       # 01: Data import
-    "networks",     # 02: Network construction
-    "quantify",     # 03: Metric calculation
-    "unify",        # 04: Unified dataframe
-    "statistics",   # 05: Statistical tests
-    "predictions",  # 06: ML predictions
-    "hla",          # 07: HLA analysis
-    "visualizations" # 08: Visualizations
+    "import",        # 01: Data import
+    "networks",      # 02: Network construction
+    "quantify",      # 03: Metric calculation
+    "unify",         # 04: Unified dataframe
+    "statistics",    # 05: Statistical tests
+    "predictions",   # 06: ML predictions
+    "hla",           # 07: HLA analysis
+    "longitudinal",  # 08: Longitudinal delta analysis
+    "visualizations" # 09: Visualizations
   )
 
   # Determine which steps to run
@@ -351,10 +352,6 @@ run_pipeline <- function(
     }
 
     if (!is.null(hla_data) && nrow(hla_data) > 0) {
-      # Run consolidated HLA analysis (includes all sub-analyses)
-      # Optional flags controlled by config:
-      #   - run_predictions: HLA-enhanced predictive modeling
-      #   - run_tissue_stratified: PBMC vs Kidney stratified analysis
       results$hla <- run_hla_analysis(
         cfg = cfg,
         unified_df = unified_df,
@@ -369,12 +366,31 @@ run_pipeline <- function(
   }
 
   # ==========================================================================
-  # STEP 8: VISUALIZATIONS
+  # STEP 8: LONGITUDINAL DELTA ANALYSIS
+  # ==========================================================================
+
+  if ("longitudinal" %in% run_steps) {
+    log_message("")
+    log_message("STEP 8: LONGITUDINAL DELTA ANALYSIS")
+    log_message("------------------------------------")
+
+    unified_df <- get_unified_df(results, cfg)
+
+    results$longitudinal <- tryCatch({
+      run_longitudinal_analysis(cfg, unified_df)
+    }, error = function(e) {
+      log_warning(sprintf("Longitudinal delta analysis failed: %s", e$message))
+      list(status = "failed", reason = e$message)
+    })
+  }
+
+  # ==========================================================================
+  # STEP 9: VISUALIZATIONS
   # ==========================================================================
 
   if ("visualizations" %in% run_steps) {
     log_message("")
-    log_message("STEP 8: VISUALIZATIONS")
+    log_message("STEP 9: VISUALIZATIONS")
     log_message("----------------------")
 
     unified_df <- get_unified_df(results, cfg)
@@ -515,6 +531,10 @@ list_steps <- function() {
   cat("                   * Tissue-stratified analysis (PBMC vs Kidney)\n")
   cat("                   * Allele-specific and longitudinal effects\n")
   cat("                   * HLA-enhanced predictive modeling\n")
+  cat("  longitudinal   - Longitudinal delta analysis including:\n")
+  cat("                   * Delta computation (tp3 - tp0) for all network metrics\n")
+  cat("                   * Descriptive analysis by outcome (PBMC + Kidney)\n")
+  cat("                   * Delta-enhanced ensemble model (PBMC only)\n")
   cat("  visualizations - Generate comprehensive visualizations\n")
   cat("\n")
   cat("Usage examples:\n")

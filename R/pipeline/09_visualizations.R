@@ -1,5 +1,5 @@
 # ==============================================================================
-# PIPELINE STEP 08:  VISUALIZATIONS
+# PIPELINE STEP 09:  VISUALIZATIONS
 # ==============================================================================
 #
 # This module handles ALL visualization for the TCR network analysis pipeline:
@@ -98,7 +98,7 @@ run_visualizations <- function(cfg, unified_df, stat_results = NULL, prediction_
 
   set.seed(VISUALIZATION_SEED)
 
-  log_message("STEP 07: VISUALIZATIONS")
+  log_message("STEP 09: VISUALIZATIONS")
 
 log_message("═══════════════════════════════════════════════════════")
   log_message("Design: One plot per file (no combined panels)")
@@ -4254,10 +4254,10 @@ generate_representative_network_figures <- function(plot_df, cfg, output_dir) {
   # ===========================================================================
 
   log_message("  Creating comparison panels...")
-  log_message("  (Sampling all networks to GLOBAL minimum node count for fair visual comparison)")
+  log_message("  (Sampling networks to TISSUE-SPECIFIC minimum node count for fair comparison)")
 
   # ===========================================================================
-  # First, load ALL networks (both tissues) to determine GLOBAL minimum
+  # First, load ALL networks and compute tissue-specific minimums
   # ===========================================================================
   all_networks <- list()
   all_metrics <- list()
@@ -4292,63 +4292,51 @@ generate_representative_network_figures <- function(plot_df, cfg, output_dir) {
     }
   }
 
-  # Calculate GLOBAL minimum node count across ALL networks (both tissues)
-  all_node_counts <- sapply(all_metrics, function(x) x$n_nodes)
-  global_min_nodes <- min(all_node_counts)
-
-  # Cap at a reasonable maximum for visualization (but use the actual minimum)
-  # This ensures ALL networks have EXACTLY the same number of nodes for fair comparison
-  # Uses config parameter for max nodes (default 10000)
-  global_target_nodes <- min(global_min_nodes, max_nodes_for_viz)
-
-  log_message(sprintf("    Global node counts: %s", paste(names(all_node_counts), "=", all_node_counts, collapse=", ")))
-  log_message(sprintf("    GLOBAL TARGET: %d nodes - ALL networks will be sampled to this size", global_target_nodes))
-
-  # ===========================================================================
-  # Pre-compute visualization data for ALL networks using GLOBAL target
-  # This ensures consistent node counts across both tissues
-  # Networks smaller than target use their full size (can't upsample)
-  # Networks larger than target are subsampled to exactly target
-  # ===========================================================================
-  all_viz_data <- list()
-  for (key in names(all_networks)) {
-    all_viz_data[[key]] <- prepare_viz_network(all_networks[[key]], max_nodes = global_target_nodes, force_exact = TRUE)
-    log_message(sprintf("      %s: %d nodes -> %d nodes for visualization",
-                        key, all_metrics[[key]]$n_nodes, all_viz_data[[key]]$n_viz))
-  }
-
-  # Verify all viz networks have the same node count (or report which ones are smaller)
-  viz_counts <- sapply(all_viz_data, function(x) x$n_viz)
-  if (length(unique(viz_counts)) > 1) {
-    log_message(sprintf("    NOTE: Some networks have fewer than %d nodes and cannot be upsampled", global_target_nodes))
-    log_message(sprintf("    Visualization node counts: %s", paste(names(viz_counts), "=", viz_counts, collapse=", ")))
-  } else {
-    log_message(sprintf("    All networks successfully sampled to %d nodes", unique(viz_counts)))
-  }
-
-  # Create side-by-side comparison for each tissue
+  # Calculate TISSUE-SPECIFIC minimum node counts
+  # Each tissue gets its own target so PBMC and Kidney are comparable within tissue
+  tissue_targets <- list()
   for (tissue_type in c("PBMC", "Kidney")) {
+    tissue_keys <- grep(paste0("_", tissue_type, "$"), names(all_metrics), value = TRUE)
+    if (length(tissue_keys) > 0) {
+      tissue_node_counts <- sapply(tissue_keys, function(k) all_metrics[[k]]$n_nodes)
+      tissue_min <- min(tissue_node_counts)
+      tissue_targets[[tissue_type]] <- min(tissue_min, max_nodes_for_viz)
+      log_message(sprintf("    %s node counts: %s -> target: %d",
+                          tissue_type,
+                          paste(names(tissue_node_counts), "=", tissue_node_counts, collapse = ", "),
+                          tissue_targets[[tissue_type]]))
+    }
+  }
+
+  # ===========================================================================
+  # Create side-by-side comparison for each tissue using tissue-specific target
+  # ===========================================================================
+  for (tissue_type in c("PBMC", "Kidney")) {
+    if (is.null(tissue_targets[[tissue_type]])) next
+    target_nodes <- tissue_targets[[tissue_type]]
 
     tissue_networks <- list()
     tissue_metrics <- list()
     tissue_viz_data <- list()
 
-    # Collect networks and pre-computed viz data for this tissue
     for (outcome in c("Stable", "Borderline", "Reject")) {
       key <- paste0(outcome, "_", tissue_type)
       if (!key %in% names(all_networks)) next
 
       tissue_networks[[outcome]] <- all_networks[[key]]
       tissue_metrics[[outcome]] <- all_metrics[[key]]
-      tissue_viz_data[[outcome]] <- all_viz_data[[key]]  # Use pre-computed viz data
+      tissue_viz_data[[outcome]] <- prepare_viz_network(
+        all_networks[[key]], max_nodes = target_nodes, force_exact = TRUE
+      )
+      log_message(sprintf("      %s: %d nodes -> %d nodes for visualization",
+                          key, all_metrics[[key]]$n_nodes, tissue_viz_data[[outcome]]$n_viz))
     }
 
     if (length(tissue_networks) < 2) next
 
-    # Verify all visualizations have same node count
     viz_node_counts <- sapply(tissue_viz_data, function(x) x$n_viz)
     log_message(sprintf("    %s visualization node counts: %s",
-                        tissue_type, paste(names(viz_node_counts), "=", viz_node_counts, collapse=", ")))
+                        tissue_type, paste(names(viz_node_counts), "=", viz_node_counts, collapse = ", ")))
 
     # Create comparison figure
     comparison_path <- file.path(output_dir, sprintf("network_comparison_%s.pdf", tolower(tissue_type)))
@@ -4369,23 +4357,21 @@ generate_representative_network_figures <- function(plot_df, cfg, output_dir) {
       # Plot with enhanced visibility (solid colors, low edge alpha)
       plot_network_enhanced(g_viz, layout, outcome)
 
-      # Title with full network size and visualization size
+      # Title with patient ID
       title(main = sprintf("%s (%s)", outcome, metrics$patient_id), cex.main = 1.4, line = 2)
 
-      # Show metrics from FULL network (not subsampled)
-      # Clarify that statistics are from full network while visualization may be subsampled
+      # Show full network stats + visualization node count
       n_viz <- igraph::vcount(g_viz)
+      n_edges_viz <- igraph::ecount(g_viz)
       if (n_viz < metrics$n_nodes) {
-        # Network was subsampled for visualization
-        mtext(sprintf("Full network: n=%d, d=%.4f, Q=%.3f | Showing: %d nodes",
-                      metrics$n_nodes, metrics$density,
+        mtext(sprintf("Full: %d nodes, %d edges, d=%.4f, Q=%.3f | Showing: %d nodes, %d edges",
+                      metrics$n_nodes, metrics$n_edges, metrics$density,
                       ifelse(is.na(metrics$modularity), NA, metrics$modularity),
-                      n_viz),
-              side = 3, line = 0.5, cex = 0.7)
+                      n_viz, n_edges_viz),
+              side = 3, line = 0.5, cex = 0.65)
       } else {
-        # Full network is displayed
-        mtext(sprintf("n=%d, d=%.4f, Q=%.3f",
-                      metrics$n_nodes, metrics$density,
+        mtext(sprintf("n=%d, edges=%d, d=%.4f, Q=%.3f",
+                      metrics$n_nodes, metrics$n_edges, metrics$density,
                       ifelse(is.na(metrics$modularity), NA, metrics$modularity)),
               side = 3, line = 0.5, cex = 0.75)
       }
