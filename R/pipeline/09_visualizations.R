@@ -199,11 +199,22 @@ log_message("══════════════════════�
   })
 
   # 14. Network-Clinical Landscape PCA Biplot
-  log_message("[14/14] Generating Network-Clinical PCA Landscape...")
+  log_message("[14/15] Generating Network-Clinical PCA Landscape...")
   figures$pca_landscape <- tryCatch({
     generate_network_clinical_pca(plot_df, cfg)
   }, error = function(e) {
     log_warning(sprintf("PCA landscape generation failed: %s", e$message))
+    list()
+  })
+
+  # 15. Network non-randomness visualizations
+  log_message("[15/15] Generating network non-randomness figures...")
+  nonrand_dir <- file.path(cfg$paths$viz_dir, "network_nonrandomness")
+  dir.create(nonrand_dir, recursive = TRUE, showWarnings = FALSE)
+  figures$network_nonrandomness <- tryCatch({
+    generate_network_nonrandomness_figures(plot_df, cfg, nonrand_dir)
+  }, error = function(e) {
+    log_warning(sprintf("Network non-randomness figures failed: %s", e$message))
     list()
   })
 
@@ -5847,6 +5858,453 @@ generate_network_clinical_pca <- function(unified_df, cfg, output_dir = NULL,
   log_message(sprintf("  Generated %d PCA landscape figures", length(results$figures)))
 
   results
+}
+
+
+# ==============================================================================
+# 15. NETWORK NON-RANDOMNESS FIGURES
+# ==============================================================================
+
+#' Generate network non-randomness visualizations
+#'
+#' Creates figures demonstrating that TCR networks have non-random topological
+#' structure by visualizing z-scores from null model comparisons
+#' (observed vs Erdos-Renyi random graphs).
+#'
+#' @param unified_df Unified metrics dataframe with z_* columns
+#' @param cfg Configuration list
+#' @param output_dir Output directory for figures
+#' @return List with paths to generated figures
+#' @export
+generate_network_nonrandomness_figures <- function(unified_df, cfg, output_dir = NULL) {
+
+  log_message("Generating network non-randomness figures...")
+
+  if (is.null(output_dir)) {
+    output_dir <- file.path(cfg$paths$viz_dir, "network_nonrandomness")
+  }
+  dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
+
+  figures <- list()
+
+  # ---- Identify available z-score and p-value columns ----
+  z_cols <- grep("^z_", colnames(unified_df), value = TRUE)
+  p_cols <- grep("^p_", colnames(unified_df), value = TRUE)
+
+  if (length(z_cols) == 0) {
+    log_warning("No z-score columns found - skipping non-randomness figures")
+    return(figures)
+  }
+
+  log_message(sprintf("  Found %d z-score metrics: %s",
+                      length(z_cols), paste(z_cols, collapse = ", ")))
+
+  # Curated key metrics for per-outcome violins
+
+  key_z_metrics <- intersect(
+    c("z_modularity", "z_transitivity", "z_mean_local_clustering",
+      "z_giant_comp_frac", "z_n_communities", "z_degree_entropy",
+      "z_assortativity", "z_density", "z_max_kcore"),
+    z_cols
+  )
+
+  # Color palettes
+  outcome_colors <- OUTCOME_COLORS
+  tissue_colors <- get_colors("tissue", cfg)
+
+  # ===========================================================================
+  # FIGURE 1: Z-Score Distribution Violin Plot
+  # ===========================================================================
+
+  tryCatch({
+    log_message("  [1/6] Z-score distribution violin plot...")
+
+    violin_data <- unified_df %>%
+      dplyr::select(dplyr::any_of(c("sample_id", "tissue", "status_3mo")),
+                    dplyr::all_of(z_cols)) %>%
+      dplyr::filter(!is.na(tissue)) %>%
+      tidyr::pivot_longer(
+        cols = dplyr::all_of(z_cols),
+        names_to = "metric",
+        values_to = "z_score"
+      ) %>%
+      dplyr::filter(!is.na(z_score)) %>%
+      dplyr::mutate(
+        metric_clean = gsub("^z_", "", metric),
+        metric_clean = gsub("_", " ", metric_clean),
+        metric_clean = tools::toTitleCase(metric_clean)
+      )
+
+    if (nrow(violin_data) > 0) {
+      p_violin <- ggplot2::ggplot(
+        violin_data,
+        ggplot2::aes(x = z_score, y = reorder(metric_clean, z_score, FUN = median),
+                     fill = tissue)
+      ) +
+        ggplot2::geom_violin(alpha = 0.6, scale = "width", position = ggplot2::position_dodge(width = 0.8)) +
+        ggplot2::geom_boxplot(width = 0.15, alpha = 0.8, outlier.size = 0.5,
+                              position = ggplot2::position_dodge(width = 0.8)) +
+        ggplot2::geom_vline(xintercept = 0, linetype = "dashed", color = "red", linewidth = 1) +
+        ggplot2::geom_vline(xintercept = c(-1.96, 1.96), linetype = "dotted", color = "gray50") +
+        ggplot2::scale_fill_manual(values = tissue_colors) +
+        ggplot2::labs(
+          title = "TCR Network Metrics Deviate Systematically from Random Expectation",
+          subtitle = "Z-scores vs Erdos-Renyi null models | Red: z=0 (random) | Gray: |z|=1.96 (p=0.05)",
+          x = "Z-score (observed - null mean) / null SD",
+          y = "Network Metric",
+          fill = "Tissue"
+        ) +
+        theme_tcr() +
+        ggplot2::theme(legend.position = "bottom")
+
+      path <- file.path(output_dir, "zscore_distribution_violin.pdf")
+      save_plot(path, p_violin, width = 12, height = max(8, length(z_cols) * 0.6))
+      figures$zscore_violin <- path
+      log_message(sprintf("    Saved: %s", basename(path)))
+    }
+  }, error = function(e) {
+    log_warning(sprintf("Z-score distribution violin failed: %s", e$message))
+  })
+
+  # ===========================================================================
+  # FIGURE 2: Proportion Significant Heatmap
+  # ===========================================================================
+
+  tryCatch({
+    log_message("  [2/6] Proportion significant heatmap...")
+
+    prop_sig_data <- purrr::map_dfr(z_cols, function(zcol) {
+      unified_df %>%
+        dplyr::filter(!is.na(.data[[zcol]]), !is.na(tissue)) %>%
+        dplyr::group_by(tissue) %>%
+        dplyr::summarise(
+          metric = gsub("^z_", "", zcol),
+          n_total = dplyr::n(),
+          n_sig = sum(abs(.data[[zcol]]) > 1.96, na.rm = TRUE),
+          prop_sig = n_sig / n_total * 100,
+          mean_abs_z = mean(abs(.data[[zcol]]), na.rm = TRUE),
+          .groups = "drop"
+        )
+    }) %>%
+      dplyr::mutate(
+        metric_clean = gsub("_", " ", metric),
+        metric_clean = tools::toTitleCase(metric_clean)
+      )
+
+    if (nrow(prop_sig_data) > 0) {
+      # Add text color column for contrast against viridis fill
+      prop_sig_data <- prop_sig_data %>%
+        dplyr::mutate(text_color = ifelse(prop_sig > 50, "white", "black"))
+
+      p_prop <- ggplot2::ggplot(
+        prop_sig_data,
+        ggplot2::aes(x = tissue, y = reorder(metric_clean, prop_sig), fill = prop_sig)
+      ) +
+        ggplot2::geom_tile(color = "white", linewidth = 1) +
+        ggplot2::geom_text(
+          ggplot2::aes(label = sprintf("%.0f%%\n(n=%d)", prop_sig, n_total),
+                       color = text_color),
+          size = 3.2, show.legend = FALSE
+        ) +
+        ggplot2::scale_color_identity() +
+        viridis::scale_fill_viridis(option = "D", name = "% Significant\n(|z| > 1.96)",
+                                    limits = c(0, 100)) +
+        ggplot2::labs(
+          title = "Network Non-Randomness is Pervasive Across Metrics and Tissues",
+          subtitle = "% of networks significantly different from Erdos-Renyi null model (|z| > 1.96)",
+          x = "Tissue",
+          y = "Network Metric"
+        ) +
+        theme_tcr() +
+        ggplot2::theme(axis.text.y = ggplot2::element_text(size = 9))
+
+      path <- file.path(output_dir, "proportion_significant_heatmap.pdf")
+      save_plot(path, p_prop, width = 10, height = max(8, length(z_cols) * 0.5))
+      figures$prop_significant <- path
+      log_message(sprintf("    Saved: %s", basename(path)))
+    }
+  }, error = function(e) {
+    log_warning(sprintf("Proportion significant heatmap failed: %s", e$message))
+  })
+
+  # ===========================================================================
+  # FIGURE 3: Z-Score Heatmap (Networks x Metrics) via pheatmap
+  # ===========================================================================
+
+  tryCatch({
+    log_message("  [3/6] Z-score heatmap (networks x metrics)...")
+
+    heatmap_df <- unified_df %>%
+      dplyr::filter(!is.na(status_3mo), !is.na(tissue)) %>%
+      dplyr::select(dplyr::any_of(c("sample_id", "timepoint", "tissue", "status_3mo")),
+                    dplyr::all_of(z_cols))
+
+    if (nrow(heatmap_df) >= 5) {
+      # Create a unique network ID
+      heatmap_df <- heatmap_df %>%
+        dplyr::mutate(network_id = paste(sample_id,
+                                         ifelse(!is.null(timepoint), timepoint, ""),
+                                         tissue, sep = "_"))
+
+      # Select top 15 z-score metrics by variance for readability
+      z_variances <- sapply(z_cols, function(col) {
+        var(heatmap_df[[col]], na.rm = TRUE)
+      })
+      z_variances <- z_variances[!is.na(z_variances) & z_variances > 0]
+      top_z_cols <- names(sort(z_variances, decreasing = TRUE))[1:min(15, length(z_variances))]
+
+      # Build matrix
+      z_matrix <- heatmap_df %>%
+        dplyr::select(network_id, dplyr::all_of(top_z_cols)) %>%
+        tibble::column_to_rownames("network_id") %>%
+        as.matrix()
+
+      # Remove rows/cols with all NA
+      z_matrix <- z_matrix[rowSums(!is.na(z_matrix)) > 0, , drop = FALSE]
+      z_matrix <- z_matrix[, colSums(!is.na(z_matrix)) > 0, drop = FALSE]
+
+      # Replace remaining NAs with 0 for clustering
+      z_matrix[is.na(z_matrix)] <- 0
+
+      # Clean column names
+      colnames(z_matrix) <- gsub("^z_", "", colnames(z_matrix))
+      colnames(z_matrix) <- gsub("_", " ", colnames(z_matrix))
+      colnames(z_matrix) <- tools::toTitleCase(colnames(z_matrix))
+
+      # Row annotation
+      annotation_df <- heatmap_df %>%
+        dplyr::select(network_id, tissue, status_3mo) %>%
+        dplyr::filter(network_id %in% rownames(z_matrix)) %>%
+        dplyr::distinct(network_id, .keep_all = TRUE) %>%
+        tibble::column_to_rownames("network_id")
+
+      colnames(annotation_df) <- c("Tissue", "Outcome")
+
+      # Annotation colors
+      ann_colors <- list(
+        Tissue = tissue_colors,
+        Outcome = outcome_colors
+      )
+
+      path <- file.path(output_dir, "zscore_heatmap_networks_metrics.pdf")
+      grDevices::pdf(path, width = 12, height = min(20, max(10, nrow(z_matrix) * 0.08)))
+
+      pheatmap::pheatmap(
+        z_matrix,
+        color = viridis::viridis(100, option = "D"),
+        cluster_rows = TRUE,
+        cluster_cols = TRUE,
+        show_rownames = FALSE,
+        annotation_row = annotation_df,
+        annotation_colors = ann_colors,
+        main = "Z-scores: Networks Deviate from Null Across Multiple Structural Dimensions",
+        fontsize = 10,
+        fontsize_col = 9,
+        angle_col = 45,
+        border_color = NA
+      )
+
+      grDevices::dev.off()
+      figures$zscore_heatmap <- path
+      log_message(sprintf("    Saved: %s", basename(path)))
+    } else {
+      log_message("    Skipped z-score heatmap: insufficient data")
+    }
+  }, error = function(e) {
+    log_warning(sprintf("Z-score heatmap failed: %s", e$message))
+  })
+
+  # ===========================================================================
+  # FIGURE 4: Forest Plot of Mean Z-Scores
+  # ===========================================================================
+
+  tryCatch({
+    log_message("  [4/6] Forest plot of mean z-scores...")
+
+    forest_data <- purrr::map_dfr(z_cols, function(zcol) {
+      z_vals <- unified_df[[zcol]]
+      z_vals <- z_vals[!is.na(z_vals)]
+
+      if (length(z_vals) < 3) return(NULL)
+
+      mean_z <- mean(z_vals)
+      se_z <- sd(z_vals) / sqrt(length(z_vals))
+
+      tibble::tibble(
+        metric = gsub("^z_", "", zcol),
+        mean_z = mean_z,
+        ci_lower = mean_z - 1.96 * se_z,
+        ci_upper = mean_z + 1.96 * se_z,
+        n = length(z_vals),
+        p_vs_zero = tryCatch(t.test(z_vals, mu = 0)$p.value, error = function(e) NA_real_)
+      )
+    }) %>%
+      dplyr::mutate(
+        metric_clean = gsub("_", " ", metric),
+        metric_clean = tools::toTitleCase(metric_clean),
+        significant = !is.na(p_vs_zero) & p_vs_zero < 0.05,
+        metric_clean = factor(metric_clean, levels = metric_clean[order(abs(mean_z))])
+      )
+
+    if (nrow(forest_data) > 0) {
+      p_forest <- ggplot2::ggplot(
+        forest_data,
+        ggplot2::aes(x = mean_z, y = metric_clean)
+      ) +
+        ggplot2::geom_vline(xintercept = 0, linetype = "dashed", color = "red", linewidth = 1) +
+        ggplot2::geom_vline(xintercept = c(-1.96, 1.96), linetype = "dotted", color = "gray50") +
+        ggplot2::geom_errorbarh(
+          ggplot2::aes(xmin = ci_lower, xmax = ci_upper),
+          height = 0.3, linewidth = 0.8, color = "gray30"
+        ) +
+        ggplot2::geom_point(
+          ggplot2::aes(color = significant),
+          size = 3
+        ) +
+        ggplot2::scale_color_manual(
+          values = c("TRUE" = "#440154", "FALSE" = "gray60"),
+          labels = c("TRUE" = "p < 0.05", "FALSE" = "NS"),
+          name = "One-sample t-test\n(H0: z = 0)"
+        ) +
+        ggplot2::labs(
+          title = "Network Metrics Systematically Deviate from Random Expectation",
+          subtitle = "Mean z-score +/- 95% CI across all networks | Red: null (z=0) | Gray: |z|=1.96",
+          x = "Mean Z-score",
+          y = "Network Metric"
+        ) +
+        theme_tcr() +
+        ggplot2::theme(legend.position = "bottom")
+
+      path <- file.path(output_dir, "zscore_forest_plot.pdf")
+      save_plot(path, p_forest, width = 10, height = max(8, nrow(forest_data) * 0.5))
+      figures$forest_plot <- path
+      log_message(sprintf("    Saved: %s", basename(path)))
+    }
+  }, error = function(e) {
+    log_warning(sprintf("Forest plot failed: %s", e$message))
+  })
+
+  # ===========================================================================
+  # FIGURE 5: Z-Score by Outcome Violin Plots (per key metric)
+  # ===========================================================================
+
+  log_message(sprintf("  [5/6] Z-score by outcome violins (%d key metrics)...",
+                      length(key_z_metrics)))
+
+  for (z_metric in key_z_metrics) {
+    tryCatch({
+      metric_base <- gsub("^z_", "", z_metric)
+
+      plot_data <- unified_df %>%
+        dplyr::filter(!is.na(.data[[z_metric]]), !is.na(status_3mo), !is.na(tissue)) %>%
+        dplyr::mutate(z_value = .data[[z_metric]])
+
+      if (nrow(plot_data) < 10) next
+
+      # Kruskal-Wallis test
+      kw_test <- tryCatch(
+        kruskal.test(z_value ~ status_3mo, data = plot_data),
+        error = function(e) list(p.value = NA_real_)
+      )
+
+      p_kw <- if (!is.na(kw_test$p.value)) {
+        sprintf("Kruskal-Wallis p = %.4f", kw_test$p.value)
+      } else {
+        "Kruskal-Wallis test: NA"
+      }
+
+      metric_label <- gsub("_", " ", tools::toTitleCase(metric_base))
+
+      p_outcome <- ggplot2::ggplot(
+        plot_data,
+        ggplot2::aes(x = status_3mo, y = z_value, fill = status_3mo)
+      ) +
+        ggplot2::geom_violin(alpha = 0.6, trim = FALSE) +
+        ggplot2::geom_boxplot(width = 0.2, fill = "white", alpha = 0.8, outlier.shape = NA) +
+        ggplot2::geom_jitter(width = 0.15, alpha = 0.3, size = 1) +
+        ggplot2::geom_hline(yintercept = 0, linetype = "dashed", color = "red", linewidth = 0.8) +
+        ggplot2::geom_hline(yintercept = c(-1.96, 1.96), linetype = "dotted", color = "gray50") +
+        ggplot2::scale_fill_manual(values = outcome_colors) +
+        ggplot2::facet_wrap(~tissue, scales = "free_y") +
+        ggplot2::labs(
+          title = sprintf("Z-score: %s by Clinical Outcome", metric_label),
+          subtitle = sprintf("%s | Red: null (z=0) | Gray: significance (|z|=1.96)", p_kw),
+          x = "Clinical Outcome (3 months)",
+          y = sprintf("Z-score (%s)", metric_label),
+          fill = "Outcome"
+        ) +
+        theme_tcr() +
+        ggplot2::theme(legend.position = "none")
+
+      path <- file.path(output_dir, sprintf("zscore_by_outcome_%s.pdf", metric_base))
+      save_plot(path, p_outcome, width = 10, height = 6)
+      figures[[paste0("outcome_", metric_base)]] <- path
+
+    }, error = function(e) {
+      log_warning(sprintf("Z-score by outcome plot failed for %s: %s", z_metric, e$message))
+    })
+  }
+  log_message(sprintf("    Saved %d per-outcome violin plots",
+                      sum(grepl("^outcome_", names(figures)))))
+
+  # ===========================================================================
+  # FIGURE 6: Significance Summary Bar Chart
+  # ===========================================================================
+
+  tryCatch({
+    log_message("  [6/6] Significance summary bar chart...")
+
+    sig_summary <- purrr::map_dfr(z_cols, function(zcol) {
+      z_vals <- unified_df[[zcol]]
+      z_vals <- z_vals[!is.na(z_vals)]
+
+      if (length(z_vals) < 3) return(NULL)
+
+      tibble::tibble(
+        metric = gsub("^z_", "", zcol),
+        n_total = length(z_vals),
+        n_sig = sum(abs(z_vals) > 1.96),
+        prop_sig = n_sig / n_total * 100,
+        mean_abs_z = mean(abs(z_vals))
+      )
+    }) %>%
+      dplyr::mutate(
+        metric_clean = gsub("_", " ", metric),
+        metric_clean = tools::toTitleCase(metric_clean),
+        metric_clean = factor(metric_clean, levels = metric_clean[order(prop_sig)])
+      )
+
+    if (nrow(sig_summary) > 0) {
+      p_bar <- ggplot2::ggplot(
+        sig_summary,
+        ggplot2::aes(x = prop_sig, y = metric_clean, fill = mean_abs_z)
+      ) +
+        ggplot2::geom_col(alpha = 0.9) +
+        ggplot2::geom_text(
+          ggplot2::aes(label = sprintf("%.0f%% (n=%d)", prop_sig, n_total)),
+          hjust = -0.1, size = 3.2
+        ) +
+        viridis::scale_fill_viridis(option = "D", name = "Mean |Z|") +
+        ggplot2::scale_x_continuous(limits = c(0, 115), expand = c(0, 0)) +
+        ggplot2::labs(
+          title = "Network Non-Randomness Summary",
+          subtitle = "% of networks with |z| > 1.96 (p < 0.05) vs Erdos-Renyi null model",
+          x = "% Networks Significantly Non-Random",
+          y = "Network Metric"
+        ) +
+        theme_tcr()
+
+      path <- file.path(output_dir, "significance_summary_bar.pdf")
+      save_plot(path, p_bar, width = 10, height = max(8, nrow(sig_summary) * 0.5))
+      figures$sig_summary <- path
+      log_message(sprintf("    Saved: %s", basename(path)))
+    }
+  }, error = function(e) {
+    log_warning(sprintf("Significance summary bar chart failed: %s", e$message))
+  })
+
+  log_message(sprintf("  Generated %d network non-randomness figures", length(figures)))
+  figures
 }
 
 
