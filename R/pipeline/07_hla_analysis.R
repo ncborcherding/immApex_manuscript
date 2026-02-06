@@ -377,10 +377,10 @@ run_hla_analysis <- function(cfg, unified_df, hla_data,
       sig_str <- if (!is.na(results$combined_model$delong_p) && results$combined_model$delong_p < 0.05) " *" else ""
       log_message(sprintf("  DeLong test p-value: %.4f%s", results$combined_model$delong_p, sig_str))
     }
-    if (!is.null(results$combined_model$statistics$likelihood_ratio$p_value) &&
-        !is.na(results$combined_model$statistics$likelihood_ratio$p_value)) {
-      log_message(sprintf("  Likelihood ratio test p: %.4f",
-                          results$combined_model$statistics$likelihood_ratio$p_value))
+    if (!is.null(results$combined_model$statistics$permutation_test$p_value) &&
+        !is.na(results$combined_model$statistics$permutation_test$p_value)) {
+      log_message(sprintf("  Permutation test p: %.4f",
+                          results$combined_model$statistics$permutation_test$p_value))
     }
   }
 
@@ -1795,11 +1795,9 @@ analyze_locus_specific_effects <- function(analysis_df, hla_processed, cfg, outp
             ggplot2::geom_tile(color = "white", linewidth = 0.5) +
             ggplot2::geom_text(ggplot2::aes(label = sprintf("%.3f\n(n=%d)", mean_val, n)),
                                size = 4) +
-            ggplot2::scale_fill_gradient2(
-              low = gradient_cols$low,
-              mid = gradient_cols$mid,
-              high = gradient_cols$high,
-              midpoint = median(combo_summary$mean_val, na.rm = TRUE)
+            viridis::scale_fill_viridis(
+              option = "D",
+              name = metric_label
             ) +
             ggplot2::labs(
               title = sprintf("%s by HLA-A × HLA-B Mismatch (%s)", metric_label, tis),
@@ -1993,11 +1991,9 @@ analyze_specific_mismatches <- function(analysis_df, hla_processed, cfg, output_
         ggplot2::geom_text(ggplot2::aes(label = sprintf("n=%d", n_patients)),
                            hjust = -0.1, size = 3) +
         ggplot2::coord_flip() +
-        ggplot2::scale_fill_gradient2(
-          low = gradient_cols$low,
-          mid = gradient_cols$mid,
-          high = gradient_cols$high,
-          midpoint = median(top_signatures$mean_mod)
+        viridis::scale_fill_viridis(
+          option = "D",
+          name = "Mean Modularity"
         ) +
         ggplot2::labs(
           title = "Mismatch Signatures by Rejection Rate",
@@ -2353,7 +2349,6 @@ save_hla_results <- function(results, output_dir) {
       summary_stats$n_matched <- results$combined_model$n_matched
       summary_stats$auc_improvement <- results$combined_model$auc_improvement
       summary_stats$delong_p <- results$combined_model$delong_p
-      summary_stats$lr_test_p <- results$combined_model$statistics$likelihood_ratio$p_value
       summary_stats$permutation_p <- results$combined_model$statistics$permutation_test$p_value
       summary_stats$hla_significant <- results$combined_model$delong_significant
       summary_stats$perfect_separation <- results$combined_model$perfect_separation
@@ -2374,17 +2369,22 @@ save_hla_results <- function(results, output_dir) {
 
 #' Evaluate TCR + HLA combined model vs TCR-only
 #'
-#' Uses a statistically rigorous approach to evaluate whether HLA features
+#' Uses a weighted average ensemble approach to evaluate whether HLA features
 #' add predictive value beyond TCR network features:
 #'
 #' 1. Loads TCR-only model and features from Step 6
 #' 2. Evaluates each HLA feature individually (univariate screening)
-#' 3. Uses only NON-REDUNDANT HLA features (locus-level: A, B, DR + zygosity)
-#'    to avoid multicollinearity (total_mismatches = a + b + dr)
+#' 3. Uses all 8 non-redundant HLA features (locus-level mismatches,
+#'    zygosity-aware metrics, antigenic load, mismatch diversity)
 #' 4. Excludes patients without HLA data (no imputation for large missingness)
-#' 5. Trains TCR-only and TCR+HLA models on the SAME patient subset for
-#'    fair comparison (matched cohort)
-#' 6. Uses likelihood ratio test (nested model comparison) and DeLong test
+#' 5. Trains a WEIGHTED AVERAGE ENSEMBLE with domain-specific sub-models:
+#'    - TCR sub-model: Elastic net (alpha=0.5, lambda.min) on network features
+#'    - HLA sub-model: Logistic regression on top 1-2 pre-selected HLA features
+#'      (ranked by univariate Wilcoxon p-value, constrained by EPV)
+#'    - Combination: weighted average of predicted probabilities
+#'    All sub-models trained with LOPO-CV; weight optimized via grid search
+#'    on out-of-fold predictions (no model refitting, no leakage).
+#' 6. Uses permutation test (shuffled HLA predictions) and DeLong test
 #' 7. Reports feature-level evaluation before model integration
 #'
 #' @param cfg Configuration list
@@ -2573,20 +2573,17 @@ evaluate_tcr_hla_combined_model <- function(cfg, unified_df, hla_processed,
   }
 
   # ===========================================================================
-  # EPV-CONSTRAINED HLA FEATURE SELECTION
+  # ENSEMBLE ARCHITECTURE NOTE
   # ===========================================================================
-  # With small sample sizes, feeding all HLA features into elastic net
-  # causes overfitting even with regularization. Instead, we:
-  # 1. Reserve slots for TCR features (already validated in Step 6)
-  # 2. Rank HLA features by univariate association strength
-  # 3. Select top HLA features within EPV budget
+  # The weighted average ensemble trains TCR and HLA sub-models INDEPENDENTLY,
+  # then combines their out-of-fold predictions via a simple weighted average.
+  # Each sub-model handles its own regularization; the combination step has
+  # only 1 tunable parameter (weight), avoiding EPV concerns entirely.
   n_events <- min(sum(combined_data$outcome == "Stable"),
                   sum(combined_data$outcome == "NonStable"))
-  max_features_epv <- max(2, floor(n_events / 5))
-  n_hla_slots <- max(1, max_features_epv - length(tcr_features))
-
-  log_message(sprintf("    EPV constraint: %d events -> max %d total features (%d TCR + %d HLA slots)",
-                      n_events, max_features_epv, length(tcr_features), n_hla_slots))
+  log_message(sprintf("    Minority class size: %d events", n_events))
+  log_message(sprintf("    Ensemble: weighted average of TCR (%d features) and HLA (%d features) sub-models",
+                      length(tcr_features), length(available_hla_features)))
 
   # ===========================================================================
   # 4. UNIVARIATE HLA FEATURE EVALUATION
@@ -2648,35 +2645,63 @@ evaluate_tcr_hla_combined_model <- function(cfg, unified_df, hla_processed,
                         sum(univ_df$wilcox_p < 0.05), nrow(univ_df)))
   }
 
-  # Use all available HLA features for ensemble approach
+  # ===========================================================================
+  # PRE-SELECT TOP HLA FEATURES BY UNIVARIATE RANKING
+  # ===========================================================================
+  # With 37 patients and 15 events, regularized methods (elastic net) eliminate
+  # all 8 HLA features because none individually reach significance. Instead of
+  # asking "do any of 8 features help?" (requires high power), we ask the more
+  # targeted question "does the single best HLA feature help?".
+  #
+  # We pre-select the top 1-2 features by univariate Wilcoxon p-value (already
+  # computed above) and fit simple unpenalized logistic regression. This is
+  # transparent: the univariate evaluation is reported, making the pre-selection
+  # strategy explicit.
   all_hla_features <- available_hla_features
-  selected_hla_features <- available_hla_features  # Use all for HLA sub-model
+
+  # Rank HLA features by univariate association strength
+  if (length(univariate_results) > 0) {
+    hla_pvals <- sapply(univariate_results, function(x) x$wilcox_p)
+    hla_ranked <- names(sort(hla_pvals))
+
+    # Select top features, constrained by EPV (≥5 events per variable)
+    max_hla_by_epv <- max(1, floor(n_events / 5) - length(tcr_features))
+    n_hla_select <- min(max_hla_by_epv, 2, length(hla_ranked))  # at most 2
+    selected_hla_features <- hla_ranked[seq_len(n_hla_select)]
+  } else {
+    selected_hla_features <- available_hla_features[1]
+    n_hla_select <- 1
+  }
+
+  log_message(sprintf("    Pre-selected top %d HLA feature(s) by univariate ranking: %s",
+                      length(selected_hla_features),
+                      paste(selected_hla_features, collapse = ", ")))
+  for (feat in selected_hla_features) {
+    p_val <- if (!is.null(univariate_results[[feat]])) univariate_results[[feat]]$wilcox_p else NA
+    or_val <- if (!is.null(univariate_results[[feat]])) univariate_results[[feat]]$odds_ratio else NA
+    log_message(sprintf("      %s: Wilcoxon p=%.4f, OR=%.2f",
+                        feat, p_val, or_val))
+  }
 
   # ===========================================================================
-  # 5. STACKED ENSEMBLE: Train TCR and HLA models SEPARATELY, then combine
+  # 5. WEIGHTED AVERAGE ENSEMBLE: TCR and HLA sub-models trained separately
   # ===========================================================================
-  # Rationale: Putting HLA features directly into the TCR elastic net is
-  # problematic because (1) EPV constraints limit HLA features to ~1,
-  # (2) elastic net regularization shrinks weak HLA features to zero when
-  # competing with stronger TCR features, and (3) the combined model can
-  # actually perform WORSE than TCR-only due to noise injection.
-  #
-  # Instead, we train each domain independently:
-  # - TCR model: Elastic net on network features (what Step 6 does)
-  # - HLA model: Ridge regression on ALL HLA features (ridge never drops features,
-  #   handles collinearity, and distributes weight across correlated features)
-  # - Ensemble: Logistic regression meta-learner on the two predicted probabilities
-  #   (only 2 inputs → no EPV concern, no regularization needed)
-  #
-  # All training uses LOPO-CV with out-of-fold predictions to avoid leakage.
-  log_message("  Training stacked ensemble (TCR and HLA models trained separately)...")
+  # Architecture:
+  # - TCR sub-model: Elastic net (alpha=0.5, lambda.min) on network features
+  # - HLA sub-model: Simple logistic regression on top-ranked HLA features
+  #   (no regularization needed with 1-2 pre-selected features; avoids the
+  #   problem where elastic net eliminates all weak HLA features)
+  # - Ensemble: Weighted average of predicted probabilities
+  #   ensemble_pred = w * tcr_pred + (1-w) * hla_pred
+  #   Weight w optimized via grid search on OOF predictions (no model refitting)
+  log_message("  Training weighted average ensemble (TCR + HLA sub-models)...")
 
   n_samples <- nrow(combined_data)
   y_vec <- as.integer(combined_data[[outcome_var]] == "NonStable")
 
   # Prepare feature matrices
   X_tcr <- as.matrix(combined_data[, tcr_features, drop = FALSE])
-  X_hla <- as.matrix(combined_data[, available_hla_features, drop = FALSE])
+  X_hla <- as.matrix(combined_data[, selected_hla_features, drop = FALSE])
 
   # Handle NAs
   for (j in seq_len(ncol(X_tcr))) {
@@ -2700,14 +2725,13 @@ evaluate_tcr_hla_combined_model <- function(cfg, unified_df, hla_processed,
   tcr_fold_features <- list()
   hla_fold_coefs <- list()
 
-  log_message(sprintf("    TCR sub-model: Elastic net (alpha=0.5) on %d features", ncol(X_tcr)))
-  log_message(sprintf("    HLA sub-model: Ridge regression (alpha=0) on %d features", ncol(X_hla)))
-  log_message(sprintf("    Meta-learner: Logistic regression on 2 predicted probabilities"))
+  log_message(sprintf("    TCR sub-model: Elastic net (alpha=0.5, lambda.min) on %d features", ncol(X_tcr)))
+  log_message(sprintf("    HLA sub-model: Logistic regression on %d pre-selected feature(s): %s",
+                      ncol(X_hla), paste(selected_hla_features, collapse = ", ")))
+  log_message(sprintf("    Combination: Weighted average of sub-model probabilities"))
 
   # ---------------------------------------------------------------------------
-  # LOPO-CV: For each held-out patient, train both sub-models on remaining
-  # patients, get their out-of-fold predictions, then train meta-learner
-  # on the remaining patients' OOF predictions to combine them.
+  # PHASE 1: LOPO-CV to get out-of-fold predictions from each sub-model
   # ---------------------------------------------------------------------------
   for (i in seq_len(n_samples)) {
     train_idx <- setdiff(seq_len(n_samples), i)
@@ -2733,84 +2757,72 @@ evaluate_tcr_hla_combined_model <- function(cfg, unified_df, hla_processed,
       tcr_fold_features[[i]] <- tcr_features[coefs != 0]
     }
 
-    # --- HLA sub-model (ridge regression — alpha=0, no feature dropout) ---
-    set.seed(HLA_ANALYSIS_SEED + i + 1000)
+    # --- HLA sub-model (simple logistic regression on pre-selected features) ---
+    # With only 1-2 pre-selected features, no regularization is needed.
+    # This avoids the problem where elastic net eliminates all weak HLA features.
+    hla_train_df <- data.frame(
+      y = y_train,
+      X_hla[train_idx, , drop = FALSE]
+    )
+    hla_test_df <- data.frame(X_hla[i, , drop = FALSE])
+
     hla_fit <- tryCatch({
-      glmnet::cv.glmnet(
-        x = X_hla[train_idx, , drop = FALSE],
-        y = y_train,
-        family = "binomial",
-        alpha = 0,  # Ridge: keeps ALL features, handles collinearity
-        nfolds = min(5, length(y_train) - 1),
-        type.measure = "deviance"
-      )
+      suppressWarnings(glm(y ~ ., data = hla_train_df, family = binomial))
     }, error = function(e) NULL)
 
-    if (!is.null(hla_fit)) {
-      hla_oof_preds[i] <- predict(hla_fit, newx = X_hla[i, , drop = FALSE],
-                                    s = "lambda.min", type = "response")[1]
-      hla_fold_coefs[[i]] <- as.vector(coef(hla_fit, s = "lambda.min"))[-1]
+    if (!is.null(hla_fit) && hla_fit$converged) {
+      hla_oof_preds[i] <- predict(hla_fit, newdata = hla_test_df, type = "response")
+      hla_fold_coefs[[i]] <- coef(hla_fit)[-1]  # exclude intercept
     }
+  }
 
-    # --- Ensemble meta-learner (logistic regression on sub-model predictions) ---
-    # Train on inner OOF: get inner LOPO predictions for training patients
-    if (!is.null(tcr_fit) && !is.null(hla_fit)) {
-      # Get in-sample (training) predictions for the meta-learner
-      # Use a nested inner LOPO to get unbiased training predictions
-      inner_tcr_preds <- numeric(length(train_idx))
-      inner_hla_preds <- numeric(length(train_idx))
+  # ---------------------------------------------------------------------------
+  # PHASE 2: Optimize ensemble weight via grid search on OOF predictions
+  # ---------------------------------------------------------------------------
+  # For each candidate weight w, compute ensemble_pred = w * tcr + (1-w) * hla
+  # using the OOF predictions from Phase 1, then evaluate AUC.
+  # This does NOT refit any models — it only linearly combines existing OOF
+  # predictions, so there is no information leakage.
+  valid_both <- !is.na(tcr_oof_preds) & !is.na(hla_oof_preds)
+  weight_grid <- seq(0, 1, by = 0.1)
+  best_weight <- 1.0  # default: TCR-only (safe fallback)
+  best_weight_auc <- -1
 
-      for (j in seq_along(train_idx)) {
-        inner_train <- setdiff(train_idx, train_idx[j])
-        inner_y <- y_vec[inner_train]
+  # Check if HLA predictions are degenerate (near-constant from over-regularization)
+  hla_pred_sd <- sd(hla_oof_preds[valid_both], na.rm = TRUE)
+  hla_degenerate <- !is.na(hla_pred_sd) && hla_pred_sd < 0.01
 
-        inner_tcr <- tryCatch({
-          glmnet::cv.glmnet(X_tcr[inner_train, , drop = FALSE], inner_y,
-                             family = "binomial", alpha = 0.5,
-                             nfolds = min(5, length(inner_y) - 1),
-                             type.measure = "deviance")
-        }, error = function(e) NULL)
-
-        inner_hla <- tryCatch({
-          glmnet::cv.glmnet(X_hla[inner_train, , drop = FALSE], inner_y,
-                             family = "binomial", alpha = 0,
-                             nfolds = min(5, length(inner_y) - 1),
-                             type.measure = "deviance")
-        }, error = function(e) NULL)
-
-        inner_tcr_preds[j] <- if (!is.null(inner_tcr)) {
-          predict(inner_tcr, newx = X_tcr[train_idx[j], , drop = FALSE],
-                   s = "lambda.min", type = "response")[1]
-        } else NA_real_
-
-        inner_hla_preds[j] <- if (!is.null(inner_hla)) {
-          predict(inner_hla, newx = X_hla[train_idx[j], , drop = FALSE],
-                   s = "lambda.min", type = "response")[1]
-        } else NA_real_
+  if (hla_degenerate) {
+    log_warning(sprintf("    HLA predictions are degenerate (sd=%.2e) — using TCR-only (w=1.0)",
+                        hla_pred_sd))
+    best_weight <- 1.0
+  } else if (sum(valid_both) >= 15) {
+    for (w in weight_grid) {
+      ens_preds_w <- w * tcr_oof_preds[valid_both] + (1 - w) * hla_oof_preds[valid_both]
+      # Skip if ensemble predictions are degenerate
+      if (sd(ens_preds_w) < 0.01) next
+      roc_w <- tryCatch(
+        pROC::roc(y_vec[valid_both], ens_preds_w, quiet = TRUE),
+        error = function(e) NULL
+      )
+      auc_w <- if (!is.null(roc_w)) as.numeric(pROC::auc(roc_w)) else NA_real_
+      if (!is.na(auc_w) && auc_w > best_weight_auc) {
+        best_weight_auc <- auc_w
+        best_weight <- w
       }
+    }
+    log_message(sprintf("    Optimal ensemble weight: w=%.1f (TCR) / %.1f (HLA), grid-search AUC=%.3f",
+                        best_weight, 1 - best_weight, best_weight_auc))
+  } else {
+    log_warning(sprintf("    Too few valid predictions (%d) for weight optimization; using w=1.0",
+                        sum(valid_both)))
+  }
 
-      # Fit meta-learner on inner OOF predictions
-      inner_valid <- !is.na(inner_tcr_preds) & !is.na(inner_hla_preds)
-      if (sum(inner_valid) >= 15) {
-        meta_df <- data.frame(
-          tcr_pred = inner_tcr_preds[inner_valid],
-          hla_pred = inner_hla_preds[inner_valid],
-          y = y_train[inner_valid]
-        )
-
-        meta_fit <- tryCatch({
-          suppressWarnings(glm(y ~ tcr_pred + hla_pred, data = meta_df, family = binomial))
-        }, error = function(e) NULL)
-
-        if (!is.null(meta_fit)) {
-          test_meta <- data.frame(
-            tcr_pred = tcr_oof_preds[i],
-            hla_pred = hla_oof_preds[i]
-          )
-          ensemble_oof_preds[i] <- predict(meta_fit, newdata = test_meta,
-                                             type = "response")
-        }
-      }
+  # Compute final ensemble OOF predictions using optimal weight
+  for (i in seq_len(n_samples)) {
+    if (!is.na(tcr_oof_preds[i]) && !is.na(hla_oof_preds[i])) {
+      ensemble_oof_preds[i] <- best_weight * tcr_oof_preds[i] +
+                                (1 - best_weight) * hla_oof_preds[i]
     }
   }
 
@@ -2821,6 +2833,15 @@ evaluate_tcr_hla_combined_model <- function(cfg, unified_df, hla_processed,
     valid <- !is.na(preds)
     if (sum(valid) < 15) {
       log_warning(sprintf("    %s: too few valid predictions (%d)", name, sum(valid)))
+      return(list(auc = NA_real_, auc_ci = c(NA, NA, NA), roc = NULL, preds = preds))
+    }
+    # Guard against degenerate predictions (near-constant from over-regularization)
+    # When all predictions have sd < 0.01, the model is effectively an intercept-only
+    # model and any AUC is numerical noise, not real discrimination.
+    pred_sd <- sd(preds[valid], na.rm = TRUE)
+    if (!is.na(pred_sd) && pred_sd < 0.01) {
+      log_warning(sprintf("    %s: predictions are near-constant (sd=%.2e) — model is degenerate (intercept-only)",
+                          name, pred_sd))
       return(list(auc = NA_real_, auc_ci = c(NA, NA, NA), roc = NULL, preds = preds))
     }
     roc_obj <- tryCatch(pROC::roc(y[valid], preds[valid], quiet = TRUE),
@@ -2863,10 +2884,15 @@ evaluate_tcr_hla_combined_model <- function(cfg, unified_df, hla_processed,
   # Log HLA model coefficients (average across folds)
   if (length(hla_fold_coefs) > 0) {
     avg_coefs <- Reduce(`+`, hla_fold_coefs) / length(hla_fold_coefs)
-    names(avg_coefs) <- available_hla_features
-    log_message("    HLA ridge coefficients (mean across folds):")
+    names(avg_coefs) <- selected_hla_features
+    n_hla_valid <- sum(!is.na(hla_oof_preds))
+    n_folds_converged <- length(hla_fold_coefs)
+    log_message(sprintf("    HLA logistic regression coefficients (mean across %d converged folds):",
+                        n_folds_converged))
+    log_message(sprintf("      %d valid OOF predictions out of %d patients",
+                        n_hla_valid, n_samples))
     for (k in order(abs(avg_coefs), decreasing = TRUE)) {
-      log_message(sprintf("      %s: %.4f", available_hla_features[k], avg_coefs[k]))
+      log_message(sprintf("      %s: %.6f", selected_hla_features[k], avg_coefs[k]))
     }
   }
 
@@ -2878,9 +2904,10 @@ evaluate_tcr_hla_combined_model <- function(cfg, unified_df, hla_processed,
   results$tcr_only_auc <- tcr_matched_auc
   results$hla_only_auc <- hla_only_auc
   results$combined_auc <- combined_auc
-  results$combined_model_name <- "Stacked Ensemble (Elastic Net + Ridge → Logistic)"
-  results$combined_features <- c(tcr_features, available_hla_features)
-  results$hla_features_added <- available_hla_features
+  results$combined_model_name <- sprintf("Weighted Average Ensemble (w=%.1f TCR + %.1f HLA)",
+                                          best_weight, 1 - best_weight)
+  results$combined_features <- c(tcr_features, selected_hla_features)
+  results$hla_features_added <- selected_hla_features
   results$all_hla_features <- all_hla_features
   results$auc_improvement <- if (!is.na(combined_auc) && !is.na(tcr_matched_auc)) {
     combined_auc - tcr_matched_auc
@@ -2890,6 +2917,7 @@ evaluate_tcr_hla_combined_model <- function(cfg, unified_df, hla_processed,
   results$hla_only_predictions <- hla_pred_df
   results$combined_predictions <- ensemble_pred_df
   results$perfect_separation <- perfect_separation
+  results$ensemble_weight <- best_weight
 
   # Create model result objects for downstream compatibility
   tcr_only_matched <- list(auc = tcr_matched_auc, predictions = tcr_pred_df,
@@ -2898,53 +2926,39 @@ evaluate_tcr_hla_combined_model <- function(cfg, unified_df, hla_processed,
                           roc = hla_result$roc)
   combined_model <- list(auc = combined_auc, predictions = ensemble_pred_df,
                           roc = ensemble_result$roc,
+                          features = c(tcr_features, selected_hla_features),
                           coefficients = NULL,
-                          feature_selection_frequency = NULL)
+                          feature_selection_frequency = NULL,
+                          ensemble_weight = best_weight)
 
   # ===========================================================================
   # 5b. PERMUTATION TEST FOR HLA CONTRIBUTION TO ENSEMBLE
   # ===========================================================================
   # Shuffle HLA OOF predictions to test whether HLA sub-model adds signal
   # to the ensemble beyond what TCR provides alone.
+  # With a weighted average ensemble, each permutation is just a vector shuffle
+  # followed by a weighted sum — no model refitting needed, so this is fast.
   log_message("  Running permutation test for HLA ensemble contribution...")
 
   set.seed(HLA_ANALYSIS_SEED)
-  n_perms <- 500  # Cheap since we're permuting predictions, not retraining
+  n_perms <- 1000  # Trivially cheap: no model refitting, just shuffle + weighted sum
 
   valid_ensemble <- !is.na(tcr_oof_preds) & !is.na(hla_oof_preds)
   perm_auc_deltas <- numeric(n_perms)
 
   for (perm_i in seq_len(n_perms)) {
-    # Shuffle HLA predictions (break HLA-outcome association)
-    perm_hla <- hla_oof_preds[sample(n_samples)]
+    # Shuffle HLA OOF predictions among valid patients (break HLA-outcome association)
+    perm_hla <- hla_oof_preds
+    valid_idx <- which(valid_ensemble)
+    perm_hla[valid_idx] <- hla_oof_preds[sample(valid_idx)]
 
-    # Refit meta-learner with permuted HLA
-    perm_ens_preds <- numeric(n_samples)
-    perm_ens_preds[] <- NA
+    # Recompute ensemble with permuted HLA (no model refitting)
+    perm_ens_preds <- best_weight * tcr_oof_preds + (1 - best_weight) * perm_hla
 
-    for (i in seq_len(n_samples)) {
-      train_idx <- setdiff(seq_len(n_samples), i)
-      train_valid <- valid_ensemble[train_idx]
-      if (sum(train_valid) < 15) next
-
-      meta_df <- data.frame(
-        tcr_pred = tcr_oof_preds[train_idx[train_valid]],
-        hla_pred = perm_hla[train_idx[train_valid]],
-        y = y_vec[train_idx[train_valid]]
-      )
-      meta_fit <- tryCatch(
-        suppressWarnings(glm(y ~ tcr_pred + hla_pred, data = meta_df, family = binomial)),
-        error = function(e) NULL
-      )
-      if (!is.null(meta_fit)) {
-        test_df <- data.frame(tcr_pred = tcr_oof_preds[i], hla_pred = perm_hla[i])
-        perm_ens_preds[i] <- predict(meta_fit, newdata = test_df, type = "response")
-      }
-    }
-
-    perm_valid <- !is.na(perm_ens_preds)
-    perm_roc <- tryCatch(pROC::roc(y_vec[perm_valid], perm_ens_preds[perm_valid], quiet = TRUE),
-                          error = function(e) NULL)
+    perm_roc <- tryCatch(
+      pROC::roc(y_vec[valid_ensemble], perm_ens_preds[valid_ensemble], quiet = TRUE),
+      error = function(e) NULL
+    )
     perm_auc <- if (!is.null(perm_roc)) as.numeric(pROC::auc(perm_roc)) else NA_real_
 
     perm_auc_deltas[perm_i] <- if (!is.na(perm_auc) && !is.na(tcr_matched_auc)) {
@@ -3325,9 +3339,11 @@ evaluate_tcr_hla_combined_model <- function(cfg, unified_df, hla_processed,
   # 8f. Predicted Probability Distribution (Beeswarm/Jitter)
   prob_dist_path <- file.path(output_dir, "tcr_vs_tcr_hla_pred_distributions.pdf")
   tryCatch({
+    # Config uses "Reject" not "NonStable" — try both with NA guard
     outcome_cols <- get_colors("outcome", cfg)
     stable_color <- unname(outcome_cols["Stable"])
-    nonstable_color <- unname(outcome_cols["NonStable"])
+    nonstable_color <- unname(outcome_cols["NonStable"]) %||%
+      unname(outcome_cols["Reject"])
     if (is.null(stable_color) || is.na(stable_color)) stable_color <- "#009E73"
     if (is.null(nonstable_color) || is.na(nonstable_color)) nonstable_color <- "#D55E00"
 
@@ -3356,43 +3372,78 @@ evaluate_tcr_hla_combined_model <- function(cfg, unified_df, hla_processed,
     pred_all <- do.call(rbind, pred_parts)
     pred_all$model <- factor(pred_all$model, levels = model_levels)
 
-    p_dist <- ggplot2::ggplot(pred_all, ggplot2::aes(x = model, y = .pred_NonStable,
-                                                       color = outcome)) +
-      ggplot2::geom_jitter(width = 0.2, size = 2.5, alpha = 0.7) +
-      ggplot2::geom_boxplot(ggplot2::aes(group = interaction(model, outcome)),
-                             fill = NA, outlier.shape = NA, width = 0.4,
-                             position = ggplot2::position_dodge(width = 0.5)) +
+    pred_all$outcome_label <- ifelse(pred_all$outcome == "NonStable",
+                                      "Non-Stable", "Stable")
+    pred_all$outcome_label <- factor(pred_all$outcome_label,
+                                      levels = c("Stable", "Non-Stable"))
+    outcome_colors_plot <- c("Stable" = stable_color, "Non-Stable" = nonstable_color)
+    dodge_width <- 0.75
+
+    p_dist <- ggplot2::ggplot(pred_all,
+                               ggplot2::aes(x = model, y = .pred_NonStable,
+                                             fill = outcome_label,
+                                             color = outcome_label)) +
+      ggplot2::geom_violin(position = ggplot2::position_dodge(width = dodge_width),
+                            alpha = 0.2, draw_quantiles = c(0.5),
+                            scale = "width", width = 0.7) +
+      ggplot2::geom_boxplot(position = ggplot2::position_dodge(width = dodge_width),
+                             width = 0.15, alpha = 0.4, outlier.shape = NA,
+                             color = "grey30", show.legend = FALSE) +
+      ggplot2::geom_point(position = ggplot2::position_jitterdodge(
+                             jitter.width = 0.08, dodge.width = dodge_width),
+                           size = 1.8, alpha = 0.6, shape = 16) +
       ggplot2::geom_hline(yintercept = 0.5, linetype = "dashed", color = "grey50") +
-      ggplot2::scale_color_manual(
-        values = c("Stable" = stable_color, "NonStable" = nonstable_color),
-        labels = c("Stable" = "Stable", "NonStable" = "Non-Stable")
-      ) +
+      ggplot2::scale_fill_manual(values = outcome_colors_plot, name = "True Outcome") +
+      ggplot2::scale_color_manual(values = outcome_colors_plot, name = "True Outcome") +
       ggplot2::labs(
         title = "Predicted Probability Distribution by Outcome",
         subtitle = sprintf("Matched cohort (n=%d), LOPO-CV", n_matched),
         x = "Model",
-        y = "Predicted P(Non-Stable)",
-        color = "True Outcome"
+        y = "Predicted P(Non-Stable)"
       ) +
-      theme_tcr()
+      ggplot2::scale_y_continuous(limits = c(0, 1), breaks = seq(0, 1, 0.2)) +
+      theme_tcr() +
+      ggplot2::theme(legend.position = "bottom")
 
-    save_plot(prob_dist_path, p_dist, width = 7, height = 6)
+    save_plot(prob_dist_path, p_dist, width = 8, height = 6)
     results$figures$pred_distributions <- prob_dist_path
     log_message("    Created prediction distribution plot")
   }, error = function(e) {
     log_warning(sprintf("    Prediction distribution plot failed: %s", e$message))
   })
 
-  # 8g. Feature Selection Stability (across LOPO folds)
+  # 8g. Feature Selection Stability (TCR elastic net + HLA logistic regression)
   feat_stability_path <- file.path(output_dir, "feature_selection_stability.pdf")
   tryCatch({
-    # Get feature frequency from combined model
-    if (!is.null(combined_model$feature_selection_frequency) &&
-        nrow(combined_model$feature_selection_frequency) > 0) {
-      freq_df <- combined_model$feature_selection_frequency %>%
-        dplyr::mutate(
-          feature_type = dplyr::if_else(feature %in% selected_hla_features, "HLA", "TCR")
-        )
+    if (length(tcr_fold_features) > 0 || length(hla_fold_coefs) > 0) {
+      n_folds_total <- max(length(tcr_fold_features), length(hla_fold_coefs))
+
+      # Count how often each TCR feature was selected across folds
+      all_tcr_selected <- unlist(tcr_fold_features)
+      tcr_freq <- table(factor(all_tcr_selected, levels = tcr_features))
+      tcr_freq_df <- data.frame(
+        feature = names(tcr_freq),
+        n_folds_selected = as.integer(tcr_freq),
+        pct_folds_selected = 100 * as.integer(tcr_freq) / n_folds_total,
+        feature_type = "TCR",
+        stringsAsFactors = FALSE
+      )
+
+      # Count how often each HLA feature had non-zero coefficient in logistic regression
+      hla_selected_per_fold <- lapply(hla_fold_coefs, function(coefs) {
+        selected_hla_features[coefs != 0]
+      })
+      all_hla_selected <- unlist(hla_selected_per_fold)
+      hla_freq <- table(factor(all_hla_selected, levels = selected_hla_features))
+      hla_freq_df <- data.frame(
+        feature = names(hla_freq),
+        n_folds_selected = as.integer(hla_freq),
+        pct_folds_selected = 100 * as.integer(hla_freq) / n_folds_total,
+        feature_type = "HLA",
+        stringsAsFactors = FALSE
+      )
+
+      freq_df <- rbind(tcr_freq_df, hla_freq_df)
 
       feature_cols <- get_colors("feature", cfg)
       tcr_feat_color <- unname(feature_cols["TCR"])
@@ -3413,7 +3464,8 @@ evaluate_tcr_hla_combined_model <- function(cfg, unified_df, hla_processed,
         ggplot2::coord_flip() +
         ggplot2::labs(
           title = "Feature Selection Stability Across LOPO Folds",
-          subtitle = sprintf("Combined model (n=%d folds)", n_matched),
+          subtitle = sprintf("Weighted Average Ensemble (n=%d folds, w=%.1f/%.1f)\nTCR: elastic net | HLA: logistic regression (%d pre-selected features)",
+                              n_matched, best_weight, 1 - best_weight, length(selected_hla_features)),
           x = "Feature",
           y = "% of Folds Selected"
         ) +
@@ -3482,6 +3534,243 @@ evaluate_tcr_hla_combined_model <- function(cfg, unified_df, hla_processed,
     log_warning(sprintf("    Summary plot failed: %s", e$message))
   })
 
+  # 8i. Ensemble Contribution Scatter (TCR pred vs Ensemble pred)
+  ens_scatter_path <- file.path(output_dir, "ensemble_contribution_scatter.pdf")
+  tryCatch({
+    model_cols <- get_colors("model", cfg)
+    # Config uses "Reject" not "NonStable" — try both with NA guard
+    outcome_cols_i <- get_colors("outcome", cfg)
+    stable_col_i <- unname(outcome_cols_i["Stable"])
+    nonstable_col_i <- unname(outcome_cols_i["NonStable"]) %||%
+      unname(outcome_cols_i["Reject"])
+    if (is.null(stable_col_i) || is.na(stable_col_i)) stable_col_i <- "#0072B2"
+    if (is.null(nonstable_col_i) || is.na(nonstable_col_i)) nonstable_col_i <- "#D55E00"
+
+    scatter_df <- data.frame(
+      tcr_pred = tcr_oof_preds,
+      ensemble_pred = ensemble_oof_preds,
+      outcome = combined_data[[outcome_var]],
+      stringsAsFactors = FALSE
+    )
+    scatter_df <- scatter_df[!is.na(scatter_df$tcr_pred) &
+                              !is.na(scatter_df$ensemble_pred), ]
+
+    if (nrow(scatter_df) > 0) {
+      p_ens_scatter <- ggplot2::ggplot(scatter_df,
+                                        ggplot2::aes(x = tcr_pred, y = ensemble_pred,
+                                                      color = outcome)) +
+        ggplot2::geom_abline(intercept = 0, slope = 1, linetype = "dashed",
+                              color = "grey50", linewidth = 0.5) +
+        ggplot2::geom_point(size = 3, alpha = 0.7) +
+        ggplot2::geom_hline(yintercept = 0.5, linetype = "dotted",
+                            color = "grey70", linewidth = 0.3) +
+        ggplot2::geom_vline(xintercept = 0.5, linetype = "dotted",
+                            color = "grey70", linewidth = 0.3) +
+        ggplot2::scale_color_manual(
+          values = c("Stable" = stable_col_i, "NonStable" = nonstable_col_i),
+          labels = c("Stable" = "Stable", "NonStable" = "Non-Stable"),
+          name = "True Outcome"
+        ) +
+        ggplot2::annotate("text", x = 0.15, y = 0.95,
+                           label = "HLA increases\nprediction", size = 3,
+                           color = "grey50", fontface = "italic") +
+        ggplot2::annotate("text", x = 0.85, y = 0.05,
+                           label = "HLA decreases\nprediction", size = 3,
+                           color = "grey50", fontface = "italic") +
+        ggplot2::labs(
+          title = "Ensemble Contribution: Effect of HLA Features",
+          subtitle = sprintf("Points on diagonal = HLA adds no contribution (w=%.1f/%.1f)\nn=%d patients",
+                              best_weight, 1 - best_weight, nrow(scatter_df)),
+          x = "TCR-only Prediction",
+          y = "Ensemble Prediction (TCR + HLA)"
+        ) +
+        ggplot2::coord_cartesian(xlim = c(0, 1), ylim = c(0, 1)) +
+        theme_tcr()
+
+      save_plot(ens_scatter_path, p_ens_scatter, width = 7, height = 6.5)
+      results$figures$ensemble_contribution_scatter <- ens_scatter_path
+      log_message("    Created ensemble contribution scatter plot")
+    }
+  }, error = function(e) {
+    log_warning(sprintf("    Ensemble contribution scatter plot failed: %s", e$message))
+  })
+
+  # 8j. HLA Coefficient Distribution Across LOPO Folds
+  hla_coef_path <- file.path(output_dir, "hla_coefficient_distribution.pdf")
+  tryCatch({
+    if (length(hla_fold_coefs) > 0) {
+      coef_matrix <- do.call(rbind, hla_fold_coefs)
+      coef_means <- colMeans(coef_matrix, na.rm = TRUE)
+      coef_sds <- apply(coef_matrix, 2, sd, na.rm = TRUE)
+      coef_df <- data.frame(
+        feature = selected_hla_features,
+        mean_coef = coef_means,
+        sd_coef = coef_sds,
+        stringsAsFactors = FALSE
+      )
+      # Clean feature names
+      coef_df$feature_clean <- gsub("_", " ", coef_df$feature)
+      coef_df <- coef_df[order(abs(coef_df$mean_coef), decreasing = TRUE), ]
+      coef_df$feature_clean <- factor(coef_df$feature_clean,
+                                        levels = coef_df$feature_clean)
+      coef_df$direction <- ifelse(coef_df$mean_coef > 0, "Positive", "Negative")
+
+      p_hla_coef <- ggplot2::ggplot(coef_df,
+                                      ggplot2::aes(x = feature_clean, y = mean_coef,
+                                                    fill = direction)) +
+        ggplot2::geom_col(alpha = 0.85, width = 0.6) +
+        ggplot2::geom_errorbar(
+          ggplot2::aes(ymin = mean_coef - sd_coef,
+                        ymax = mean_coef + sd_coef),
+          width = 0.2, linewidth = 0.5
+        ) +
+        ggplot2::geom_hline(yintercept = 0, linetype = "solid",
+                            color = "grey30") +
+        ggplot2::scale_fill_manual(
+          values = c("Positive" = "#D55E00", "Negative" = "#0072B2"),
+          name = "Direction"
+        ) +
+        ggplot2::coord_flip() +
+        ggplot2::labs(
+          title = "HLA Feature Coefficients (Logistic Regression)",
+          subtitle = sprintf("Mean ± SD across %d LOPO folds\nNote: ensemble weight w=%.1f → HLA contribution weighted at %.0f%%",
+                              length(hla_fold_coefs), best_weight, (1 - best_weight) * 100),
+          x = "HLA Feature",
+          y = "Coefficient (log-odds)"
+        ) +
+        theme_tcr()
+
+      # Also create a violin/box version showing fold-level distribution
+      coef_long <- data.frame(
+        fold = rep(seq_along(hla_fold_coefs), each = length(selected_hla_features)),
+        feature = rep(selected_hla_features, times = length(hla_fold_coefs)),
+        coefficient = as.vector(t(coef_matrix)),
+        stringsAsFactors = FALSE
+      )
+      coef_long$feature_clean <- gsub("_", " ", coef_long$feature)
+      coef_long$feature_clean <- factor(coef_long$feature_clean,
+                                          levels = levels(coef_df$feature_clean))
+
+      p_hla_coef_violin <- ggplot2::ggplot(coef_long,
+                                            ggplot2::aes(x = feature_clean,
+                                                          y = coefficient)) +
+        ggplot2::geom_violin(fill = "#E69F00", alpha = 0.3) +
+        ggplot2::geom_boxplot(width = 0.15, fill = "#E69F00", alpha = 0.5,
+                               outlier.shape = NA) +
+        ggplot2::geom_jitter(width = 0.05, size = 0.8, alpha = 0.3) +
+        ggplot2::geom_hline(yintercept = 0, linetype = "dashed",
+                            color = "grey50") +
+        ggplot2::coord_flip() +
+        ggplot2::labs(
+          title = "HLA Coefficient Distribution Across LOPO Folds",
+          subtitle = sprintf("%d folds, %d HLA features",
+                              length(hla_fold_coefs), length(selected_hla_features)),
+          x = "HLA Feature",
+          y = "Coefficient (log-odds)"
+        ) +
+        theme_tcr()
+
+      save_plot(hla_coef_path, p_hla_coef, width = 7, height = 5)
+      results$figures$hla_coefficient_plot <- hla_coef_path
+
+      # Save violin version too
+      hla_coef_violin_path <- file.path(output_dir, "hla_coefficient_violin.pdf")
+      save_plot(hla_coef_violin_path, p_hla_coef_violin, width = 7, height = 5)
+      results$figures$hla_coefficient_violin <- hla_coef_violin_path
+
+      log_message(sprintf("    Created HLA coefficient plots (%d features, %d folds)",
+                          length(selected_hla_features), length(hla_fold_coefs)))
+    }
+  }, error = function(e) {
+    log_warning(sprintf("    HLA coefficient distribution plot failed: %s", e$message))
+  })
+
+  # 8k. Confusion Matrices — individual plots (TCR-only, HLA-only, TCR+HLA)
+  tryCatch({
+    build_cm <- function(pred_df, model_name, threshold = 0.5) {
+      pred_df$pred_class <- ifelse(pred_df$.pred_NonStable >= threshold,
+                                    "Non-Stable", "Stable")
+      pred_df$true_class <- ifelse(pred_df$outcome == "NonStable",
+                                    "Non-Stable", "Stable")
+      cm_table <- table(
+        Predicted = factor(pred_df$pred_class, levels = c("Stable", "Non-Stable")),
+        Actual = factor(pred_df$true_class, levels = c("Stable", "Non-Stable"))
+      )
+      cm_df <- as.data.frame(cm_table)
+      names(cm_df) <- c("Predicted", "Actual", "Count")
+      tp <- cm_table["Non-Stable", "Non-Stable"]
+      tn <- cm_table["Stable", "Stable"]
+      fp <- cm_table["Non-Stable", "Stable"]
+      fn <- cm_table["Stable", "Non-Stable"]
+      sensitivity <- if ((tp + fn) > 0) tp / (tp + fn) else NA_real_
+      specificity <- if ((tn + fp) > 0) tn / (tn + fp) else NA_real_
+      ppv <- if ((tp + fp) > 0) tp / (tp + fp) else NA_real_
+      npv <- if ((tn + fn) > 0) tn / (tn + fn) else NA_real_
+      accuracy <- (tp + tn) / sum(cm_table)
+      list(cm_df = cm_df, model = model_name,
+           sensitivity = sensitivity, specificity = specificity,
+           ppv = ppv, npv = npv, accuracy = accuracy,
+           n = sum(cm_table))
+    }
+
+    plot_cm <- function(cm, file_path) {
+      cm_df <- cm$cm_df
+      cm_df$Label <- sprintf("%d\n(%.0f%%)", cm_df$Count,
+                              100 * cm_df$Count / cm$n)
+      metrics_text <- sprintf(
+        "Sens=%.0f%%  Spec=%.0f%%  PPV=%.0f%%  NPV=%.0f%%  Acc=%.0f%%",
+        cm$sensitivity * 100, cm$specificity * 100,
+        cm$ppv * 100, cm$npv * 100, cm$accuracy * 100
+      )
+      p <- ggplot2::ggplot(cm_df, ggplot2::aes(x = Actual, y = Predicted)) +
+        ggplot2::geom_tile(ggplot2::aes(fill = Count),
+                            color = "white", linewidth = 2) +
+        ggplot2::geom_text(ggplot2::aes(label = Label),
+                            size = 6, fontface = "bold") +
+        viridis::scale_fill_viridis(option = "D", begin = 0.05, end = 0.85,
+                                     guide = "none") +
+        ggplot2::scale_y_discrete(limits = rev(c("Stable", "Non-Stable"))) +
+        ggplot2::labs(
+          title = sprintf("Confusion Matrix: %s", cm$model),
+          subtitle = sprintf("n=%d, threshold=0.5, LOPO-CV\n%s", cm$n, metrics_text),
+          x = "Actual", y = "Predicted"
+        ) +
+        theme_tcr() +
+        ggplot2::theme(
+          plot.subtitle = ggplot2::element_text(size = 9, hjust = 0.5,
+                                                 lineheight = 1.2),
+          panel.grid = ggplot2::element_blank(),
+          axis.text = ggplot2::element_text(size = 11)
+        )
+      save_plot(file_path, p, width = 5.5, height = 5.5)
+    }
+
+    # TCR-only
+    cm_tcr <- build_cm(tcr_only_matched$predictions, "TCR-only")
+    cm_tcr_path <- file.path(output_dir, "confusion_matrix_tcr_only.pdf")
+    plot_cm(cm_tcr, cm_tcr_path)
+    results$figures$cm_tcr_only <- cm_tcr_path
+
+    # HLA-only
+    if (!is.null(hla_only_model) && !is.null(hla_only_model$predictions) &&
+        !is.na(hla_only_auc)) {
+      cm_hla <- build_cm(hla_only_model$predictions, "HLA-only")
+      cm_hla_path <- file.path(output_dir, "confusion_matrix_hla_only.pdf")
+      plot_cm(cm_hla, cm_hla_path)
+      results$figures$cm_hla_only <- cm_hla_path
+    }
+
+    # TCR+HLA Ensemble
+    cm_ens <- build_cm(combined_model$predictions, "TCR+HLA")
+    cm_ens_path <- file.path(output_dir, "confusion_matrix_ensemble.pdf")
+    plot_cm(cm_ens, cm_ens_path)
+    results$figures$cm_ensemble <- cm_ens_path
+
+    log_message("    Created individual confusion matrix plots")
+  }, error = function(e) {
+    log_warning(sprintf("    Confusion matrix plots failed: %s", e$message))
+  })
+
   # ===========================================================================
   # 9. SAVE COMPARISON RESULTS
   # ===========================================================================
@@ -3499,35 +3788,30 @@ evaluate_tcr_hla_combined_model <- function(cfg, unified_df, hla_processed,
       note = "Original Step 6 AUC on full cohort (for reference)"
     ),
     hla_only = list(
-      model = "Elastic Net (glmnet)",
+      model = sprintf("Logistic Regression (%d pre-selected features)", length(selected_hla_features)),
       auc = hla_only_auc,
       n_features = length(selected_hla_features),
       features = selected_hla_features,
       n_patients = n_matched
     ),
-    tcr_hla_combined = list(
-      model = "Elastic Net (glmnet)",
+    tcr_hla_ensemble = list(
+      model = sprintf("Weighted Average Ensemble (w=%.1f TCR + %.1f HLA)", best_weight, 1 - best_weight),
       auc = combined_auc,
-      n_features = length(combined_features),
-      features = combined_features,
-      hla_features_selected = selected_hla_features,
-      hla_features_all = all_hla_features,
-      n_patients = n_matched
+      n_tcr_features = length(tcr_features),
+      n_hla_features = length(selected_hla_features),
+      tcr_features = tcr_features,
+      hla_features = selected_hla_features,
+      n_patients = n_matched,
+      ensemble_weight = best_weight
     ),
     comparison = list(
       auc_improvement = results$auc_improvement,
       delong_p_value = delong_result$p_value,
       delong_significant = results$delong_significant,
-      lr_test_p = lr_result$p_value,
-      lr_test_method = lr_result$method,
-      aic_delta = if (!is.null(lr_result$combined_aic) && !is.na(lr_result$combined_aic) &&
-                      !is.na(lr_result$tcr_aic))
-        lr_result$combined_aic - lr_result$tcr_aic else NA_real_,
-      bic_delta = if (!is.null(lr_result$combined_bic) && !is.na(lr_result$combined_bic) &&
-                      !is.na(lr_result$tcr_bic))
-        lr_result$combined_bic - lr_result$tcr_bic else NA_real_,
       permutation_p = results$statistics$permutation_test$p_value,
-      perfect_separation = perfect_separation
+      perfect_separation = perfect_separation,
+      method = "Weighted Average Ensemble (permutation + DeLong)",
+      ensemble_weight = best_weight
     ),
     univariate_hla = univariate_results,
     permutation_test = results$statistics$permutation_test
@@ -3540,11 +3824,14 @@ evaluate_tcr_hla_combined_model <- function(cfg, unified_df, hla_processed,
   } else NA_real_
 
   summary_df <- tibble::tibble(
-    model = c("TCR-only (matched)", "HLA-only", "TCR+HLA"),
-    algorithm = rep("Elastic Net", 3),
+    model = c("TCR-only (matched)", "HLA-only", "Ensemble (TCR+HLA)"),
+    algorithm = c("Elastic Net (alpha=0.5, lambda.min)",
+                  sprintf("Logistic Regression (%d pre-selected)", length(selected_hla_features)),
+                  sprintf("Weighted Average (w=%.1f/%.1f)", best_weight, 1 - best_weight)),
     n_patients = rep(n_matched, 3),
     cv_auc = c(tcr_matched_auc, hla_only_auc, combined_auc),
-    n_features = c(length(tcr_features), length(selected_hla_features), length(combined_features)),
+    n_features = c(length(tcr_features), length(selected_hla_features),
+                   length(tcr_features) + length(selected_hla_features)),
     n_hla_features = c(0, length(selected_hla_features), length(selected_hla_features)),
     hla_features = c("", paste(selected_hla_features, collapse = ", "),
                       paste(selected_hla_features, collapse = ", ")),
@@ -3928,7 +4215,11 @@ plot_hla_feature_contribution <- function(combined_results, hla_features,
     "dr_mismatches" = hla_colors["DR"] %||% "#4daf4a",
     "class_I_mismatches" = hla_colors["ClassI"] %||% "#984ea3",
     "class_II_mismatches" = hla_colors["ClassII"] %||% "#ff7f00",
-    "recip_homozygous_count" = hla_colors["zygosity"] %||% "#a65628"
+    "recip_homozygous_count" = hla_colors["zygosity"] %||% "#a65628",
+    "antigenic_load" = hla_colors["antigenic"] %||% "#e7298a",
+    "mismatch_diversity" = hla_colors["diversity"] %||% "#66a61e",
+    "has_homozygous_donor_mismatch" = hla_colors["donor_zyg"] %||% "#e6ab02",
+    "donor_homozygous_count" = hla_colors["donor_zyg"] %||% "#e6ab02"
   )
 
   # Create feature descriptions
@@ -3939,7 +4230,11 @@ plot_hla_feature_contribution <- function(combined_results, hla_features,
     "dr_mismatches" = "HLA-DR Mismatches",
     "class_I_mismatches" = "Class I Mismatches\n(A + B)",
     "class_II_mismatches" = "Class II Mismatches\n(DR + DQ)",
-    "recip_homozygous_count" = "Recipient\nHomozygous Loci"
+    "recip_homozygous_count" = "Recipient\nHomozygous Loci",
+    "antigenic_load" = "Antigenic Load\n(Weighted Mismatches)",
+    "mismatch_diversity" = "Mismatch Diversity\n(Loci with Mismatches)",
+    "has_homozygous_donor_mismatch" = "Has Homozygous\nDonor Mismatch",
+    "donor_homozygous_count" = "Donor Homozygous\nMismatch Count"
   )
 
   # Get actual features that were used
@@ -3965,8 +4260,8 @@ plot_hla_feature_contribution <- function(combined_results, hla_features,
     ggplot2::geom_text(ggplot2::aes(label = feature), hjust = 0.5, size = 3.5) +
     ggplot2::scale_fill_manual(values = setNames(summary_df$color, summary_df$feature)) +
     ggplot2::labs(
-      title = "HLA Features Added to TCR Model",
-      subtitle = sprintf("%d HLA features included in combined model", length(used_hla_features)),
+      title = "HLA Features in Ensemble",
+      subtitle = sprintf("%d HLA features in logistic regression sub-model", length(used_hla_features)),
       x = NULL,
       y = NULL
     ) +

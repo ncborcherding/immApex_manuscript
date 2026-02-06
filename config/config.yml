@@ -213,6 +213,7 @@ visualization:
     "LOIO-CV": "#009E73"            # Bluish green
     "Combined": "#2C3E50"           # Dark slate
     "HLA-Only": "#E69F00"           # Orange
+    "Delta-Only": "#56B4E9"         # Sky blue
 
   # Feature category colors (for feature importance plots)
   feature_colors:
@@ -221,6 +222,7 @@ visualization:
     Network: "#0072B2"      # Blue
     Clinical: "#009E73"     # Bluish green
     HLA: "#E69F00"          # Orange
+    Delta: "#56B4E9"        # Sky blue
     Interaction: "#CC79A7"  # Reddish purple
 
   # ==========================================================================
@@ -345,6 +347,26 @@ hla:
   # Feature extraction for modeling
   create_interaction_terms: TRUE
   create_dosage_categories: TRUE
+
+# ------------------------------------------------------------------------------
+# LONGITUDINAL DELTA ANALYSIS PARAMETERS
+# ------------------------------------------------------------------------------
+longitudinal:
+  # Timepoints for delta computation
+  baseline_timepoint: 0         # Pre-transplant
+  followup_timepoint: 3         # 3 months post-transplant
+
+  # Tissues to analyze descriptively
+  descriptive_tissues: ["PBMC", "Kidney"]
+
+  # Tissue for ensemble modeling (must have paired data)
+  modeling_tissue: "PBMC"
+
+  # Run delta ensemble model
+  run_ensemble: TRUE
+
+  # Permutation test iterations
+  n_permutations: 1000
 
 # ------------------------------------------------------------------------------
 # SIZE NORMALIZATION
