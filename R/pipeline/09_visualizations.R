@@ -208,13 +208,24 @@ log_message("══════════════════════�
   })
 
   # 15. Network non-randomness visualizations
-  log_message("[15/15] Generating network non-randomness figures...")
+  log_message("[15/16] Generating network non-randomness figures...")
   nonrand_dir <- file.path(cfg$paths$viz_dir, "network_nonrandomness")
   dir.create(nonrand_dir, recursive = TRUE, showWarnings = FALSE)
   figures$network_nonrandomness <- tryCatch({
     generate_network_nonrandomness_figures(plot_df, cfg, nonrand_dir)
   }, error = function(e) {
     log_warning(sprintf("Network non-randomness figures failed: %s", e$message))
+    list()
+  })
+
+  # 16. Viral (EBV/CMV) analysis figures
+  log_message("[16/16] Generating viral (EBV/CMV) figures...")
+  viral_dir <- file.path(cfg$paths$viz_dir, "viral")
+  dir.create(viral_dir, recursive = TRUE, showWarnings = FALSE)
+  figures$viral <- tryCatch({
+    generate_viral_figures_single(plot_df, cfg, stat_results, viral_dir)
+  }, error = function(e) {
+    log_warning(sprintf("Viral figures failed: %s", e$message))
     list()
   })
 
@@ -5858,6 +5869,380 @@ generate_network_clinical_pca <- function(unified_df, cfg, output_dir = NULL,
   log_message(sprintf("  Generated %d PCA landscape figures", length(results$figures)))
 
   results
+}
+
+
+# ==============================================================================
+# 16. VIRAL (EBV/CMV) FIGURES
+# ==============================================================================
+
+#' Generate individual viral (EBV/CMV) analysis figures
+#'
+#' Creates figures exploring the relationship between VDJdb-annotated viral
+#' TCR fractions (EBV, CMV) and clinical outcomes, temporal dynamics,
+#' and network topology metrics. All plots saved as individual files.
+#'
+#' @param plot_df Prepared plotting dataframe
+#' @param cfg Configuration list
+#' @param stat_results Statistical results list (may contain viral threshold)
+#' @param output_dir Output directory for figures
+#' @return List of figure paths
+#' @export
+generate_viral_figures_single <- function(plot_df, cfg, stat_results = NULL, output_dir) {
+
+  set.seed(VISUALIZATION_SEED)
+
+  figures <- list()
+
+  # Check for viral fraction columns
+  viral_fraction_cols <- grep("viral_fraction$", colnames(plot_df), value = TRUE)
+
+  if (length(viral_fraction_cols) == 0) {
+    log_message("  No viral fraction data available - skipping viral figures")
+    return(figures)
+  }
+
+  # Get viral colors from config
+  viral_colors <- tryCatch({
+    vc <- cfg$visualization$viral_colors
+    if (!is.null(vc)) unlist(vc) else c(EBV = "#56B4E9", CMV = "#E69F00",
+                                         "Any Viral" = "#CC79A7", "Non-Viral" = "#999999")
+  }, error = function(e) {
+    c(EBV = "#56B4E9", CMV = "#E69F00", "Any Viral" = "#CC79A7", "Non-Viral" = "#999999")
+  })
+
+  # =========================================================================
+  # 1. Viral fraction by outcome — EBV
+  # =========================================================================
+  if ("EBV_viral_fraction" %in% colnames(plot_df)) {
+    tryCatch({
+      valid_data <- plot_df %>% dplyr::filter(!is.na(EBV_viral_fraction), !is.na(status_3mo))
+      if (nrow(valid_data) >= 20) {
+        kw_test <- kruskal.test(EBV_viral_fraction ~ status_3mo, valid_data)
+
+        reject_vals <- valid_data$EBV_viral_fraction[valid_data$status_3mo == "Reject"]
+        stable_vals <- valid_data$EBV_viral_fraction[valid_data$status_3mo == "Stable"]
+        d <- cohens_d(reject_vals, stable_vals)
+        d_interp <- interpret_cohens_d(d)
+
+        p <- ggplot2::ggplot(valid_data, ggplot2::aes(x = status_3mo, y = EBV_viral_fraction,
+                                                       fill = status_3mo)) +
+          ggplot2::geom_violin(alpha = 0.7, trim = FALSE) +
+          ggplot2::geom_boxplot(width = 0.15, fill = "white", outlier.shape = NA) +
+          ggplot2::geom_jitter(width = 0.15, alpha = 0.4, size = 1.5) +
+          ggplot2::scale_fill_manual(values = OUTCOME_COLORS) +
+          ggplot2::facet_wrap(~tissue) +
+          ggplot2::labs(
+            title = "EBV Viral TCR Fraction by Clinical Outcome",
+            subtitle = sprintf("KW p = %.4f | Cohen's d = %.2f (%s)", kw_test$p.value, d, d_interp),
+            x = "Clinical Outcome",
+            y = "EBV Viral Fraction"
+          ) +
+          theme_tcr() +
+          ggplot2::theme(legend.position = "none")
+
+        path <- file.path(output_dir, "viral_fraction_by_outcome_EBV.pdf")
+        save_plot(path, p, width = 12, height = 6)
+        figures$ebv_by_outcome <- path
+      }
+    }, error = function(e) {
+      log_warning(sprintf("EBV outcome plot failed: %s", e$message))
+    })
+  }
+
+  # =========================================================================
+  # 2. Viral fraction by outcome — CMV
+  # =========================================================================
+  if ("CMV_viral_fraction" %in% colnames(plot_df)) {
+    tryCatch({
+      valid_data <- plot_df %>% dplyr::filter(!is.na(CMV_viral_fraction), !is.na(status_3mo))
+      if (nrow(valid_data) >= 20) {
+        kw_test <- kruskal.test(CMV_viral_fraction ~ status_3mo, valid_data)
+
+        reject_vals <- valid_data$CMV_viral_fraction[valid_data$status_3mo == "Reject"]
+        stable_vals <- valid_data$CMV_viral_fraction[valid_data$status_3mo == "Stable"]
+        d <- cohens_d(reject_vals, stable_vals)
+        d_interp <- interpret_cohens_d(d)
+
+        p <- ggplot2::ggplot(valid_data, ggplot2::aes(x = status_3mo, y = CMV_viral_fraction,
+                                                       fill = status_3mo)) +
+          ggplot2::geom_violin(alpha = 0.7, trim = FALSE) +
+          ggplot2::geom_boxplot(width = 0.15, fill = "white", outlier.shape = NA) +
+          ggplot2::geom_jitter(width = 0.15, alpha = 0.4, size = 1.5) +
+          ggplot2::scale_fill_manual(values = OUTCOME_COLORS) +
+          ggplot2::facet_wrap(~tissue) +
+          ggplot2::labs(
+            title = "CMV Viral TCR Fraction by Clinical Outcome",
+            subtitle = sprintf("KW p = %.4f | Cohen's d = %.2f (%s)", kw_test$p.value, d, d_interp),
+            x = "Clinical Outcome",
+            y = "CMV Viral Fraction"
+          ) +
+          theme_tcr() +
+          ggplot2::theme(legend.position = "none")
+
+        path <- file.path(output_dir, "viral_fraction_by_outcome_CMV.pdf")
+        save_plot(path, p, width = 12, height = 6)
+        figures$cmv_by_outcome <- path
+      }
+    }, error = function(e) {
+      log_warning(sprintf("CMV outcome plot failed: %s", e$message))
+    })
+  }
+
+  # =========================================================================
+  # 3. Viral burden heatmap (patients × EBV/CMV, viridis)
+  # =========================================================================
+  if (all(c("mean_EBV_fraction", "mean_CMV_fraction") %in% colnames(plot_df))) {
+    tryCatch({
+      # Get patient-level data
+      patient_df <- plot_df %>%
+        dplyr::filter(!is.na(mean_EBV_fraction), !is.na(mean_CMV_fraction)) %>%
+        dplyr::distinct(sample_id, .keep_all = TRUE) %>%
+        dplyr::select(sample_id, status_3mo, mean_EBV_fraction, mean_CMV_fraction) %>%
+        dplyr::filter(!is.na(status_3mo))
+
+      if (nrow(patient_df) >= 5) {
+        # Build heatmap matrix
+        mat <- as.matrix(patient_df[, c("mean_EBV_fraction", "mean_CMV_fraction")])
+        rownames(mat) <- patient_df$sample_id
+        colnames(mat) <- c("EBV", "CMV")
+
+        # Annotation
+        annot <- data.frame(
+          Outcome = as.character(patient_df$status_3mo),
+          row.names = patient_df$sample_id
+        )
+        annot_colors <- list(Outcome = OUTCOME_COLORS[levels(patient_df$status_3mo)])
+
+        path <- file.path(output_dir, "viral_burden_heatmap.pdf")
+        grDevices::pdf(path, width = 6, height = max(8, nrow(mat) * 0.3))
+        tryCatch({
+          pheatmap::pheatmap(
+            mat,
+            color = viridis::viridis(100, option = "D"),
+            annotation_row = annot,
+            annotation_colors = annot_colors,
+            cluster_cols = FALSE,
+            clustering_method = "ward.D2",
+            main = "Patient Viral Burden (Mean Fraction)",
+            fontsize_row = 7,
+            border_color = NA
+          )
+        }, finally = grDevices::dev.off())
+        figures$viral_burden_heatmap <- path
+      }
+    }, error = function(e) {
+      log_warning(sprintf("Viral burden heatmap failed: %s", e$message))
+    })
+  }
+
+  # =========================================================================
+  # 4. Longitudinal EBV fraction (spaghetti plot)
+  # =========================================================================
+  if ("EBV_viral_fraction" %in% colnames(plot_df)) {
+    tryCatch({
+      valid_data <- plot_df %>%
+        dplyr::filter(!is.na(EBV_viral_fraction), !is.na(status_3mo), !is.na(timepoint))
+      if (nrow(valid_data) >= 30) {
+        int_p <- tryCatch({
+          model <- lm(EBV_viral_fraction ~ timepoint * status_3mo, data = valid_data)
+          anova(model)["timepoint:status_3mo", "Pr(>F)"]
+        }, error = function(e) NA)
+
+        p <- ggplot2::ggplot(valid_data, ggplot2::aes(x = timepoint, y = EBV_viral_fraction,
+                                                       color = status_3mo, group = sample_id)) +
+          ggplot2::geom_line(alpha = 0.3, linewidth = 0.5) +
+          ggplot2::geom_point(alpha = 0.5, size = 1.5) +
+          ggplot2::stat_summary(ggplot2::aes(group = status_3mo), fun = mean,
+                                geom = "line", linewidth = 2) +
+          ggplot2::stat_summary(ggplot2::aes(group = status_3mo, fill = status_3mo),
+                                fun.data = mean_se, geom = "ribbon", alpha = 0.15, color = NA) +
+          ggplot2::scale_color_manual(values = OUTCOME_COLORS) +
+          ggplot2::scale_fill_manual(values = OUTCOME_COLORS) +
+          ggplot2::facet_wrap(~tissue) +
+          ggplot2::labs(
+            title = "EBV Viral Fraction Temporal Dynamics",
+            subtitle = if (!is.na(int_p)) sprintf("Time x Outcome interaction p = %.4f", int_p)
+                       else "Individual trajectories with group means",
+            x = "Months Post-Transplant",
+            y = "EBV Viral Fraction",
+            color = "Outcome"
+          ) +
+          theme_tcr()
+
+        path <- file.path(output_dir, "viral_longitudinal_EBV.pdf")
+        save_plot(path, p, width = 12, height = 6)
+        figures$ebv_longitudinal <- path
+      }
+    }, error = function(e) {
+      log_warning(sprintf("EBV longitudinal plot failed: %s", e$message))
+    })
+  }
+
+  # =========================================================================
+  # 5. Longitudinal CMV fraction (spaghetti plot)
+  # =========================================================================
+  if ("CMV_viral_fraction" %in% colnames(plot_df)) {
+    tryCatch({
+      valid_data <- plot_df %>%
+        dplyr::filter(!is.na(CMV_viral_fraction), !is.na(status_3mo), !is.na(timepoint))
+      if (nrow(valid_data) >= 30) {
+        int_p <- tryCatch({
+          model <- lm(CMV_viral_fraction ~ timepoint * status_3mo, data = valid_data)
+          anova(model)["timepoint:status_3mo", "Pr(>F)"]
+        }, error = function(e) NA)
+
+        p <- ggplot2::ggplot(valid_data, ggplot2::aes(x = timepoint, y = CMV_viral_fraction,
+                                                       color = status_3mo, group = sample_id)) +
+          ggplot2::geom_line(alpha = 0.3, linewidth = 0.5) +
+          ggplot2::geom_point(alpha = 0.5, size = 1.5) +
+          ggplot2::stat_summary(ggplot2::aes(group = status_3mo), fun = mean,
+                                geom = "line", linewidth = 2) +
+          ggplot2::stat_summary(ggplot2::aes(group = status_3mo, fill = status_3mo),
+                                fun.data = mean_se, geom = "ribbon", alpha = 0.15, color = NA) +
+          ggplot2::scale_color_manual(values = OUTCOME_COLORS) +
+          ggplot2::scale_fill_manual(values = OUTCOME_COLORS) +
+          ggplot2::facet_wrap(~tissue) +
+          ggplot2::labs(
+            title = "CMV Viral Fraction Temporal Dynamics",
+            subtitle = if (!is.na(int_p)) sprintf("Time x Outcome interaction p = %.4f", int_p)
+                       else "Individual trajectories with group means",
+            x = "Months Post-Transplant",
+            y = "CMV Viral Fraction",
+            color = "Outcome"
+          ) +
+          theme_tcr()
+
+        path <- file.path(output_dir, "viral_longitudinal_CMV.pdf")
+        save_plot(path, p, width = 12, height = 6)
+        figures$cmv_longitudinal <- path
+      }
+    }, error = function(e) {
+      log_warning(sprintf("CMV longitudinal plot failed: %s", e$message))
+    })
+  }
+
+  # =========================================================================
+  # 6. Viral vs DRTC scatter (EBV fraction vs DRTC fraction)
+  # =========================================================================
+  drtc_frac_cols <- grep("DRTC_fraction", colnames(plot_df), value = TRUE)
+  if ("EBV_viral_fraction" %in% colnames(plot_df) && length(drtc_frac_cols) > 0) {
+    for (drtc_col in drtc_frac_cols) {
+      tryCatch({
+        valid_data <- plot_df %>%
+          dplyr::filter(!is.na(EBV_viral_fraction), !is.na(.data[[drtc_col]]), !is.na(status_3mo))
+        if (nrow(valid_data) < 20) next
+
+        cor_test <- cor.test(valid_data$EBV_viral_fraction, valid_data[[drtc_col]],
+                             method = "spearman", use = "complete.obs")
+
+        p <- ggplot2::ggplot(valid_data, ggplot2::aes(x = EBV_viral_fraction, y = .data[[drtc_col]])) +
+          ggplot2::geom_point(ggplot2::aes(color = status_3mo), alpha = 0.6, size = 2) +
+          ggplot2::geom_smooth(method = "lm", color = "black", linetype = "dashed", se = TRUE) +
+          ggplot2::scale_color_manual(values = OUTCOME_COLORS) +
+          ggplot2::facet_wrap(~tissue) +
+          ggplot2::labs(
+            title = sprintf("EBV Viral Fraction vs %s", gsub("_", " ", drtc_col)),
+            subtitle = sprintf("Spearman rho = %.3f, p = %.4f", cor_test$estimate, cor_test$p.value),
+            x = "EBV Viral Fraction",
+            y = gsub("_", " ", drtc_col),
+            color = "Outcome"
+          ) +
+          theme_tcr()
+
+        filename <- sprintf("viral_vs_%s_scatter.pdf", gsub("_fraction", "", drtc_col))
+        path <- file.path(output_dir, filename)
+        save_plot(path, p, width = 12, height = 6)
+        figures[[paste0("ebv_vs_", drtc_col)]] <- path
+      }, error = function(e) {
+        log_warning(sprintf("EBV vs %s scatter failed: %s", drtc_col, e$message))
+      })
+    }
+  }
+
+  # =========================================================================
+  # 7. Tissue comparison: PBMC vs Kidney viral fractions
+  # =========================================================================
+  for (viral_col in viral_fraction_cols) {
+    tryCatch({
+      valid_data <- plot_df %>%
+        dplyr::filter(!is.na(.data[[viral_col]]), !is.na(tissue), !is.na(status_3mo))
+      if (nrow(valid_data) < 20) next
+
+      wt <- tryCatch(wilcox.test(as.formula(paste(viral_col, "~ tissue")), data = valid_data),
+                      error = function(e) NULL)
+
+      virus_label <- gsub("_viral_fraction", "", viral_col)
+
+      p <- ggplot2::ggplot(valid_data, ggplot2::aes(x = tissue, y = .data[[viral_col]], fill = tissue)) +
+        ggplot2::geom_violin(alpha = 0.7, trim = FALSE) +
+        ggplot2::geom_boxplot(width = 0.15, fill = "white", outlier.shape = NA) +
+        ggplot2::geom_jitter(width = 0.15, alpha = 0.4, size = 1.5) +
+        ggplot2::scale_fill_manual(values = TISSUE_COLORS) +
+        ggplot2::facet_wrap(~status_3mo) +
+        ggplot2::labs(
+          title = sprintf("%s Viral Fraction: PBMC vs Kidney", toupper(virus_label)),
+          subtitle = if (!is.null(wt)) sprintf("Wilcoxon p = %.4f", wt$p.value) else "",
+          x = "Tissue",
+          y = sprintf("%s Viral Fraction", toupper(virus_label))
+        ) +
+        theme_tcr() +
+        ggplot2::theme(legend.position = "none")
+
+      path <- file.path(output_dir, sprintf("viral_tissue_comparison_%s.pdf", virus_label))
+      save_plot(path, p, width = 12, height = 6)
+      figures[[paste0(virus_label, "_tissue")]] <- path
+    }, error = function(e) {
+      log_warning(sprintf("Tissue comparison for %s failed: %s", viral_col, e$message))
+    })
+  }
+
+  # =========================================================================
+  # 8. Viral fraction vs key network metrics (correlation panel)
+  # =========================================================================
+  network_metrics_to_check <- c("modularity", "density", "mean_degree",
+                                 "giant_comp_frac", "global_clust_coef", "degree_entropy")
+  available_net_metrics <- intersect(network_metrics_to_check, colnames(plot_df))
+
+  for (viral_col in viral_fraction_cols) {
+    virus_label <- gsub("_viral_fraction", "", viral_col)
+
+    for (metric in available_net_metrics) {
+      tryCatch({
+        valid_data <- plot_df %>%
+          dplyr::filter(!is.na(.data[[viral_col]]), !is.na(.data[[metric]]), !is.na(status_3mo))
+        if (nrow(valid_data) < 20) next
+
+        cor_test <- cor.test(valid_data[[viral_col]], valid_data[[metric]],
+                             method = "spearman", use = "complete.obs")
+
+        # Only plot if correlation is at least marginally interesting
+        if (abs(cor_test$estimate) < 0.05 && cor_test$p.value > 0.5) next
+
+        p <- ggplot2::ggplot(valid_data, ggplot2::aes(x = .data[[viral_col]], y = .data[[metric]])) +
+          ggplot2::geom_point(ggplot2::aes(color = status_3mo), alpha = 0.6, size = 2) +
+          ggplot2::geom_smooth(method = "lm", color = "black", linetype = "dashed", se = TRUE) +
+          ggplot2::scale_color_manual(values = OUTCOME_COLORS) +
+          ggplot2::facet_wrap(~tissue) +
+          ggplot2::labs(
+            title = sprintf("%s Viral Fraction vs %s", toupper(virus_label), gsub("_", " ", metric)),
+            subtitle = sprintf("Spearman rho = %.3f, p = %.4f", cor_test$estimate, cor_test$p.value),
+            x = sprintf("%s Viral Fraction", toupper(virus_label)),
+            y = gsub("_", " ", metric),
+            color = "Outcome"
+          ) +
+          theme_tcr()
+
+        filename <- sprintf("viral_%s_vs_%s.pdf", virus_label, metric)
+        path <- file.path(output_dir, filename)
+        save_plot(path, p, width = 12, height = 6)
+        figures[[paste0(virus_label, "_vs_", metric)]] <- path
+      }, error = function(e) NULL)
+    }
+  }
+
+  log_message(sprintf("  Generated %d viral figures", length(figures)))
+  figures
 }
 
 

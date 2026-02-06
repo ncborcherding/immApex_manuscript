@@ -1491,6 +1491,113 @@ plot_feature_importance <- function(importance_df, top_n = 15,
 }
 
 # ==============================================================================
+# VDJDB VIRAL SPECIFICITY ANNOTATION
+# ==============================================================================
+
+#' Standardize VDJdb V-gene names to match pipeline format
+#'
+#' Pipeline uses family-level V-genes: TRBV19, TRBV10, TRBV20, etc.
+#' VDJdb uses IMGT format: TRBV19*01, TRBV10-1*01, TRBV20S1, TRBV20/OR9-2*03
+#' This function strips allele, sub-family, and alternate designations to
+#' produce family-level V-gene identifiers.
+#'
+#' @param v Character vector of V-gene names from VDJdb
+#' @return Character vector of standardized V-gene names (e.g., "TRBV19")
+#' @export
+standardize_vdjdb_vgene <- function(v) {
+  v %>%
+    stringr::str_trim() %>%
+    # Remove allele designation (*01, *02, etc.)
+    stringr::str_remove("\\*\\d+$") %>%
+    # Remove OR haplotype suffixes (e.g., TRBV20/OR9-2)
+    stringr::str_remove("/OR.*$") %>%
+    # Remove S-suffix aliases (e.g., TRBV14S1 -> TRBV14)
+    stringr::str_remove("S\\d+$") %>%
+    # Remove sub-family dash designation (-1, -2, -3, etc.)
+    stringr::str_remove("-\\d+$") %>%
+    # Extract canonical TRBV + digits pattern
+    stringr::str_extract("TRBV\\d+")
+}
+
+
+#' Load and filter VDJdb reference database for viral TCR annotation
+#'
+#' Reads the VDJdb flat file, filters for human TRB entries matching specified
+#' viral antigens (EBV, CMV), and standardizes V-gene names to pipeline format.
+#'
+#' @param vdjdb_path Path to vdjdb.txt file
+#' @param min_score Minimum VDJdb confidence score (0-3). Default 1 filters out
+#'   purely computational predictions.
+#' @param antigens Character vector of antigen species to include.
+#'   Default: c("EBV", "CMV", "HCMV")
+#' @param species Species filter. Default: "HomoSapiens"
+#' @param gene TCR chain filter. Default: "TRB"
+#' @return Tibble with columns: cdr3_beta, v_std, antigen_type, vdjdb_score,
+#'   antigen_epitope. Returns NULL if file not found.
+#' @export
+load_vdjdb_reference <- function(vdjdb_path,
+                                  min_score = 1,
+                                  antigens = c("EBV", "CMV", "HCMV"),
+                                  species = "HomoSapiens",
+                                  gene = "TRB") {
+
+  if (is.null(vdjdb_path) || !file.exists(vdjdb_path)) {
+    log_warning(sprintf("VDJdb file not found at '%s' - viral annotations will be skipped",
+                        vdjdb_path %||% "NULL"))
+    return(NULL)
+  }
+
+  log_message(sprintf("Loading VDJdb reference from: %s", vdjdb_path))
+
+  vdjdb_raw <- tryCatch(
+    readr::read_tsv(vdjdb_path, show_col_types = FALSE, progress = FALSE),
+    error = function(e) {
+      log_warning(sprintf("Failed to read VDJdb file: %s", e$message))
+      return(NULL)
+    }
+  )
+
+  if (is.null(vdjdb_raw) || nrow(vdjdb_raw) == 0) {
+    log_warning("VDJdb file is empty or unreadable")
+    return(NULL)
+  }
+
+  # Filter for human TRB + target antigens + minimum confidence
+  vdjdb <- vdjdb_raw %>%
+    dplyr::filter(
+      .data$gene == !!gene,
+      .data$species == !!species,
+      .data$antigen.species %in% !!antigens,
+      .data$vdjdb.score >= !!min_score,
+      !is.na(.data$cdr3),
+      nchar(.data$cdr3) >= 5
+    ) %>%
+    dplyr::mutate(
+      cdr3_beta = .data$cdr3,
+      v_std = standardize_vdjdb_vgene(.data$v.segm),
+      # Normalize antigen species names
+      antigen_type = dplyr::case_when(
+        stringr::str_detect(.data$antigen.species, "EBV") ~ "EBV",
+        stringr::str_detect(.data$antigen.species, "CMV|HCMV") ~ "CMV",
+        TRUE ~ .data$antigen.species
+      ),
+      antigen_epitope = .data$antigen.epitope
+    ) %>%
+    dplyr::filter(!is.na(v_std)) %>%
+    dplyr::select(cdr3_beta, v_std, antigen_type,
+                  vdjdb_score = .data$vdjdb.score, antigen_epitope) %>%
+    dplyr::distinct(cdr3_beta, v_std, antigen_type, .keep_all = TRUE)
+
+  n_ebv <- sum(vdjdb$antigen_type == "EBV")
+  n_cmv <- sum(vdjdb$antigen_type == "CMV")
+  log_message(sprintf("  VDJdb loaded: %d unique EBV TCRs, %d unique CMV TCRs (score >= %d)",
+                      n_ebv, n_cmv, min_score))
+
+  vdjdb
+}
+
+
+# ==============================================================================
 # NULL MODEL NORMALIZATION
 # ==============================================================================
 

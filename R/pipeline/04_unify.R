@@ -307,6 +307,19 @@ build_unified_dataframe <- function(cfg, import_results) {
     }
   }
 
+  # ===========================================================================
+  # COMPUTE PATIENT-LEVEL VIRAL STATUS (if viral columns present)
+  # ===========================================================================
+  if ("EBV_viral_fraction" %in% colnames(all_graph_metrics)) {
+    log_message("  Computing patient-level viral status...")
+    all_graph_metrics <- tryCatch({
+      compute_and_join_patient_viral_status(all_graph_metrics)
+    }, error = function(e) {
+      log_warning(sprintf("Patient viral status computation failed: %s", e$message))
+      all_graph_metrics
+    })
+  }
+
   # Save unified dataframe
   output_dir <- cfg$paths$summary_dir
   dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
@@ -318,6 +331,71 @@ build_unified_dataframe <- function(cfg, import_results) {
                       nrow(all_graph_metrics), ncol(all_graph_metrics)))
 
   all_graph_metrics
+}
+
+# ==============================================================================
+# PATIENT-LEVEL VIRAL STATUS COMPUTATION
+# ==============================================================================
+
+#' Compute patient-level viral status and join back to unified dataframe
+#'
+#' Aggregates per-network viral fractions to patient-level summaries:
+#' mean/max EBV and CMV fractions, positivity flags, and composite burden score.
+#'
+#' @param df Unified dataframe containing EBV_viral_fraction, CMV_viral_fraction columns
+#' @return Dataframe with patient-level viral columns joined
+compute_and_join_patient_viral_status <- function(df) {
+
+  # Compute patient-level viral summaries
+
+  patient_viral <- df %>%
+    dplyr::group_by(sample_id) %>%
+    dplyr::summarise(
+      mean_EBV_fraction = mean(EBV_viral_fraction, na.rm = TRUE),
+      mean_CMV_fraction = mean(CMV_viral_fraction, na.rm = TRUE),
+      max_EBV_fraction = max(EBV_viral_fraction, na.rm = TRUE),
+      max_CMV_fraction = max(CMV_viral_fraction, na.rm = TRUE),
+      n_samples_EBV_pos = sum(EBV_viral_fraction > 0, na.rm = TRUE),
+      n_samples_CMV_pos = sum(CMV_viral_fraction > 0, na.rm = TRUE),
+      n_total_samples = dplyr::n(),
+      .groups = "drop"
+    ) %>%
+    dplyr::mutate(
+      # Binary positivity flags
+      EBV_positive = n_samples_EBV_pos > 0,
+      CMV_positive = n_samples_CMV_pos > 0,
+      # Composite burden score (average of mean EBV + CMV fractions)
+      viral_burden_score = (mean_EBV_fraction + mean_CMV_fraction) / 2,
+      # Handle Inf/-Inf from max() on empty vectors
+      max_EBV_fraction = ifelse(is.infinite(max_EBV_fraction), NA_real_, max_EBV_fraction),
+      max_CMV_fraction = ifelse(is.infinite(max_CMV_fraction), NA_real_, max_CMV_fraction)
+    )
+
+  # Report summary
+  n_ebv_pos <- sum(patient_viral$EBV_positive, na.rm = TRUE)
+  n_cmv_pos <- sum(patient_viral$CMV_positive, na.rm = TRUE)
+  n_total <- nrow(patient_viral)
+  log_message(sprintf("    Patient viral status: %d/%d EBV+, %d/%d CMV+",
+                      n_ebv_pos, n_total, n_cmv_pos, n_total))
+  log_message(sprintf("    Mean viral burden score: %.4f",
+                      mean(patient_viral$viral_burden_score, na.rm = TRUE)))
+
+  # Join patient-level summaries back to unified df
+  # Only select new columns (avoid duplicating sample_id)
+  viral_cols <- c("sample_id", "mean_EBV_fraction", "mean_CMV_fraction",
+                  "max_EBV_fraction", "max_CMV_fraction",
+                  "n_samples_EBV_pos", "n_samples_CMV_pos",
+                  "EBV_positive", "CMV_positive", "viral_burden_score")
+
+  df <- df %>%
+    dplyr::left_join(
+      patient_viral %>% dplyr::select(dplyr::all_of(viral_cols)),
+      by = "sample_id"
+    )
+
+  log_message(sprintf("    Added %d patient-level viral columns", length(viral_cols) - 1))
+
+  df
 }
 
 # ==============================================================================

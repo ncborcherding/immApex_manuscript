@@ -225,6 +225,13 @@ visualization:
     Delta: "#56B4E9"        # Sky blue
     Interaction: "#CC79A7"  # Reddish purple
 
+  # Viral specificity colors
+  viral_colors:
+    EBV: "#56B4E9"              # Sky blue
+    CMV: "#E69F00"              # Orange
+    "Any Viral": "#CC79A7"      # Reddish purple
+    "Non-Viral": "#999999"      # Gray
+
   # ==========================================================================
   # GRADIENT SCALES (for continuous variables)
   # ==========================================================================
@@ -657,6 +664,33 @@ tissue_overlap:
 
   # Minimum nodes required for overlap analysis
   min_nodes_per_tissue: 10
+
+# ------------------------------------------------------------------------------
+# VIRAL SPECIFICITY ANALYSIS (VDJdb)
+# ------------------------------------------------------------------------------
+viral:
+  # Enable viral specificity annotation
+  enabled: TRUE
+
+  # Path to VDJdb database file (download from https://github.com/antigenomics/vdjdb-db/releases)
+  vdjdb_path: "data/VDJdb/vdjdb.txt"
+
+  # Minimum VDJdb confidence score (0-3)
+  # 0 = computational prediction only, 1 = at least one supporting study
+  vdjdb_min_score: 1
+
+  # Viral antigen species to annotate
+  antigens: ["EBV", "CMV", "HCMV"]
+
+  # TCR chain (only TRB supported)
+  gene: "TRB"
+
+  # Patient-level status determination method
+  # "logistic" = data-driven threshold via logistic regression + Youden's index
+  status_method: "logistic"
+
+  # Generate viral-specific visualizations
+  generate_figures: TRUE
 
 # ------------------------------------------------------------------------------
 # LOGGING AND OUTPUT

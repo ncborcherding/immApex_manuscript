@@ -105,27 +105,31 @@ run_statistics <- function(cfg, unified_df, run_sensitivity = TRUE) {
     clinical = list(),
     hla = list(),
     drtc = list(),
+    viral = list(),
     sensitivity = list()
   )
 
   # Run analyses
-  log_message("[1/6] Temporal analysis with mixed-effects models...")
+  log_message("[1/7] Temporal analysis with mixed-effects models...")
   results$temporal <- run_temporal_analysis(analysis_df, available_metrics)
 
-  log_message("[2/6] Tissue comparisons...")
+  log_message("[2/7] Tissue comparisons...")
   results$tissue <- run_tissue_analysis(analysis_df, available_metrics)
 
-  log_message("[3/6] Clinical outcome analysis...")
+  log_message("[3/7] Clinical outcome analysis...")
   results$clinical <- run_clinical_analysis(analysis_df, available_metrics)
 
-  log_message("[4/6] HLA mismatch analysis...")
+  log_message("[4/7] HLA mismatch analysis...")
   results$hla <- run_hla_mismatch_tests(analysis_df, available_metrics)
 
-  log_message("[5/6] DRTC-specific analysis...")
+  log_message("[5/7] DRTC-specific analysis...")
   results$drtc <- run_drtc_analysis(analysis_df)
 
+  log_message("[6/7] Viral (EBV/CMV) analysis...")
+  results$viral <- run_viral_analysis(analysis_df, output_dir)
+
   if (run_sensitivity) {
-    log_message("[6/6] Sensitivity analysis...")
+    log_message("[7/7] Sensitivity analysis...")
     results$sensitivity <- run_sensitivity_analysis(cfg, unified_df, available_metrics, output_dir)
   }
 
@@ -1248,6 +1252,262 @@ create_sensitivity_summary <- function(results, metrics) {
 }
 
 # ==============================================================================
+# VIRAL (EBV/CMV) ANALYSIS
+# ==============================================================================
+
+#' Run viral fraction analysis (EBV and CMV)
+#'
+#' Tests viral fractions for association with clinical outcome, temporal trends,
+#' and applies logistic regression to determine optimal thresholds for patient
+#' classification (EBV+/CMV+ status).
+#'
+#' @param analysis_df Prepared analysis dataframe
+#' @param output_dir Output directory for saving results
+#' @return List with viral analysis results
+run_viral_analysis <- function(analysis_df, output_dir) {
+  results <- list()
+
+  viral_fraction_cols <- grep("viral_fraction$", colnames(analysis_df), value = TRUE)
+
+  if (length(viral_fraction_cols) == 0) {
+    log_message("  No viral fraction data available - skipping viral analysis")
+    return(results)
+  }
+
+  log_message(sprintf("  Found %d viral fraction columns: %s",
+                      length(viral_fraction_cols),
+                      paste(viral_fraction_cols, collapse = ", ")))
+
+  # =========================================================================
+  # 1. Basic association tests (KW + temporal correlation) per viral fraction
+  # =========================================================================
+  for (viral_col in viral_fraction_cols) {
+    tryCatch({
+      valid_df <- analysis_df %>%
+        dplyr::filter(!is.na(.data[[viral_col]]), !is.na(status_3mo))
+
+      if (nrow(valid_df) < 20) {
+        results[[viral_col]] <- list(error = "Insufficient data")
+        next
+      }
+
+      # Kruskal-Wallis: viral fraction ~ outcome
+      kw_test <- safe_kruskal(
+        as.formula(paste(viral_col, "~ status_3mo")),
+        valid_df
+      )
+
+      # Temporal correlation
+      cor_test <- tryCatch({
+        cor.test(valid_df$timepoint, valid_df[[viral_col]], method = "spearman")
+      }, error = function(e) NULL)
+
+      # Tissue difference
+      tissue_test <- tryCatch({
+        wilcox.test(as.formula(paste(viral_col, "~ tissue")), data = valid_df)
+      }, error = function(e) NULL)
+
+      results[[viral_col]] <- list(
+        outcome_kruskal_p = if (!is.null(kw_test)) kw_test$p.value else NA,
+        temporal_cor = if (!is.null(cor_test)) cor_test$estimate else NA,
+        temporal_p = if (!is.null(cor_test)) cor_test$p.value else NA,
+        tissue_wilcox_p = if (!is.null(tissue_test)) tissue_test$p.value else NA,
+        mean_fraction = mean(valid_df[[viral_col]], na.rm = TRUE),
+        sd_fraction = sd(valid_df[[viral_col]], na.rm = TRUE),
+        n_positive = sum(valid_df[[viral_col]] > 0, na.rm = TRUE),
+        n_total = nrow(valid_df)
+      )
+
+      log_message(sprintf("    %s: outcome p = %.4f, temporal rho = %.3f, mean = %.4f",
+                          viral_col,
+                          results[[viral_col]]$outcome_kruskal_p %||% NA,
+                          results[[viral_col]]$temporal_cor %||% NA,
+                          results[[viral_col]]$mean_fraction))
+    }, error = function(e) {
+      results[[viral_col]] <- list(error = e$message)
+    })
+  }
+
+  # =========================================================================
+  # 2. Logistic regression threshold analysis (Youden's index)
+  # =========================================================================
+  # For each viral fraction, determine optimal cutpoint for patient classification
+  for (viral_col in viral_fraction_cols) {
+    tryCatch({
+      threshold_result <- determine_viral_threshold(analysis_df, viral_col, "status_3mo")
+      if (!is.null(threshold_result)) {
+        results[[paste0(viral_col, "_threshold")]] <- threshold_result
+        log_message(sprintf("    %s threshold: %.4f (AUC = %.3f)",
+                            viral_col, threshold_result$threshold, threshold_result$auc))
+      }
+    }, error = function(e) {
+      log_warning(sprintf("Threshold analysis failed for %s: %s", viral_col, e$message))
+    })
+  }
+
+  # =========================================================================
+  # 3. Fisher's exact test: viral status × outcome contingency table
+  # =========================================================================
+  for (status_col in c("EBV_positive", "CMV_positive")) {
+    if (status_col %in% colnames(analysis_df)) {
+      tryCatch({
+        # Use patient-level data (one row per patient)
+        patient_df <- analysis_df %>%
+          dplyr::filter(!is.na(.data[[status_col]]), !is.na(status_3mo)) %>%
+          dplyr::distinct(sample_id, .keep_all = TRUE)
+
+        if (nrow(patient_df) >= 10) {
+          cont_table <- table(patient_df[[status_col]], patient_df$status_3mo)
+
+          # Only test if both levels present
+          if (nrow(cont_table) == 2 && ncol(cont_table) >= 2) {
+            fisher_test <- fisher.test(cont_table, simulate.p.value = TRUE)
+            results[[paste0(status_col, "_fisher")]] <- list(
+              contingency_table = cont_table,
+              fisher_p = fisher_test$p.value,
+              n_patients = nrow(patient_df)
+            )
+            log_message(sprintf("    %s × outcome: Fisher p = %.4f (n = %d patients)",
+                                status_col, fisher_test$p.value, nrow(patient_df)))
+          }
+        }
+      }, error = function(e) {
+        log_warning(sprintf("Fisher test failed for %s: %s", status_col, e$message))
+      })
+    }
+  }
+
+  # =========================================================================
+  # 4. Viral burden score association
+  # =========================================================================
+  if ("viral_burden_score" %in% colnames(analysis_df)) {
+    tryCatch({
+      valid_df <- analysis_df %>%
+        dplyr::filter(!is.na(viral_burden_score), !is.na(status_3mo))
+
+      if (nrow(valid_df) >= 20) {
+        kw_burden <- safe_kruskal(viral_burden_score ~ status_3mo, valid_df)
+        results$viral_burden <- list(
+          kruskal_p = if (!is.null(kw_burden)) kw_burden$p.value else NA,
+          mean_by_outcome = valid_df %>%
+            dplyr::group_by(status_3mo) %>%
+            dplyr::summarise(
+              mean = mean(viral_burden_score, na.rm = TRUE),
+              sd = sd(viral_burden_score, na.rm = TRUE),
+              .groups = "drop"
+            )
+        )
+        log_message(sprintf("    Viral burden score: KW p = %.4f",
+                            results$viral_burden$kruskal_p %||% NA))
+      }
+    }, error = function(e) {
+      log_warning(sprintf("Viral burden analysis failed: %s", e$message))
+    })
+  }
+
+  # Save viral-specific results
+  viral_dir <- file.path(output_dir, "Viral")
+  dir.create(viral_dir, recursive = TRUE, showWarnings = FALSE)
+  saveRDS(results, file.path(viral_dir, "viral_analysis.rds"))
+
+  results
+}
+
+#' Determine optimal viral fraction threshold using logistic regression
+#'
+#' Fits logistic regression of binary outcome (Reject vs Stable) on viral fraction,
+#' computes ROC curve, and finds optimal threshold via Youden's index.
+#'
+#' @param df Analysis dataframe
+#' @param viral_metric Column name of viral fraction metric
+#' @param outcome_col Column name of clinical outcome
+#' @return List with model, ROC, threshold, AUC, and patient classification
+determine_viral_threshold <- function(df, viral_metric, outcome_col) {
+
+  # Create binary outcome: Reject vs Stable (exclude Borderline)
+  binary_df <- df %>%
+    dplyr::filter(
+      !is.na(.data[[viral_metric]]),
+      !is.na(.data[[outcome_col]]),
+      .data[[outcome_col]] %in% c("Stable", "Reject")
+    ) %>%
+    dplyr::mutate(reject_binary = as.integer(.data[[outcome_col]] == "Reject"))
+
+  # Need sufficient positive cases
+  n_reject <- sum(binary_df$reject_binary == 1)
+  n_stable <- sum(binary_df$reject_binary == 0)
+
+  if (n_reject < 5 || n_stable < 5) {
+    log_message(sprintf("    Insufficient cases for threshold: %d reject, %d stable",
+                        n_reject, n_stable))
+    return(NULL)
+  }
+
+  # Check variance in viral metric
+  if (sd(binary_df[[viral_metric]], na.rm = TRUE) < 1e-10) {
+    log_message(sprintf("    No variance in %s - skipping threshold analysis", viral_metric))
+    return(NULL)
+  }
+
+  # Fit logistic regression
+  formula_str <- paste("reject_binary ~", viral_metric)
+  model <- glm(as.formula(formula_str), data = binary_df, family = binomial())
+
+  # ROC analysis
+  roc_obj <- tryCatch({
+    pROC::roc(binary_df$reject_binary, predict(model, type = "response"),
+              quiet = TRUE, direction = "<")
+  }, error = function(e) NULL)
+
+  if (is.null(roc_obj)) return(NULL)
+
+  # Youden's index for optimal threshold
+  coords_best <- tryCatch({
+    pROC::coords(roc_obj, "best", ret = c("threshold", "sensitivity", "specificity"),
+                 best.method = "youden")
+  }, error = function(e) NULL)
+
+  if (is.null(coords_best) || nrow(coords_best) == 0) return(NULL)
+
+  # Use first row if multiple optimal points
+  optimal_threshold <- coords_best$threshold[1]
+  optimal_sens <- coords_best$sensitivity[1]
+  optimal_spec <- coords_best$specificity[1]
+
+  # Back-transform: threshold on probability → threshold on viral fraction
+  # Find the viral fraction value that gives this predicted probability
+  # P(Y=1) = optimal_threshold → solve logit(optimal_threshold) = b0 + b1*x for x
+  coefs <- coef(model)
+  if (length(coefs) >= 2 && abs(coefs[2]) > 1e-10) {
+    viral_cutpoint <- (log(optimal_threshold / (1 - optimal_threshold)) - coefs[1]) / coefs[2]
+  } else {
+    viral_cutpoint <- median(binary_df[[viral_metric]], na.rm = TRUE)
+  }
+
+  # Classify patients
+  patient_classification <- binary_df %>%
+    dplyr::distinct(sample_id, .keep_all = TRUE) %>%
+    dplyr::mutate(
+      viral_class = ifelse(.data[[viral_metric]] >= viral_cutpoint, "High", "Low")
+    ) %>%
+    dplyr::select(sample_id, !!sym(outcome_col), !!sym(viral_metric), viral_class)
+
+  list(
+    model = model,
+    auc = as.numeric(pROC::auc(roc_obj)),
+    threshold = viral_cutpoint,
+    prob_threshold = optimal_threshold,
+    sensitivity = optimal_sens,
+    specificity = optimal_spec,
+    model_p = summary(model)$coefficients[2, 4],
+    model_or = exp(coefs[2]),
+    patient_classification = patient_classification,
+    n_reject = n_reject,
+    n_stable = n_stable
+  )
+}
+
+# ==============================================================================
 # OUTPUT FUNCTIONS
 # ==============================================================================
 
@@ -1513,6 +1773,42 @@ generate_statistics_report <- function(results, output_dir) {
       report_lines <- c(report_lines,
                         sprintf("  %s: Kruskal-Wallis p = %.4f",
                                 metric, results$clinical[[metric]]$p_value))
+    }
+  }
+
+  # Viral analysis summary
+  if (length(results$viral) > 0) {
+    report_lines <- c(report_lines, "",
+                      "VIRAL (EBV/CMV) ANALYSIS",
+                      "------------------------")
+
+    for (item_name in names(results$viral)) {
+      item <- results$viral[[item_name]]
+      if (is.null(item$error)) {
+        if (!is.null(item$outcome_kruskal_p)) {
+          report_lines <- c(report_lines,
+                            sprintf("  %s: outcome KW p = %.4f, temporal rho = %.3f (p = %.4f), mean = %.4f",
+                                    item_name,
+                                    item$outcome_kruskal_p %||% NA,
+                                    item$temporal_cor %||% NA,
+                                    item$temporal_p %||% NA,
+                                    item$mean_fraction %||% NA))
+        } else if (!is.null(item$auc)) {
+          report_lines <- c(report_lines,
+                            sprintf("  %s: AUC = %.3f, threshold = %.4f, sens = %.2f, spec = %.2f",
+                                    item_name,
+                                    item$auc, item$threshold,
+                                    item$sensitivity, item$specificity))
+        } else if (!is.null(item$fisher_p)) {
+          report_lines <- c(report_lines,
+                            sprintf("  %s: Fisher p = %.4f (n = %d patients)",
+                                    item_name, item$fisher_p, item$n_patients))
+        } else if (!is.null(item$kruskal_p)) {
+          report_lines <- c(report_lines,
+                            sprintf("  %s: burden KW p = %.4f",
+                                    item_name, item$kruskal_p))
+        }
+      }
     }
   }
 

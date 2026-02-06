@@ -158,6 +158,7 @@ calculate_enhanced_network_metrics <- function(network_obj,
 
   edges <- network_obj$edges
   drtc_labels <- network_obj$drtc_labels
+  viral_labels <- network_obj$viral_labels
   metadata <- network_obj$metadata
 
   if (is.null(edges) || nrow(edges) == 0) {
@@ -285,6 +286,9 @@ calculate_enhanced_network_metrics <- function(network_obj,
   # --- DRTC Integration ---
   node_metrics <- annotate_drtc_nodes(node_metrics, drtc_labels, vertex_names, v_attr)
 
+  # --- Viral Specificity Integration (EBV/CMV via VDJdb) ---
+  node_metrics <- annotate_viral_nodes(node_metrics, viral_labels, vertex_names, v_attr)
+
   # --- Graph-level Metrics ---
   comp <- igraph::components(g)
 
@@ -358,6 +362,9 @@ calculate_enhanced_network_metrics <- function(network_obj,
 
   # DRTC graph-level metrics
   graph_metrics <- add_drtc_graph_metrics(graph_metrics, g, drtc_labels, node_metrics, vertex_names)
+
+  # Viral specificity graph-level metrics (EBV/CMV via VDJdb)
+  graph_metrics <- add_viral_graph_metrics(graph_metrics, g, viral_labels, node_metrics, vertex_names)
 
   # Temporal metrics
   if (!is.null(previous_network)) {
@@ -540,6 +547,128 @@ add_drtc_graph_metrics <- function(graph_metrics, g, drtc_labels, node_metrics, 
 
   graph_metrics
 }
+
+#' Annotate node metrics with viral specificity status (EBV/CMV from VDJdb)
+#'
+#' Mirrors annotate_drtc_nodes() pattern exactly. Uses V-gene + CDR3 composite
+#' key to match network nodes against VDJdb viral clone lists.
+#'
+#' @param node_metrics Node metrics tibble
+#' @param viral_labels Viral label lists from network object
+#' @param vertex_names Network vertex names (CDR3 sequences)
+#' @param v_attr V gene attributes for vertices
+#' @return Updated node_metrics with EBV_viral and CMV_viral boolean columns
+annotate_viral_nodes <- function(node_metrics, viral_labels, vertex_names, v_attr) {
+  node_metrics$EBV_viral <- FALSE
+  node_metrics$CMV_viral <- FALSE
+
+  if (is.null(viral_labels) || length(viral_labels) == 0) {
+    return(node_metrics)
+  }
+
+  for (viral_type in names(viral_labels)) {
+    lbl <- viral_labels[[viral_type]]
+
+    if (is.data.frame(lbl) && all(c("v", "amino_acid") %in% names(lbl)) && !all(is.na(v_attr))) {
+      # Match by V gene + amino acid (same as DRTC pattern)
+      key_lbl <- paste(lbl$v, lbl$amino_acid, sep = ":")
+      key_vtx <- paste(v_attr, vertex_names, sep = ":")
+      hit <- key_vtx %in% key_lbl
+    } else {
+      # Fall back to amino acid only
+      viral_seqs <- if (is.data.frame(lbl)) lbl$amino_acid else lbl
+      hit <- vertex_names %in% viral_seqs
+    }
+
+    col_name <- viral_type
+    node_metrics[[col_name]] <- hit
+  }
+
+  node_metrics
+}
+
+
+#' Add viral specificity graph-level metrics
+#'
+#' Mirrors add_drtc_graph_metrics() pattern. Computes fraction, connectivity,
+#' assortativity, and mixing for viral-annotated nodes.
+#'
+#' @param graph_metrics Existing graph metrics tibble
+#' @param g igraph object
+#' @param viral_labels Viral labels from network object
+#' @param node_metrics Node metrics tibble (with EBV_viral, CMV_viral columns)
+#' @param vertex_names Vertex names
+#' @return Updated graph_metrics with viral columns
+add_viral_graph_metrics <- function(graph_metrics, g, viral_labels, node_metrics, vertex_names) {
+  # Initialize all viral columns with NA
+  graph_metrics$EBV_viral_fraction <- NA_real_
+  graph_metrics$CMV_viral_fraction <- NA_real_
+  graph_metrics$EBV_viral_connectivity <- NA_real_
+  graph_metrics$CMV_viral_connectivity <- NA_real_
+  graph_metrics$assortativity_viral <- NA_real_
+  graph_metrics$mix_viral_viral <- NA_real_
+  graph_metrics$mix_viral_nonv <- NA_real_
+
+  n_vertices <- igraph::vcount(g)
+
+  if (is.null(viral_labels) || length(viral_labels) == 0) {
+    # Set fractions to 0 when no viral data (not NA — we know there are no matches)
+    graph_metrics$EBV_viral_fraction <- 0
+    graph_metrics$CMV_viral_fraction <- 0
+    return(graph_metrics)
+  }
+
+  for (viral_type in c("EBV_viral", "CMV_viral")) {
+    if (viral_type %in% names(viral_labels)) {
+      viral_data <- viral_labels[[viral_type]]
+      viral_seqs <- if (is.data.frame(viral_data)) unique(viral_data$amino_acid) else unique(viral_data)
+      viral_nodes <- intersect(viral_seqs, vertex_names)
+
+      graph_metrics[[paste0(viral_type, "_fraction")]] <- length(viral_nodes) / n_vertices
+
+      if (length(viral_nodes) > 1) {
+        viral_subgraph <- igraph::induced_subgraph(g, viral_nodes)
+        graph_metrics[[paste0(viral_type, "_connectivity")]] <- igraph::edge_density(viral_subgraph)
+      } else {
+        graph_metrics[[paste0(viral_type, "_connectivity")]] <- 0
+      }
+    } else {
+      graph_metrics[[paste0(viral_type, "_fraction")]] <- 0
+      graph_metrics[[paste0(viral_type, "_connectivity")]] <- 0
+    }
+  }
+
+  # Assortativity and mixing (if viral nodes exist)
+  if (all(c("EBV_viral", "CMV_viral") %in% names(node_metrics))) {
+    viral_union <- node_metrics$EBV_viral | node_metrics$CMV_viral
+    viral_union_named <- setNames(viral_union, node_metrics$node_id)
+
+    if (any(viral_union, na.rm = TRUE) && sum(viral_union) >= 2) {
+      graph_metrics$assortativity_viral <- tryCatch(
+        compute_assortativity(g, viral_union_named),
+        error = function(e) NA_real_
+      )
+
+      mix <- tryCatch({
+        mixing_matrix_df(g, ifelse(viral_union, "Viral", "Non-Viral"))
+      }, error = function(e) NULL)
+
+      if (!is.null(mix)) {
+        graph_metrics$mix_viral_viral <- mix %>%
+          dplyr::filter(from == "Viral", to == "Viral") %>%
+          dplyr::pull(frac) %>%
+          first()
+        graph_metrics$mix_viral_nonv <- mix %>%
+          dplyr::filter(from == "Viral", to == "Non-Viral") %>%
+          dplyr::pull(frac) %>%
+          first()
+      }
+    }
+  }
+
+  graph_metrics
+}
+
 
 #' Calculate temporal comparison metrics
 #' @param g Current igraph

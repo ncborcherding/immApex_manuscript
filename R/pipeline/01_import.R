@@ -58,25 +58,42 @@ run_import <- function(cfg, force = FALSE) {
   }
 
   # Step 1: Discover files
-  log_message("[1/4] Discovering repertoire files...")
+  log_message("[1/5] Discovering repertoire files...")
   all_files <- discover_repertoire_files(cfg)
   log_message(sprintf("Found %d repertoire files", length(all_files)))
 
   # Step 2: Process metadata
-  log_message("[2/4] Processing metadata...")
+  log_message("[2/5] Processing metadata...")
   metadata_obj <- process_metadata(cfg, all_files)
 
   # Step 3: Process repertoire files
-  log_message("[3/4] Processing repertoire files...")
+  log_message("[3/5] Processing repertoire files...")
   repertoire_list <- process_repertoire_files(cfg, all_files, processed_dir)
 
   # Step 4: Save processed data
-  log_message("[4/4] Saving processed data...")
+  log_message("[4/5] Saving processed data...")
   saveRDS(metadata_obj, metadata_file)
 
   # Save index for lazy loading
   rep_index <- create_repertoire_index(names(repertoire_list), processed_dir)
   saveRDS(rep_index, repertoire_index_file)
+
+  # Step 5: Load VDJdb reference for viral TCR annotation (if configured)
+  vdjdb_ref <- NULL
+  viral_enabled <- !is.null(cfg$viral) && isTRUE(cfg$viral$enabled)
+  if (viral_enabled) {
+    log_message("[5/5] Loading VDJdb viral reference database...")
+    vdjdb_path <- cfg$viral$vdjdb_path %||% "data/VDJdb/vdjdb.txt"
+    min_score <- cfg$viral$vdjdb_min_score %||% 1
+    antigens <- cfg$viral$antigens %||% c("EBV", "CMV", "HCMV")
+    vdjdb_ref <- load_vdjdb_reference(
+      vdjdb_path = vdjdb_path,
+      min_score = min_score,
+      antigens = antigens
+    )
+  } else {
+    log_message("  VDJdb viral annotation: disabled (set viral.enabled: TRUE in config)")
+  }
 
   # Print summary
   log_message("═══════════════════════════════════════════════════════")
@@ -85,11 +102,15 @@ run_import <- function(cfg, force = FALSE) {
   log_message(sprintf("  Unique patients: %d", length(unique(metadata_obj$meta$sample_id))))
   log_message(sprintf("  Timepoints: %s", paste(sort(unique(metadata_obj$meta$timepoint)), collapse = ", ")))
   log_message(sprintf("  Tissues: %s", paste(unique(metadata_obj$meta$tissue), collapse = ", ")))
+  if (!is.null(vdjdb_ref)) {
+    log_message(sprintf("  VDJdb reference: %d entries loaded", nrow(vdjdb_ref)))
+  }
   log_message("═══════════════════════════════════════════════════════")
 
   list(
     metadata = metadata_obj,
-    repertoire_list = repertoire_list
+    repertoire_list = repertoire_list,
+    vdjdb_ref = vdjdb_ref
   )
 }
 

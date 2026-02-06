@@ -44,12 +44,25 @@ run_networks <- function(cfg, import_results, force = FALSE, parallel = FALSE) {
   dir.create(drtc_dir, recursive = TRUE, showWarnings = FALSE)
 
   # Step 1: Extract DRTC clone lists
-  log_message("[1/2] Extracting DRTC clone lists...")
+  log_message("[1/3] Extracting DRTC clone lists...")
   drtc_clones <- extract_drtc_clones(drtc_meta, repertoire_list, drtc_dir)
   log_message(sprintf("  Extracted DRTC clones for %d patients", length(drtc_clones)))
 
-  # Step 2: Build networks for each combination
-  log_message("[2/2] Building stratified networks...")
+  # Step 2: Extract viral-specific clone lists (EBV/CMV via VDJdb)
+  log_message("[2/3] Extracting viral-specific clone lists...")
+  viral_dir <- file.path(cfg$paths$processed_dir, "Viral")
+  dir.create(viral_dir, recursive = TRUE, showWarnings = FALSE)
+  vdjdb_ref <- import_results$vdjdb_ref
+  viral_clones <- if (!is.null(vdjdb_ref) && nrow(vdjdb_ref) > 0) {
+    extract_viral_clones(vdjdb_ref, repertoire_list, viral_dir)
+  } else {
+    log_message("  VDJdb reference not available - skipping viral extraction")
+    list()
+  }
+  log_message(sprintf("  Extracted viral clones for %d samples", length(viral_clones)))
+
+  # Step 3: Build networks for each combination
+  log_message("[3/3] Building stratified networks...")
 
   patient_ids <- unique(meta$sample_id)
   timepoints <- cfg$filters$time_keep
@@ -82,7 +95,7 @@ run_networks <- function(cfg, import_results, force = FALSE, parallel = FALSE) {
 
   if (nrow(jobs_to_run) == 0) {
     log_message("Network building complete: 0 built, all cached")
-    return(list(drtc_clones = drtc_clones))
+    return(list(drtc_clones = drtc_clones, viral_clones = viral_clones))
   }
 
   # Build networks (parallel or sequential)
@@ -105,6 +118,7 @@ run_networks <- function(cfg, import_results, force = FALSE, parallel = FALSE) {
           subset_meta = subset_meta,
           repertoire_list = repertoire_list,
           drtc_clones = drtc_clones,
+          viral_clones = viral_clones,
           patient = job$patient
         )
 
@@ -142,6 +156,7 @@ run_networks <- function(cfg, import_results, force = FALSE, parallel = FALSE) {
         subset_meta = subset_meta,
         repertoire_list = repertoire_list,
         drtc_clones = drtc_clones,
+        viral_clones = viral_clones,
         patient = job$patient
       )
 
@@ -155,7 +170,7 @@ run_networks <- function(cfg, import_results, force = FALSE, parallel = FALSE) {
   log_message(sprintf("Network building complete: %d built, %d skipped (already exist)",
                       n_built, n_skipped))
 
-  list(drtc_clones = drtc_clones)
+  list(drtc_clones = drtc_clones, viral_clones = viral_clones)
 }
 
 # ==============================================================================
@@ -217,14 +232,99 @@ extract_drtc_clones <- function(drtc_meta, repertoire_list, drtc_dir) {
   drtc_clones
 }
 
+#' Extract viral-specific clone lists from VDJdb for all repertoires
+#'
+#' Matches repertoire clones against VDJdb reference using V-gene + CDR3
+#' composite key (same strategy as DRTC clone extraction).
+#'
+#' @param vdjdb_ref VDJdb reference tibble from load_vdjdb_reference()
+#' @param repertoire_list Named list of all processed repertoires
+#' @param viral_dir Output directory for saving per-sample viral clone RDS files
+#' @return Named list of viral clones keyed by repertoire file name.
+#'   Each entry is list(EBV = tibble(v, amino_acid), CMV = tibble(v, amino_acid))
+extract_viral_clones <- function(vdjdb_ref, repertoire_list, viral_dir) {
+  viral_clones <- list()
+
+  if (is.null(vdjdb_ref) || nrow(vdjdb_ref) == 0) {
+    return(viral_clones)
+  }
+
+  # Pre-compute VDJdb lookup keys by antigen type
+  ebv_entries <- vdjdb_ref %>% dplyr::filter(antigen_type == "EBV")
+  cmv_entries <- vdjdb_ref %>% dplyr::filter(antigen_type == "CMV")
+
+  ebv_keys <- paste(ebv_entries$v_std, ebv_entries$cdr3_beta, sep = ":")
+  cmv_keys <- paste(cmv_entries$v_std, cmv_entries$cdr3_beta, sep = ":")
+
+  # Process each repertoire file
+  for (file_name in names(repertoire_list)) {
+    rep_data <- repertoire_list[[file_name]]
+
+    if (is.null(rep_data) || nrow(rep_data) == 0) next
+    if (!all(c("v", "amino_acid") %in% names(rep_data))) next
+
+    # Create composite lookup key: v:amino_acid
+    rep_keys <- paste(rep_data$v, rep_data$amino_acid, sep = ":")
+
+    # Match against EBV and CMV separately
+    ebv_hits <- rep_keys %in% ebv_keys
+    cmv_hits <- rep_keys %in% cmv_keys
+
+    ebv_clones_df <- rep_data[ebv_hits, ] %>%
+      dplyr::select(dplyr::any_of(c("v", "amino_acid"))) %>%
+      dplyr::distinct()
+
+    cmv_clones_df <- rep_data[cmv_hits, ] %>%
+      dplyr::select(dplyr::any_of(c("v", "amino_acid"))) %>%
+      dplyr::distinct()
+
+    if (nrow(ebv_clones_df) > 0 || nrow(cmv_clones_df) > 0) {
+      # Extract patient ID from file name (e.g., "01R-PBMC-00PreTx_TCRB.tsv" -> "01R")
+      patient_id <- stringr::str_extract(file_name, "^[^-]+")
+
+      if (!patient_id %in% names(viral_clones)) {
+        viral_clones[[patient_id]] <- list()
+      }
+
+      # Accumulate across files for same patient (merge EBV/CMV)
+      if (nrow(ebv_clones_df) > 0) {
+        viral_clones[[patient_id]]$EBV <- dplyr::bind_rows(
+          viral_clones[[patient_id]]$EBV, ebv_clones_df
+        ) %>% dplyr::distinct()
+      }
+      if (nrow(cmv_clones_df) > 0) {
+        viral_clones[[patient_id]]$CMV <- dplyr::bind_rows(
+          viral_clones[[patient_id]]$CMV, cmv_clones_df
+        ) %>% dplyr::distinct()
+      }
+
+      # Save per-file viral clones
+      saveRDS(
+        list(EBV = ebv_clones_df, CMV = cmv_clones_df),
+        file.path(viral_dir, paste0(file_name, "_viral.rds"))
+      )
+    }
+  }
+
+  # Log summary
+  n_patients_ebv <- sum(sapply(viral_clones, function(x) !is.null(x$EBV) && nrow(x$EBV) > 0))
+  n_patients_cmv <- sum(sapply(viral_clones, function(x) !is.null(x$CMV) && nrow(x$CMV) > 0))
+  log_message(sprintf("  VDJdb matches: %d patients with EBV TCRs, %d with CMV TCRs",
+                      n_patients_ebv, n_patients_cmv))
+
+  viral_clones
+}
+
+
 #' Build a single network for one patient-timepoint-tissue combination
 #' @param cfg Configuration
 #' @param subset_meta Metadata for this combination
 #' @param repertoire_list All repertoires
 #' @param drtc_clones DRTC clone lists
+#' @param viral_clones Viral clone lists from VDJdb
 #' @param patient Patient ID
 #' @return Network object or NULL
-build_single_network <- function(cfg, subset_meta, repertoire_list, drtc_clones, patient) {
+build_single_network <- function(cfg, subset_meta, repertoire_list, drtc_clones, viral_clones = list(), patient) {
 
   # Gather repertoires for this combination
   file_names <- subset_meta$file_name
@@ -274,18 +374,31 @@ build_single_network <- function(cfg, subset_meta, repertoire_list, drtc_clones,
       }
     }
 
+    # Package viral labels (parallel to DRTC labels)
+    viral_labels <- NULL
+    if (patient %in% names(viral_clones)) {
+      viral_labels <- list()
+      if (!is.null(viral_clones[[patient]]$EBV) && nrow(viral_clones[[patient]]$EBV) > 0) {
+        viral_labels$EBV_viral <- viral_clones[[patient]]$EBV
+      }
+      if (!is.null(viral_clones[[patient]]$CMV) && nrow(viral_clones[[patient]]$CMV) > 0) {
+        viral_labels$CMV_viral <- viral_clones[[patient]]$CMV
+      }
+    }
+
     # Pre-compute edge keys for faster temporal comparison
     edge_keys <- paste(
       pmin(network_edges$from, network_edges$to),
       pmax(network_edges$from, network_edges$to),
       sep = "-"
     )
-    
+
     list(
       edges = network_edges,
-      edge_keys = edge_keys,  
+      edge_keys = edge_keys,
       node_meta = node_meta,
       drtc_labels = drtc_labels,
+      viral_labels = viral_labels,
       metadata = subset_meta
     )
 
