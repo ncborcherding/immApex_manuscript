@@ -1453,7 +1453,7 @@ generate_size_analysis_figures <- function(plot_df, output_dir) {
         theme_tcr()
 
       path <- file.path(output_dir, sprintf("size_vs_%s.pdf", metric))
-      save_plot(path, p, width = 10, height = 6)
+      save_plot(path, p, width = 6, height = 6)
       figures[[paste0("size_vs_", metric)]] <- path
 
     }, error = function(e) NULL)
@@ -2193,10 +2193,9 @@ generate_prediction_figures_single <- function(plot_df, prediction_results, outp
       log_warning(sprintf("ROC comparison plot failed: %s", e$message))
     })
   }
-  # 2. Feature importance
+  # 2. Feature importance (scaled, showing all model features)
   if (!is.null(prediction_results$importance) &&
-      is.data.frame(prediction_results$importance) &&
-      nrow(prediction_results$importance) > 0) {
+      is.data.frame(prediction_results$importance)) {
     tryCatch({
       imp_df <- prediction_results$importance
 
@@ -2216,44 +2215,82 @@ generate_prediction_figures_single <- function(plot_df, prediction_results, outp
 
       # Ensure coefficient column exists for direction
       if (!"coefficient" %in% names(imp_df)) {
-        imp_df$coefficient <- imp_df$importance  # Assume positive if not available
+        imp_df$coefficient <- imp_df$importance
       }
 
-      # Filter and prepare for plotting
+      # Include ALL features_used in the model, even those regularized to zero
+      if (!is.null(prediction_results$features_used)) {
+        all_features <- prediction_results$features_used
+        missing_features <- setdiff(all_features, imp_df$feature)
+        if (length(missing_features) > 0) {
+          zero_df <- tibble::tibble(
+            feature = missing_features,
+            coefficient = 0,
+            importance = 0
+          )
+          # Bind only columns that exist in both
+          shared_cols <- intersect(names(imp_df), names(zero_df))
+          imp_df <- dplyr::bind_rows(imp_df[, shared_cols], zero_df[, shared_cols])
+        }
+      }
+
+      # Prepare for plotting - keep all features
       imp_df <- imp_df %>%
-        dplyr::filter(!is.na(importance), importance > 0) %>%
+        dplyr::filter(!is.na(importance)) %>%
         dplyr::arrange(dplyr::desc(importance)) %>%
         head(15) %>%
         dplyr::mutate(
-          feature_label = gsub("_", " ", feature),
-          direction = ifelse(coefficient > 0, "Higher = More Risk", "Higher = Less Risk")
+          feature_label = gsub("_resid$", "", feature),
+          feature_label = gsub("_", " ", feature_label),
+          feature_label = tools::toTitleCase(feature_label),
+          direction = dplyr::case_when(
+            coefficient > 0  ~ "Higher = More Risk",
+            coefficient < 0  ~ "Higher = Less Risk",
+            TRUE             ~ "Regularized to Zero"
+          ),
+          # Scale importance to 0-100 for readability
+          importance_scaled = if (max(importance) > 0) {
+            100 * importance / max(importance)
+          } else {
+            importance
+          }
         )
 
       if (nrow(imp_df) > 0) {
-        p <- ggplot2::ggplot(imp_df, ggplot2::aes(x = reorder(feature_label, importance),
-                                                    y = importance, fill = direction)) +
-          ggplot2::geom_col(alpha = 0.8) +
-          ggplot2::coord_flip() +
-          ggplot2::scale_fill_manual(values = get_colors("risk_direction", cfg)) +
+        risk_cols <- get_colors("risk_direction", cfg)
+        # Add a neutral color for zero-coefficient features
+        fill_vals <- c(risk_cols, "Regularized to Zero" = "#999999")
+
+        p <- ggplot2::ggplot(imp_df, ggplot2::aes(x = reorder(feature_label, importance_scaled),
+                                                    y = importance_scaled, fill = direction)) +
+          ggplot2::geom_col(width = 0.7) +
+          ggplot2::geom_text(ggplot2::aes(label = sprintf("%.3f", importance)),
+                             hjust = -0.15, size = 3.2) +
+          ggplot2::coord_flip(clip = "off") +
+          ggplot2::scale_fill_manual(values = fill_vals,
+                                     drop = FALSE) +
+          ggplot2::scale_y_continuous(expand = ggplot2::expansion(mult = c(0, 0.25))) +
           ggplot2::labs(
-            title = "Feature Importance for Outcome Prediction",
-            subtitle = "Absolute coefficient values from elastic net model",
             x = "",
-            y = "Importance (|coefficient|)",
+            y = "Relative Importance (%)",
             fill = "Effect Direction"
           ) +
           theme_tcr() +
-          ggplot2::theme(legend.position = "bottom")
+          ggplot2::theme(
+            legend.position = "bottom",
+            plot.title = ggplot2::element_blank(),
+            plot.subtitle = ggplot2::element_blank()
+          )
 
         # Create output directory if needed
         dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
 
         path <- file.path(output_dir, "feature_importance.pdf")
-        save_plot(path, p, width = 10, height = 8)
+        save_plot(path, p, width = 7, height = 4)
         figures$feature_importance <- path
         log_message(sprintf("  Saved feature importance plot: %s", basename(path)))
       } else {
-        log_warning("  No non-zero feature importance values to plot")
+        log_warning("  No feature importance values to plot")
       }
 
     }, error = function(e) {
@@ -2293,27 +2330,39 @@ generate_prediction_figures_single <- function(plot_df, prediction_results, outp
     }, error = function(e) NULL)
   }
 
-  # 4. Predicted probability distribution
+  # 4. Predicted probability distribution (density)
   if (!is.null(prediction_results$patient_predictions)) {
     tryCatch({
       pred_df <- prediction_results$patient_predictions
-    
+
+      binary_cols <- get_colors("binary_outcome", cfg)
+
       p <- ggplot2::ggplot(pred_df, ggplot2::aes(x = predicted_prob, fill = status_3mo)) +
-        ggplot2::geom_histogram(bins = 15, alpha = 0.7, position = "identity") +
+        ggplot2::geom_density(alpha = 0.5, color = NA) +
+        ggplot2::geom_rug(ggplot2::aes(color = status_3mo), alpha = 0.7, length = ggplot2::unit(0.03, "npc")) +
         ggplot2::geom_vline(xintercept = prediction_results$optimal_threshold,
-                            linetype = "dashed", color = get_colors("model", cfg)["Network-Only"], linewidth = 1) +
-        ggplot2::scale_fill_manual(values = get_colors("outcome", cfg)) +
+                            linetype = "dashed", color = "grey30", linewidth = 0.8) +
+        ggplot2::annotate("text",
+                          x = prediction_results$optimal_threshold + 0.02,
+                          y = Inf, vjust = 1.5, hjust = 0,
+                          label = sprintf("Threshold = %.3f", prediction_results$optimal_threshold),
+                          size = 3.2, color = "grey30") +
+        ggplot2::scale_fill_manual(values = binary_cols) +
+        ggplot2::scale_color_manual(values = binary_cols, guide = "none") +
         ggplot2::labs(
-          title = "Distribution of Predicted Rejection Probabilities",
-          subtitle = "Red dashed line = optimal classification threshold",
           x = "Predicted Probability of Rejection",
-          y = "Number of Patients",
+          y = "Density",
           fill = "Actual Outcome"
         ) +
-        theme_tcr()
+        theme_tcr() +
+        ggplot2::theme(
+          legend.position = "bottom",
+          plot.title = ggplot2::element_blank(),
+          plot.subtitle = ggplot2::element_blank()
+        )
 
       path <- file.path(output_dir, "predicted_probability_distribution.pdf")
-      save_plot(path, p, width = 10, height = 6)
+      save_plot(path, p, width = 7, height = 5)
       figures$prob_dist <- path
 
     }, error = function(e) NULL)
@@ -2390,21 +2439,21 @@ generate_prediction_figures_single <- function(plot_df, prediction_results, outp
       p <- ggplot2::ggplot(conf_df, ggplot2::aes(x = Actual, y = Predicted, fill = Freq)) +
         ggplot2::geom_tile(color = "white", linewidth = 2) +
         ggplot2::geom_text(ggplot2::aes(label = sprintf("%d\n(%.1f%%)", Freq, Percentage)),
-                           size = 6, fontface = "bold") +
-        ggplot2::scale_fill_gradient(low = "white", high = get_colors("model", cfg)["Combined"]) +
+                           size = 5.5, fontface = "bold") +
+        ggplot2::scale_fill_gradient(low = "white", high = "#0072B2", guide = "none") +
         ggplot2::labs(
-          title = "Confusion Matrix",
-          subtitle = sprintf("Optimal threshold = %.3f", threshold),
           x = "Actual Outcome",
-          y = "Predicted Outcome",
-          fill = "Count"
+          y = "Predicted Outcome"
         ) +
         theme_tcr() +
-        ggplot2::theme(legend.position = "none") +
+        ggplot2::theme(
+          plot.title = ggplot2::element_blank(),
+          plot.subtitle = ggplot2::element_blank()
+        ) +
         ggplot2::coord_equal()
 
       path <- file.path(output_dir, "confusion_matrix.pdf")
-      save_plot(path, p, width = 8, height = 7)
+      save_plot(path, p, width = 5.5, height = 5)
       figures$confusion_matrix <- path
       log_message("  Created confusion matrix visualization")
 
@@ -3997,45 +4046,24 @@ generate_representative_network_figures <- function(plot_df, cfg, output_dir) {
     needs_sampling <- full_n_nodes > max_nodes
 
     if (needs_sampling) {
-      # Get giant component first (if smaller networks have no giant component issues)
-      components <- igraph::components(g)
-      giant_idx <- which.max(components$csize)
-      g_work <- igraph::induced_subgraph(g, which(components$membership == giant_idx))
+      # Use degree-weighted sampling from the full network to preserve structure
+      # and guarantee exactly max_nodes nodes in the output
+      degrees <- igraph::degree(g)
+      current_nodes <- full_n_nodes
 
-      current_nodes <- igraph::vcount(g_work)
+      # Weight by degree (higher degree = more likely to be sampled)
+      # This preserves hub structure and general topology
+      probs <- (degrees + 1) / sum(degrees + 1)
 
-      # If still larger than target, subsample to EXACTLY max_nodes
-      if (current_nodes > max_nodes) {
+      # Sample EXACTLY max_nodes nodes
+      sampled_indices <- sample(seq_len(current_nodes), size = max_nodes,
+                                 prob = probs, replace = FALSE)
 
-        # Use degree-weighted sampling to preserve structure
-        # This is more reliable than community-based sampling for exact counts
-        degrees <- igraph::degree(g_work)
+      g_viz <- igraph::induced_subgraph(g, sampled_indices)
 
-        # Get node names (or indices if no names)
-        node_names <- igraph::V(g_work)$name
-        if (is.null(node_names) || length(node_names) == 0) {
-          node_names <- as.character(seq_len(current_nodes))
-        }
-
-        # Weight by degree (higher degree = more likely to be sampled)
-        # This preserves hub structure and general topology
-        probs <- (degrees + 1) / sum(degrees + 1)
-
-        # Sample EXACTLY max_nodes nodes
-        sampled_indices <- sample(seq_len(current_nodes), size = max_nodes,
-                                   prob = probs, replace = FALSE)
-
-        g_viz <- igraph::induced_subgraph(g_work, sampled_indices)
-
-        # Verify exact count
-        if (igraph::vcount(g_viz) != max_nodes) {
-          # Fallback: direct vertex sampling if induced_subgraph changed count
-          g_viz <- igraph::induced_subgraph(g_work, sort(sampled_indices)[1:max_nodes])
-        }
-
-      } else {
-        # Giant component is already at or below target
-        g_viz <- g_work
+      # Verify exact count
+      if (igraph::vcount(g_viz) != max_nodes) {
+        g_viz <- igraph::induced_subgraph(g, sort(sampled_indices)[1:max_nodes])
       }
     } else {
       # Network is already smaller than or equal to target - use full network
@@ -5251,24 +5279,36 @@ generate_size_normalization_comparison <- function(unified_df, cfg, output_dir =
     })
 
     if (nrow(comparison_data) > 0) {
+      # Clean metric labels for facet rows
+      comparison_data <- comparison_data %>%
+        dplyr::mutate(
+          metric_label = gsub("_", " ", metric),
+          metric_label = tools::toTitleCase(metric_label)
+        )
+
+      outcome_cols <- get_colors("outcome", cfg)
+
       p_comparison <- ggplot2::ggplot(comparison_data,
                                        ggplot2::aes(x = log_n_nodes, y = value)) +
         ggplot2::geom_point(ggplot2::aes(color = status_3mo), alpha = 0.4, size = 1) +
-        ggplot2::geom_smooth(method = "lm", se = TRUE, color = "black", linewidth = 0.8) +
-        ggplot2::facet_grid(metric ~ version, scales = "free_y") +
-        ggplot2::scale_color_manual(values = OUTCOME_COLORS) +
+        ggplot2::geom_smooth(method = "lm", se = TRUE, color = "grey20", linewidth = 0.7) +
+        ggplot2::facet_grid(metric_label ~ version, scales = "free_y") +
+        ggplot2::scale_color_manual(values = outcome_cols) +
         ggplot2::labs(
-          title = "Size Normalization Methods Comparison",
-          subtitle = "Black line = relationship with size (should be flat after correction)",
-          x = "log10(Number of Nodes)",
+          x = expression(log[10](Number~of~Nodes)),
           y = "Metric Value",
           color = "Outcome"
         ) +
         theme_tcr() +
-        ggplot2::theme(legend.position = "bottom")
+        ggplot2::theme(
+          legend.position = "bottom",
+          plot.title = ggplot2::element_blank(),
+          plot.subtitle = ggplot2::element_blank(),
+          strip.text.y = ggplot2::element_text(size = 9, angle = 0, hjust = 0)
+        )
 
       path <- file.path(output_dir, "normalization_methods_comparison.pdf")
-      save_plot(path, p_comparison, width = 12, height = 10)
+      save_plot(path, p_comparison, width = 9, height = 8)
       figures$methods_comparison <- path
     }
   }, error = function(e) {
@@ -6317,33 +6357,59 @@ generate_network_nonrandomness_figures <- function(unified_df, cfg, output_dir =
       dplyr::mutate(
         metric_clean = gsub("^z_", "", metric),
         metric_clean = gsub("_", " ", metric_clean),
-        metric_clean = tools::toTitleCase(metric_clean)
+        metric_clean = tools::toTitleCase(metric_clean),
+        # Signed log10 transform to compress extreme z-scores for visualization
+        z_transformed = sign(z_score) * log10(1 + abs(z_score))
       )
 
     if (nrow(violin_data) > 0) {
+      # Custom axis breaks and labels that map back to original z-score scale
+      z_breaks_orig <- c(-100, -10, -1.96, 0, 1.96, 10, 100, 1000, 10000)
+      z_breaks_trans <- sign(z_breaks_orig) * log10(1 + abs(z_breaks_orig))
+      z_labels <- c("-100", "-10", "-1.96", "0", "1.96", "10", "100", "1k", "10k")
+
+      # Filter to range with data
+      data_range <- range(violin_data$z_transformed, na.rm = TRUE)
+      keep <- z_breaks_trans >= data_range[1] * 1.05 & z_breaks_trans <= data_range[2] * 1.05
+      z_breaks_trans <- z_breaks_trans[keep]
+      z_labels <- z_labels[keep]
+
+      # Reference lines on transformed scale
+      zero_trans <- 0
+      sig_trans <- sign(c(-1.96, 1.96)) * log10(1 + abs(c(-1.96, 1.96)))
+
       p_violin <- ggplot2::ggplot(
         violin_data,
-        ggplot2::aes(x = z_score, y = reorder(metric_clean, z_score, FUN = median),
+        ggplot2::aes(x = z_transformed,
+                     y = reorder(metric_clean, z_transformed, FUN = median),
                      fill = tissue)
       ) +
-        ggplot2::geom_violin(alpha = 0.6, scale = "width", position = ggplot2::position_dodge(width = 0.8)) +
-        ggplot2::geom_boxplot(width = 0.15, alpha = 0.8, outlier.size = 0.5,
-                              position = ggplot2::position_dodge(width = 0.8)) +
-        ggplot2::geom_vline(xintercept = 0, linetype = "dashed", color = "red", linewidth = 1) +
-        ggplot2::geom_vline(xintercept = c(-1.96, 1.96), linetype = "dotted", color = "gray50") +
+        ggplot2::geom_violin(alpha = 0.5, scale = "width",
+                             position = ggplot2::position_dodge(width = 0.8),
+                             color = NA) +
+        ggplot2::geom_boxplot(width = 0.15, alpha = 0.8, outlier.size = 0.3,
+                              position = ggplot2::position_dodge(width = 0.8),
+                              color = "grey30", linewidth = 0.3) +
+        ggplot2::geom_vline(xintercept = zero_trans,
+                            linetype = "dashed", color = "grey40", linewidth = 0.6) +
+        ggplot2::geom_vline(xintercept = sig_trans,
+                            linetype = "dotted", color = "grey60", linewidth = 0.5) +
         ggplot2::scale_fill_manual(values = tissue_colors) +
+        ggplot2::scale_x_continuous(breaks = z_breaks_trans, labels = z_labels) +
         ggplot2::labs(
-          title = "TCR Network Metrics Deviate Systematically from Random Expectation",
-          subtitle = "Z-scores vs Erdos-Renyi null models | Red: z=0 (random) | Gray: |z|=1.96 (p=0.05)",
-          x = "Z-score (observed - null mean) / null SD",
-          y = "Network Metric",
+          x = "Z-score (signed log scale)",
+          y = "",
           fill = "Tissue"
         ) +
         theme_tcr() +
-        ggplot2::theme(legend.position = "bottom")
+        ggplot2::theme(
+          legend.position = "bottom",
+          plot.title = ggplot2::element_blank(),
+          plot.subtitle = ggplot2::element_blank()
+        )
 
       path <- file.path(output_dir, "zscore_distribution_violin.pdf")
-      save_plot(path, p_violin, width = 12, height = max(8, length(z_cols) * 0.6))
+      save_plot(path, p_violin, width = 8, height = max(5, length(z_cols) * 0.45))
       figures$zscore_violin <- path
       log_message(sprintf("    Saved: %s", basename(path)))
     }
@@ -6377,34 +6443,43 @@ generate_network_nonrandomness_figures <- function(unified_df, cfg, output_dir =
       )
 
     if (nrow(prop_sig_data) > 0) {
-      # Add text color column for contrast against viridis fill
+      # Use config sequential gradient for fill
+      seq_grad <- get_gradient("sequential", cfg)
+
+      # Text color for contrast: dark on light fills, white on dark fills
       prop_sig_data <- prop_sig_data %>%
-        dplyr::mutate(text_color = ifelse(prop_sig > 50, "white", "black"))
+        dplyr::mutate(text_color = ifelse(prop_sig > 60, "white", "grey20"))
 
       p_prop <- ggplot2::ggplot(
         prop_sig_data,
         ggplot2::aes(x = tissue, y = reorder(metric_clean, prop_sig), fill = prop_sig)
       ) +
-        ggplot2::geom_tile(color = "white", linewidth = 1) +
+        ggplot2::geom_tile(color = "white", linewidth = 1.5) +
         ggplot2::geom_text(
-          ggplot2::aes(label = sprintf("%.0f%%\n(n=%d)", prop_sig, n_total),
+          ggplot2::aes(label = sprintf("%.0f%%", prop_sig),
                        color = text_color),
-          size = 3.2, show.legend = FALSE
+          size = 3.5, fontface = "bold", show.legend = FALSE
         ) +
         ggplot2::scale_color_identity() +
-        viridis::scale_fill_viridis(option = "D", name = "% Significant\n(|z| > 1.96)",
-                                    limits = c(0, 100)) +
+        ggplot2::scale_fill_gradient2(
+          low = seq_grad["low"], mid = seq_grad["mid"], high = seq_grad["high"],
+          midpoint = 50, limits = c(0, 100),
+          name = "% Significant\n(|z| > 1.96)"
+        ) +
         ggplot2::labs(
-          title = "Network Non-Randomness is Pervasive Across Metrics and Tissues",
-          subtitle = "% of networks significantly different from Erdos-Renyi null model (|z| > 1.96)",
           x = "Tissue",
-          y = "Network Metric"
+          y = ""
         ) +
         theme_tcr() +
-        ggplot2::theme(axis.text.y = ggplot2::element_text(size = 9))
+        ggplot2::theme(
+          plot.title = ggplot2::element_blank(),
+          plot.subtitle = ggplot2::element_blank(),
+          axis.text.y = ggplot2::element_text(size = 9),
+          legend.position = "right"
+        )
 
       path <- file.path(output_dir, "proportion_significant_heatmap.pdf")
-      save_plot(path, p_prop, width = 10, height = max(8, length(z_cols) * 0.5))
+      save_plot(path, p_prop, width = 5.5, height = max(5, length(z_cols) * 0.42))
       figures$prop_significant <- path
       log_message(sprintf("    Saved: %s", basename(path)))
     }

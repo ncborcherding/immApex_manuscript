@@ -2154,22 +2154,37 @@ generate_residualization_diagnostics <- function(
     })
 
     if (nrow(plot_data) > 0) {
+      # Clean metric labels for facet rows
+      plot_data <- plot_data %>%
+        dplyr::mutate(
+          metric_label = gsub("_", " ", metric),
+          metric_label = tools::toTitleCase(metric_label)
+        )
+
+      # Colorblind-safe: Vermillion for Original, Blue for Residualized
+      type_colors <- c("Original" = "#D55E00", "Residualized" = "#0072B2")
+
       p_before_after <- ggplot2::ggplot(plot_data,
-                                         ggplot2::aes(x = log_n_nodes, y = value)) +
-        ggplot2::geom_point(alpha = 0.3, size = 0.8) +
-        ggplot2::geom_smooth(method = "lm", se = TRUE, color = "red", linewidth = 0.8) +
-        ggplot2::facet_grid(metric ~ type, scales = "free_y") +
+                                         ggplot2::aes(x = log_n_nodes, y = value, color = type)) +
+        ggplot2::geom_point(alpha = 0.2, size = 0.6, show.legend = FALSE) +
+        ggplot2::geom_smooth(method = "lm", se = TRUE, linewidth = 0.7) +
+        ggplot2::facet_grid(metric_label ~ type, scales = "free_y") +
+        ggplot2::scale_color_manual(values = type_colors) +
         ggplot2::labs(
-          title = "Size Normalization Effect: Before vs After Residualization",
-          subtitle = "Red line shows linear relationship; flat line after = effective correction",
-          x = "log10(Number of Nodes)",
+          x = expression(log[10](Number~of~Nodes)),
           y = "Metric Value"
         ) +
         theme_tcr() +
-        ggplot2::theme(strip.text = ggplot2::element_text(size = 9))
+        ggplot2::theme(
+          strip.text = ggplot2::element_text(size = 9),
+          strip.text.y = ggplot2::element_text(angle = 0, hjust = 0),
+          plot.title = ggplot2::element_blank(),
+          plot.subtitle = ggplot2::element_blank(),
+          legend.position = "none"
+        )
 
       path <- file.path(output_dir, "residualization_before_after.pdf")
-      save_plot(path, p_before_after, width = 10, height = 12)
+      save_plot(path, p_before_after, width = 8, height = 10)
       results$figures$before_after <- path
     }
   }, error = function(e) {
@@ -2192,22 +2207,32 @@ generate_residualization_diagnostics <- function(
     })
 
     if (nrow(resid_fitted_data) > 0) {
+      # Clean metric labels
+      resid_fitted_data <- resid_fitted_data %>%
+        dplyr::mutate(
+          metric_label = gsub("_", " ", metric),
+          metric_label = tools::toTitleCase(metric_label)
+        )
+
       p_resid_fitted <- ggplot2::ggplot(resid_fitted_data,
                                          ggplot2::aes(x = fitted, y = residuals)) +
-        ggplot2::geom_point(alpha = 0.3, size = 0.8) +
-        ggplot2::geom_hline(yintercept = 0, linetype = "dashed", color = "red") +
-        ggplot2::geom_smooth(method = "loess", se = TRUE, color = "blue", linewidth = 0.8) +
-        ggplot2::facet_wrap(~metric, scales = "free", ncol = 3) +
+        ggplot2::geom_point(alpha = 0.2, size = 0.6, color = "grey50") +
+        ggplot2::geom_hline(yintercept = 0, linetype = "dashed", color = "grey40", linewidth = 0.5) +
+        ggplot2::geom_smooth(method = "loess", se = TRUE, color = "#0072B2", linewidth = 0.7) +
+        ggplot2::facet_wrap(~ metric_label, scales = "free", ncol = 3) +
         ggplot2::labs(
-          title = "Residuals vs Fitted Values (Linearity Diagnostic)",
-          subtitle = "Blue line should be flat if linear assumption holds",
           x = "Fitted Values",
           y = "Residuals"
         ) +
-        theme_tcr()
+        theme_tcr() +
+        ggplot2::theme(
+          plot.title = ggplot2::element_blank(),
+          plot.subtitle = ggplot2::element_blank(),
+          strip.text = ggplot2::element_text(size = 9)
+        )
 
       path <- file.path(output_dir, "residualization_linearity_check.pdf")
-      save_plot(path, p_resid_fitted, width = 12, height = 8)
+      save_plot(path, p_resid_fitted, width = 10, height = 7)
       results$figures$linearity <- path
     }
   }, error = function(e) {
@@ -2221,34 +2246,50 @@ generate_residualization_diagnostics <- function(
   tryCatch({
     if (!is.null(diagnostic_summary) && nrow(diagnostic_summary) > 0) {
       heatmap_data <- diagnostic_summary %>%
-        dplyr::select(metric, r_before, r_after) %>%
+        dplyr::mutate(
+          metric_label = gsub("_", " ", metric),
+          metric_label = tools::toTitleCase(metric_label)
+        ) %>%
+        dplyr::select(metric_label, r_before, r_after) %>%
         tidyr::pivot_longer(cols = c(r_before, r_after),
                             names_to = "stage", values_to = "correlation") %>%
         dplyr::mutate(stage = factor(stage, levels = c("r_before", "r_after"),
                                      labels = c("Before", "After")))
 
+      # Diverging gradient from config: Vermillion (negative) through white to Blue (positive)
+      div_grad <- if (!is.null(cfg)) get_gradient("diverging", cfg) else
+        c(low = "#D55E00", mid = "#F5F5F5", high = "#0072B2")
+
+      # Text color for contrast
+      heatmap_data <- heatmap_data %>%
+        dplyr::mutate(text_color = ifelse(abs(correlation) > 0.5, "white", "grey20"))
+
       p_heatmap <- ggplot2::ggplot(heatmap_data,
-                                    ggplot2::aes(x = stage, y = metric, fill = correlation)) +
-        ggplot2::geom_tile(color = "white", linewidth = 1) +
-        ggplot2::geom_text(ggplot2::aes(label = sprintf("%.2f", correlation)),
-                          color = "white", size = 4, fontface = "bold") +
-        ggplot2::scale_fill_gradient2(low = "#3498DB", mid = "white", high = "#E74C3C",
+                                    ggplot2::aes(x = stage, y = metric_label, fill = correlation)) +
+        ggplot2::geom_tile(color = "white", linewidth = 1.5) +
+        ggplot2::geom_text(ggplot2::aes(label = sprintf("%.2f", correlation),
+                                        color = text_color),
+                          size = 4, fontface = "bold", show.legend = FALSE) +
+        ggplot2::scale_color_identity() +
+        ggplot2::scale_fill_gradient2(low = div_grad["low"], mid = div_grad["mid"],
+                                       high = div_grad["high"],
                                        midpoint = 0, limits = c(-1, 1),
                                        name = "Correlation\nwith Size") +
         ggplot2::labs(
-          title = "Size Correlation: Before vs After Residualization",
-          subtitle = "Values should approach 0 after correction",
-          x = "Stage",
-          y = "Metric"
+          x = "",
+          y = ""
         ) +
         theme_tcr() +
         ggplot2::theme(
           axis.text.y = ggplot2::element_text(size = 10),
-          panel.grid = ggplot2::element_blank()
+          panel.grid = ggplot2::element_blank(),
+          plot.title = ggplot2::element_blank(),
+          plot.subtitle = ggplot2::element_blank(),
+          legend.position = "right"
         )
 
       path <- file.path(output_dir, "residualization_correlation_heatmap.pdf")
-      save_plot(path, p_heatmap, width = 6, height = 8)
+      save_plot(path, p_heatmap, width = 5, height = 6)
       results$figures$heatmap <- path
     }
   }, error = function(e) {
@@ -2261,30 +2302,39 @@ generate_residualization_diagnostics <- function(
 
   tryCatch({
     if (!is.null(diagnostic_summary) && nrow(diagnostic_summary) > 0) {
-      p_variance <- ggplot2::ggplot(diagnostic_summary,
-                                     ggplot2::aes(x = reorder(metric, pct_variance_explained),
+      # Clean metric labels
+      diag_plot <- diagnostic_summary %>%
+        dplyr::mutate(
+          metric_label = gsub("_", " ", metric),
+          metric_label = tools::toTitleCase(metric_label),
+          # Colorblind-safe: Vermillion for high size-dependence, Blue for low
+          high_dependence = pct_variance_explained > 25
+        )
+
+      p_variance <- ggplot2::ggplot(diag_plot,
+                                     ggplot2::aes(x = reorder(metric_label, pct_variance_explained),
                                                  y = pct_variance_explained,
-                                                 fill = pct_variance_explained > 25)) +
-        ggplot2::geom_col() +
+                                                 fill = high_dependence)) +
+        ggplot2::geom_col(width = 0.7) +
         ggplot2::geom_hline(yintercept = c(10, 25, 50), linetype = "dashed",
-                           color = c("gray60", "orange", "red"), linewidth = 0.5) +
+                           color = "grey50", linewidth = 0.4) +
         ggplot2::coord_flip() +
-        ggplot2::scale_fill_manual(values = c("TRUE" = "#E74C3C", "FALSE" = "#3498DB"),
-                                    guide = "none") +
+        ggplot2::scale_fill_manual(values = c("TRUE" = "#D55E00", "FALSE" = "#0072B2"),
+                                    labels = c("TRUE" = "> 25%", "FALSE" = "\u2264 25%"),
+                                    name = "Size Dependence") +
         ggplot2::labs(
-          title = "Variance Explained by Network Size",
-          subtitle = "Red bars (>25%) indicate metrics requiring normalization",
-          x = "Metric",
+          x = "",
           y = "% Variance Explained by log(N)"
         ) +
-        ggplot2::annotate("text", x = 0.5, y = 50, label = "Critical (>50%)",
-                         hjust = 0, size = 3, color = "red") +
-        ggplot2::annotate("text", x = 0.5, y = 25, label = "High (>25%)",
-                         hjust = 0, size = 3, color = "orange") +
-        theme_tcr()
+        theme_tcr() +
+        ggplot2::theme(
+          plot.title = ggplot2::element_blank(),
+          plot.subtitle = ggplot2::element_blank(),
+          legend.position = "bottom"
+        )
 
       path <- file.path(output_dir, "residualization_variance_explained.pdf")
-      save_plot(path, p_variance, width = 8, height = 6)
+      save_plot(path, p_variance, width = 7, height = 5)
       results$figures$variance <- path
     }
   }, error = function(e) {
@@ -2811,33 +2861,51 @@ visualize_all_residual_metrics <- function(
 
   tryCatch({
     plot_data <- summary_stats %>%
-      dplyr::select(metric, r_raw, r_residualized) %>%
+      dplyr::mutate(
+        metric_label = gsub("_", " ", metric),
+        metric_label = tools::toTitleCase(metric_label)
+      ) %>%
+      dplyr::select(metric_label, r_raw, r_residualized) %>%
       tidyr::pivot_longer(cols = c(r_raw, r_residualized),
                           names_to = "type", values_to = "correlation") %>%
       dplyr::mutate(
         type = factor(type, levels = c("r_raw", "r_residualized"),
-                      labels = c("Original", "Residualized")),
-        metric = factor(metric, levels = summary_stats$metric[order(abs(summary_stats$r_raw), decreasing = TRUE)])
+                      labels = c("Original", "Residualized"))
       )
 
+    # Colorblind-safe: Vermillion for Original, Blue for Residualized
+    type_colors <- c("Original" = "#D55E00", "Residualized" = "#0072B2")
+
+    # Order by absolute original correlation
+    metric_order <- summary_stats %>%
+      dplyr::mutate(
+        metric_label = gsub("_", " ", metric),
+        metric_label = tools::toTitleCase(metric_label)
+      ) %>%
+      dplyr::arrange(abs(r_raw)) %>%
+      dplyr::pull(metric_label)
+    plot_data$metric_label <- factor(plot_data$metric_label, levels = metric_order)
+
     p_correlation_bars <- ggplot2::ggplot(plot_data,
-                                           ggplot2::aes(x = metric, y = correlation, fill = type)) +
-      ggplot2::geom_bar(stat = "identity", position = "dodge", alpha = 0.8) +
-      ggplot2::geom_hline(yintercept = c(-0.1, 0.1), linetype = "dashed", color = "gray50") +
-      ggplot2::scale_fill_manual(values = c("Original" = "#E74C3C", "Residualized" = "#27AE60"),
-                                  name = "Metric Type") +
+                                           ggplot2::aes(x = metric_label, y = correlation, fill = type)) +
+      ggplot2::geom_bar(stat = "identity", position = "dodge", width = 0.7) +
+      ggplot2::geom_hline(yintercept = c(-0.1, 0.1), linetype = "dashed", color = "grey50",
+                          linewidth = 0.4) +
+      ggplot2::scale_fill_manual(values = type_colors, name = "") +
       ggplot2::coord_flip() +
       ggplot2::labs(
-        title = "Correlation with Network Size: Before vs After Residualization",
-        subtitle = "Dashed lines show ±0.1 threshold for effective correction",
-        x = "Metric",
-        y = "Correlation with log10(n_nodes)"
+        x = "",
+        y = expression(Correlation~with~log[10](n[nodes]))
       ) +
       theme_tcr() +
-      ggplot2::theme(legend.position = "bottom")
+      ggplot2::theme(
+        legend.position = "bottom",
+        plot.title = ggplot2::element_blank(),
+        plot.subtitle = ggplot2::element_blank()
+      )
 
     path <- file.path(output_dir, "residual_correlation_comparison.pdf")
-    save_plot(path, p_correlation_bars, width = 10, height = max(6, 0.4 * length(available_metrics)))
+    save_plot(path, p_correlation_bars, width = 8, height = max(5, 0.35 * length(available_metrics)))
     results$figures$correlation_bars <- path
 
   }, error = function(e) {
@@ -2862,34 +2930,43 @@ visualize_all_residual_metrics <- function(
                                     labels = c("Original", "Residualized")))
     })
 
+    # Clean metric labels for facet strips
+    scatter_data <- scatter_data %>%
+      dplyr::mutate(
+        metric_label = gsub("_", " ", metric),
+        metric_label = tools::toTitleCase(metric_label)
+      )
+
     # Calculate optimal number of rows/columns
     n_metrics <- length(available_metrics)
     n_cols <- min(4, n_metrics)
     n_rows <- ceiling(n_metrics / n_cols)
 
+    # Colorblind-friendly palette from Wong (2011):
+    # Vermillion for original (size-confounded), Blue for residualized (corrected)
+    type_colors <- c("Original" = "#D55E00", "Residualized" = "#0072B2")
+
     # Use GAM smoother to show actual non-linear fit for Original,
     # and linear for Residualized (which should be flat)
     p_scatter_grid <- ggplot2::ggplot(scatter_data,
                                        ggplot2::aes(x = log_n_nodes, y = value, color = type)) +
-      ggplot2::geom_point(alpha = 0.2, size = 0.5) +
-      # Use GAM for original (shows non-linear relationship), linear for residualized
+      ggplot2::geom_point(alpha = 0.15, size = 0.5) +
       ggplot2::geom_smooth(data = dplyr::filter(scatter_data, type == "Original"),
                            method = "gam", formula = y ~ s(x, bs = "cs"),
-                           se = FALSE, linewidth = 1) +
+                           se = FALSE, linewidth = 0.9) +
       ggplot2::geom_smooth(data = dplyr::filter(scatter_data, type == "Residualized"),
-                           method = "lm", se = FALSE, linewidth = 1) +
-      ggplot2::facet_wrap(~ metric, scales = "free_y", ncol = n_cols) +
-      ggplot2::scale_color_manual(values = c("Original" = "#E74C3C", "Residualized" = "#27AE60"),
-                                   name = "Metric Type") +
+                           method = "lm", se = FALSE, linewidth = 0.9) +
+      ggplot2::facet_wrap(~ metric_label, scales = "free_y", ncol = n_cols) +
+      ggplot2::scale_color_manual(values = type_colors, name = "") +
       ggplot2::labs(
-        title = "Size Normalization Effect Across All Metrics (GAM fit for Original)",
-        subtitle = "Original metrics (red) show size dependence; Residualized (green) should be flat",
-        x = "log10(Number of Nodes)",
+        x = expression(log[10](Number~of~Nodes)),
         y = "Metric Value"
       ) +
       theme_tcr() +
       ggplot2::theme(
         legend.position = "bottom",
+        plot.title = ggplot2::element_blank(),
+        plot.subtitle = ggplot2::element_blank(),
         strip.text = ggplot2::element_text(size = 8)
       )
 
@@ -2907,7 +2984,11 @@ visualize_all_residual_metrics <- function(
 
   tryCatch({
     heatmap_data <- summary_stats %>%
-      dplyr::select(metric, pct_variance_size, cor_reduction_pct, correction_effective) %>%
+      dplyr::mutate(
+        metric_label = gsub("_", " ", metric),
+        metric_label = tools::toTitleCase(metric_label)
+      ) %>%
+      dplyr::select(metric_label, pct_variance_size, cor_reduction_pct, correction_effective) %>%
       dplyr::mutate(
         effectiveness_score = dplyr::case_when(
           correction_effective & pct_variance_size > 25 ~ "Effective (needed)",
@@ -2915,38 +2996,40 @@ visualize_all_residual_metrics <- function(
           !correction_effective & pct_variance_size > 25 ~ "Needs attention",
           TRUE ~ "Low impact"
         ),
-        metric = factor(metric, levels = metric[order(pct_variance_size, decreasing = TRUE)])
+        metric_label = factor(metric_label,
+                              levels = metric_label[order(pct_variance_size, decreasing = TRUE)])
       )
 
+    # Colorblind-safe Wong (2011) palette for categories
     p_effectiveness <- ggplot2::ggplot(heatmap_data,
-                                        ggplot2::aes(x = 1, y = metric, fill = effectiveness_score)) +
-      ggplot2::geom_tile(color = "white", linewidth = 0.5) +
-      ggplot2::geom_text(ggplot2::aes(label = sprintf("%.1f%%\nvar", pct_variance_size)),
-                          size = 3) +
+                                        ggplot2::aes(x = 1, y = metric_label, fill = effectiveness_score)) +
+      ggplot2::geom_tile(color = "white", linewidth = 0.8) +
+      ggplot2::geom_text(ggplot2::aes(label = sprintf("%.1f%%", pct_variance_size)),
+                          size = 3.2, fontface = "bold") +
       ggplot2::scale_fill_manual(
         values = c(
-          "Effective (needed)" = "#27AE60",
-          "Effective (minor effect)" = "#85C1E9",
-          "Needs attention" = "#E74C3C",
-          "Low impact" = "#D5D8DC"
+          "Effective (needed)" = "#009E73",       # Bluish green
+          "Effective (minor effect)" = "#56B4E9",  # Sky blue
+          "Needs attention" = "#D55E00",            # Vermillion
+          "Low impact" = "#D5D8DC"                  # Grey
         ),
         name = "Correction Status"
       ) +
       ggplot2::labs(
-        title = "Residualization Effectiveness Summary",
-        subtitle = "% variance explained by size shown in each cell",
         x = "",
-        y = "Metric"
+        y = ""
       ) +
       theme_tcr() +
       ggplot2::theme(
         axis.text.x = ggplot2::element_blank(),
         axis.ticks.x = ggplot2::element_blank(),
-        legend.position = "bottom"
+        legend.position = "bottom",
+        plot.title = ggplot2::element_blank(),
+        plot.subtitle = ggplot2::element_blank()
       )
 
     path <- file.path(output_dir, "residual_effectiveness_heatmap.pdf")
-    save_plot(path, p_effectiveness, width = 6, height = max(5, 0.3 * length(available_metrics)))
+    save_plot(path, p_effectiveness, width = 5, height = max(5, 0.3 * length(available_metrics)))
     results$figures$effectiveness <- path
 
   }, error = function(e) {
@@ -2960,7 +3043,9 @@ visualize_all_residual_metrics <- function(
   tryCatch({
     variance_data <- summary_stats %>%
       dplyr::mutate(
-        metric = factor(metric, levels = metric[order(pct_variance_size)]),
+        metric_label = gsub("_", " ", metric),
+        metric_label = tools::toTitleCase(metric_label),
+        metric_label = factor(metric_label, levels = metric_label[order(pct_variance_size)]),
         fill_color = dplyr::case_when(
           pct_variance_size > 50 ~ "Critical (>50%)",
           pct_variance_size > 25 ~ "High (25-50%)",
@@ -2972,31 +3057,36 @@ visualize_all_residual_metrics <- function(
                                         "High (25-50%)", "Critical (>50%)"))
       )
 
+    # Colorblind-safe Wong (2011) 4-level performance gradient
     p_variance <- ggplot2::ggplot(variance_data,
-                                   ggplot2::aes(x = metric, y = pct_variance_size, fill = fill_color)) +
-      ggplot2::geom_bar(stat = "identity", alpha = 0.85) +
-      ggplot2::geom_hline(yintercept = c(10, 25, 50), linetype = "dashed", color = "gray40", alpha = 0.7) +
+                                   ggplot2::aes(x = metric_label, y = pct_variance_size,
+                                               fill = fill_color)) +
+      ggplot2::geom_bar(stat = "identity", width = 0.7) +
+      ggplot2::geom_hline(yintercept = c(10, 25, 50), linetype = "dashed",
+                          color = "grey50", linewidth = 0.4) +
       ggplot2::scale_fill_manual(
         values = c(
-          "Low (<10%)" = "#27AE60",
-          "Moderate (10-25%)" = "#F1C40F",
-          "High (25-50%)" = "#E67E22",
-          "Critical (>50%)" = "#E74C3C"
+          "Low (<10%)" = "#0072B2",       # Blue
+          "Moderate (10-25%)" = "#E69F00", # Orange
+          "High (25-50%)" = "#D55E00",     # Vermillion
+          "Critical (>50%)" = "#CC79A7"    # Reddish purple
         ),
         name = "Size Dependence"
       ) +
       ggplot2::coord_flip() +
       ggplot2::labs(
-        title = "Variance Explained by Network Size",
-        subtitle = "Higher values indicate stronger size confounding requiring correction",
-        x = "Metric",
-        y = "% Variance Explained by log(n_nodes)"
+        x = "",
+        y = expression("% Variance Explained by"~log(n[nodes]))
       ) +
       theme_tcr() +
-      ggplot2::theme(legend.position = "bottom")
+      ggplot2::theme(
+        legend.position = "bottom",
+        plot.title = ggplot2::element_blank(),
+        plot.subtitle = ggplot2::element_blank()
+      )
 
     path <- file.path(output_dir, "variance_explained_by_size.pdf")
-    save_plot(path, p_variance, width = 9, height = max(6, 0.4 * length(available_metrics)))
+    save_plot(path, p_variance, width = 8, height = max(5, 0.35 * length(available_metrics)))
     results$figures$variance <- path
 
   }, error = function(e) {

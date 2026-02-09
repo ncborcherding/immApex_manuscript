@@ -1635,10 +1635,33 @@ run_robustness_analysis <- function(cfg, unified_df) {
   results$loio <- run_leave_induction_out_cv(model_df, cfg, output_dir)
 
   # ============================================================================
+  # ANALYSIS 6: Size independence of predictions
+  # ============================================================================
+  log_message("")
+  log_message("────────────────────────────────────────────────────────────────")
+  log_message("ANALYSIS 6: Size independence of model predictions")
+  log_message("────────────────────────────────────────────────────────────────")
+  log_message("  Tests whether predicted probabilities correlate with network size")
+
+  results$size_independence <- assess_size_independence(model_df, candidate_features, cfg)
+
+  # ============================================================================
+  # ANALYSIS 7: Induction independence of predictions
+  # ============================================================================
+  log_message("")
+  log_message("────────────────────────────────────────────────────────────────")
+  log_message("ANALYSIS 7: Induction independence of model predictions")
+  log_message("────────────────────────────────────────────────────────────────")
+  log_message("  Tests whether predicted probabilities differ by induction type")
+
+  results$induction_independence <- assess_induction_independence(model_df, candidate_features, cfg)
+
+  # ============================================================================
   # Generate comparison report and plots
   # ============================================================================
   generate_robustness_report_updated(results, output_dir)
   generate_robustness_plots_updated(results, output_dir)
+  generate_independence_plots(results, output_dir, cfg)
 
   log_message("")
   log_message("═══════════════════════════════════════════════════════════════════════════")
@@ -2591,6 +2614,355 @@ run_leave_induction_out_cv <- function(model_df, cfg, output_dir) {
   }
 
   results
+}
+
+# ==============================================================================
+# SIZE INDEPENDENCE ASSESSMENT
+# ==============================================================================
+
+#' Assess whether model predictions are independent of network size
+#'
+#' Runs the main LOOCV prediction pipeline and correlates the resulting
+#' predicted probabilities with log(n_nodes). If residualization was effective,
+#' the correlation should be near zero.
+#'
+#' @param model_df Prepared model data
+#' @param candidate_features Candidate features
+#' @param cfg Configuration
+#' @return List with correlation test results
+assess_size_independence <- function(model_df, candidate_features, cfg) {
+
+  # Run LOOCV to get per-patient predicted probabilities
+  y <- as.integer(model_df$outcome == "NonStable")
+  n_events <- min(sum(y == 0), sum(y == 1))
+  max_features <- max(2, floor(n_events / 5))
+
+  cv_predictions <- numeric(nrow(model_df))
+  for (i in 1:nrow(model_df)) {
+    train_idx <- setdiff(1:nrow(model_df), i)
+    train_df <- model_df[train_idx, ]
+    y_train <- y[train_idx]
+
+    fold_features <- select_features_in_fold(train_df, candidate_features, max_features, cfg)
+    if (length(fold_features) < 2) {
+      fold_features <- candidate_features[1:min(max_features, length(candidate_features))]
+    }
+
+    X_train <- train_df %>% dplyr::select(dplyr::all_of(fold_features)) %>% as.matrix()
+    X_test  <- model_df[i, fold_features, drop = FALSE] %>% as.matrix()
+
+    train_medians <- apply(X_train, 2, median, na.rm = TRUE)
+    for (j in 1:ncol(X_train)) {
+      X_train[is.na(X_train[, j]), j] <- train_medians[j]
+      X_test[is.na(X_test[, j]), j]   <- train_medians[j]
+    }
+
+    set.seed(PREDICTION_SEED + i)
+    fit <- tryCatch({
+      glmnet::cv.glmnet(X_train, y_train, family = "binomial", alpha = 0.5,
+                         nfolds = min(5, length(y_train) - 1))
+    }, error = function(e) NULL)
+
+    cv_predictions[i] <- if (!is.null(fit)) {
+      predict(fit, newx = X_test, s = "lambda.min", type = "response")[1]
+    } else NA
+  }
+
+  valid <- !is.na(cv_predictions) & !is.na(model_df$log_n_nodes)
+
+  # Pearson and Spearman correlation with network size
+  cor_pearson  <- cor.test(cv_predictions[valid], model_df$log_n_nodes[valid], method = "pearson")
+  cor_spearman <- cor.test(cv_predictions[valid], model_df$log_n_nodes[valid], method = "spearman")
+
+  # Linear model: predicted_prob ~ log_n_nodes
+  lm_fit <- lm(cv_predictions[valid] ~ model_df$log_n_nodes[valid])
+  lm_summary <- summary(lm_fit)
+
+  log_message(sprintf("  Pearson r = %.3f (p = %.4f)", cor_pearson$estimate, cor_pearson$p.value))
+  log_message(sprintf("  Spearman rho = %.3f (p = %.4f)", cor_spearman$estimate, cor_spearman$p.value))
+  log_message(sprintf("  R-squared (pred ~ size) = %.4f", lm_summary$r.squared))
+
+  list(
+    predictions = cv_predictions,
+    log_n_nodes = model_df$log_n_nodes,
+    y_true = y,
+    valid = valid,
+    pearson_r = cor_pearson$estimate,
+    pearson_p = cor_pearson$p.value,
+    spearman_rho = cor_spearman$estimate,
+    spearman_p = cor_spearman$p.value,
+    r_squared = lm_summary$r.squared,
+    lm_slope = coef(lm_fit)[2],
+    lm_slope_p = lm_summary$coefficients[2, 4]
+  )
+}
+
+# ==============================================================================
+# INDUCTION INDEPENDENCE ASSESSMENT
+# ==============================================================================
+
+#' Assess whether model predictions are independent of induction therapy
+#'
+#' Runs the main LOOCV pipeline and tests whether predicted probabilities
+#' differ across induction groups (Kruskal-Wallis), controlling for actual
+#' outcome via a partial-correlation approach.
+#'
+#' @param model_df Prepared model data
+#' @param candidate_features Candidate features
+#' @param cfg Configuration
+#' @return List with independence test results
+assess_induction_independence <- function(model_df, candidate_features, cfg) {
+
+  # Run LOOCV (reuse size-independence predictions if already available,
+
+  # otherwise recompute)
+  y <- as.integer(model_df$outcome == "NonStable")
+  n_events <- min(sum(y == 0), sum(y == 1))
+  max_features <- max(2, floor(n_events / 5))
+
+  cv_predictions <- numeric(nrow(model_df))
+  for (i in 1:nrow(model_df)) {
+    train_idx <- setdiff(1:nrow(model_df), i)
+    train_df <- model_df[train_idx, ]
+    y_train <- y[train_idx]
+
+    fold_features <- select_features_in_fold(train_df, candidate_features, max_features, cfg)
+    if (length(fold_features) < 2) {
+      fold_features <- candidate_features[1:min(max_features, length(candidate_features))]
+    }
+
+    X_train <- train_df %>% dplyr::select(dplyr::all_of(fold_features)) %>% as.matrix()
+    X_test  <- model_df[i, fold_features, drop = FALSE] %>% as.matrix()
+
+    train_medians <- apply(X_train, 2, median, na.rm = TRUE)
+    for (j in 1:ncol(X_train)) {
+      X_train[is.na(X_train[, j]), j] <- train_medians[j]
+      X_test[is.na(X_test[, j]), j]   <- train_medians[j]
+    }
+
+    set.seed(PREDICTION_SEED + i)
+    fit <- tryCatch({
+      glmnet::cv.glmnet(X_train, y_train, family = "binomial", alpha = 0.5,
+                         nfolds = min(5, length(y_train) - 1))
+    }, error = function(e) NULL)
+
+    cv_predictions[i] <- if (!is.null(fit)) {
+      predict(fit, newx = X_test, s = "lambda.min", type = "response")[1]
+    } else NA
+  }
+
+  # Define induction groups
+  induction_group <- dplyr::case_when(
+    model_df$induction_campath == 1  ~ "Campath",
+    model_df$induction_simulect == 1 ~ "Simulect",
+    TRUE ~ "Solumedrol"
+  )
+
+  valid <- !is.na(cv_predictions)
+
+  # Kruskal-Wallis test: predicted probabilities across induction groups
+  kw_test <- kruskal.test(cv_predictions[valid] ~ factor(induction_group[valid]))
+
+  # Per-group summaries
+  group_summary <- tapply(cv_predictions[valid], induction_group[valid], function(x) {
+    c(mean = mean(x), median = median(x), sd = sd(x), n = length(x))
+  })
+
+  # Partial correlation: predictions vs induction, controlling for outcome
+  # Using residuals from lm(prediction ~ outcome)
+  resid_outcome <- residuals(lm(cv_predictions[valid] ~ y[valid]))
+  # Convert induction to numeric for correlation
+  ind_numeric <- as.numeric(factor(induction_group[valid]))
+  partial_cor <- cor.test(resid_outcome, ind_numeric, method = "spearman")
+
+  log_message(sprintf("  Kruskal-Wallis test: chi-sq = %.2f, p = %.4f",
+                      kw_test$statistic, kw_test$p.value))
+  for (g in names(group_summary)) {
+    s <- group_summary[[g]]
+    log_message(sprintf("    %s: mean = %.3f, median = %.3f, SD = %.3f (n=%d)",
+                        g, s["mean"], s["median"], s["sd"], s["n"]))
+  }
+  log_message(sprintf("  Partial correlation (controlling for outcome): rho = %.3f, p = %.4f",
+                      partial_cor$estimate, partial_cor$p.value))
+
+  list(
+    predictions = cv_predictions,
+    induction_group = induction_group,
+    y_true = y,
+    valid = valid,
+    kw_statistic = kw_test$statistic,
+    kw_p = kw_test$p.value,
+    group_summary = group_summary,
+    partial_rho = partial_cor$estimate,
+    partial_p = partial_cor$p.value
+  )
+}
+
+# ==============================================================================
+# SIZE AND INDUCTION INDEPENDENCE PLOTS
+# ==============================================================================
+
+#' Generate independence assessment plots
+#'
+#' Creates publication-quality visualizations showing that predictions
+#' are not driven by network size or induction therapy type.
+#'
+#' @param results Full robustness results list
+#' @param output_dir Output directory
+#' @param cfg Configuration
+generate_independence_plots <- function(results, output_dir, cfg) {
+
+  # ==========================================================================
+  # Plot 1: Predicted probability vs network size (scatter)
+  # ==========================================================================
+  if (!is.null(results$size_independence)) {
+    tryCatch({
+      si <- results$size_independence
+      valid <- si$valid
+
+      plot_df <- data.frame(
+        predicted_prob = si$predictions[valid],
+        log_n_nodes    = si$log_n_nodes[valid],
+        outcome        = factor(ifelse(si$y_true[valid] == 1, "Non-Stable", "Stable"),
+                                levels = c("Stable", "Non-Stable"))
+      )
+
+      outcome_cols <- get_colors("binary_outcome", cfg)
+
+      p_size <- ggplot2::ggplot(plot_df,
+                                 ggplot2::aes(x = log_n_nodes, y = predicted_prob)) +
+        ggplot2::geom_point(ggplot2::aes(color = outcome), alpha = 0.6, size = 2) +
+        ggplot2::geom_smooth(method = "lm", se = TRUE, color = "grey30",
+                             linewidth = 0.7, linetype = "dashed") +
+        ggplot2::annotate("text", x = Inf, y = Inf, hjust = 1.1, vjust = 1.5,
+                          label = sprintf("r = %.3f, p = %.3f\nR\u00b2 = %.4f",
+                                          si$pearson_r, si$pearson_p, si$r_squared),
+                          size = 3.2, color = "grey30") +
+        ggplot2::scale_color_manual(values = outcome_cols) +
+        ggplot2::labs(
+          x = expression(log[10](Number~of~Nodes)),
+          y = "Predicted Probability",
+          color = "Actual Outcome"
+        ) +
+        theme_tcr() +
+        ggplot2::theme(
+          legend.position = "bottom",
+          plot.title = ggplot2::element_blank(),
+          plot.subtitle = ggplot2::element_blank()
+        )
+
+      save_plot(file.path(output_dir, "size_independence_scatter.pdf"), p_size,
+                width = 6, height = 5)
+      log_message("  Saved size independence scatter plot")
+
+    }, error = function(e) {
+      log_warning(sprintf("  Size independence plot failed: %s", e$message))
+    })
+  }
+
+  # ==========================================================================
+  # Plot 2: Predicted probability by induction group (boxplot + strip)
+  # ==========================================================================
+  if (!is.null(results$induction_independence)) {
+    tryCatch({
+      ii <- results$induction_independence
+      valid <- ii$valid
+
+      plot_df <- data.frame(
+        predicted_prob  = ii$predictions[valid],
+        induction_group = factor(ii$induction_group[valid]),
+        outcome         = factor(ifelse(ii$y_true[valid] == 1, "Non-Stable", "Stable"),
+                                 levels = c("Stable", "Non-Stable"))
+      )
+
+      ind_cols <- get_colors("induction", cfg)
+      group_cols <- c("Campath" = ind_cols["campath"],
+                      "Simulect" = ind_cols["simulect"],
+                      "Solumedrol" = ind_cols["solumedrol"])
+
+      p_ind <- ggplot2::ggplot(plot_df,
+                                ggplot2::aes(x = induction_group, y = predicted_prob,
+                                            fill = induction_group)) +
+        ggplot2::geom_boxplot(alpha = 0.5, outlier.shape = NA, width = 0.6) +
+        ggplot2::geom_jitter(ggplot2::aes(shape = outcome), width = 0.15,
+                             alpha = 0.7, size = 2) +
+        ggplot2::scale_fill_manual(values = group_cols, guide = "none") +
+        ggplot2::scale_shape_manual(values = c("Stable" = 16, "Non-Stable" = 17)) +
+        ggplot2::annotate("text", x = Inf, y = Inf, hjust = 1.1, vjust = 1.5,
+                          label = sprintf("Kruskal-Wallis p = %.3f",
+                                          ii$kw_p),
+                          size = 3.2, color = "grey30") +
+        ggplot2::labs(
+          x = "Induction Therapy",
+          y = "Predicted Probability",
+          shape = "Actual Outcome"
+        ) +
+        theme_tcr() +
+        ggplot2::theme(
+          legend.position = "bottom",
+          plot.title = ggplot2::element_blank(),
+          plot.subtitle = ggplot2::element_blank()
+        )
+
+      save_plot(file.path(output_dir, "induction_independence_boxplot.pdf"), p_ind,
+                width = 6, height = 5)
+      log_message("  Saved induction independence boxplot")
+
+    }, error = function(e) {
+      log_warning(sprintf("  Induction independence plot failed: %s", e$message))
+    })
+  }
+
+  # ==========================================================================
+  # Plot 3: Combined independence summary panel
+  # ==========================================================================
+  if (!is.null(results$size_independence) && !is.null(results$induction_independence)) {
+    tryCatch({
+      si <- results$size_independence
+      ii <- results$induction_independence
+
+      summary_df <- data.frame(
+        Test = c("Prediction ~ Network Size",
+                 "Prediction ~ Induction Type",
+                 "Prediction ~ Induction\n(controlling for outcome)"),
+        Statistic = c(sprintf("r = %.3f", si$pearson_r),
+                      sprintf("\u03c7\u00b2 = %.2f", ii$kw_statistic),
+                      sprintf("\u03c1 = %.3f", ii$partial_rho)),
+        P_Value = c(si$pearson_p, ii$kw_p, ii$partial_p),
+        Significant = c(si$pearson_p < 0.05, ii$kw_p < 0.05, ii$partial_p < 0.05)
+      )
+      summary_df$Test <- factor(summary_df$Test, levels = rev(summary_df$Test))
+
+      p_summary <- ggplot2::ggplot(summary_df,
+                                    ggplot2::aes(x = P_Value, y = Test, fill = !Significant)) +
+        ggplot2::geom_col(width = 0.6) +
+        ggplot2::geom_vline(xintercept = 0.05, linetype = "dashed", color = "grey40",
+                            linewidth = 0.5) +
+        ggplot2::geom_text(ggplot2::aes(label = sprintf("%s\np = %.3f", Statistic, P_Value)),
+                           hjust = -0.1, size = 3.2) +
+        ggplot2::scale_fill_manual(values = c("TRUE" = "#0072B2", "FALSE" = "#D55E00"),
+                                    labels = c("TRUE" = "Not significant", "FALSE" = "Significant"),
+                                    name = "") +
+        ggplot2::scale_x_continuous(expand = ggplot2::expansion(mult = c(0, 0.45))) +
+        ggplot2::labs(
+          x = "P-value",
+          y = ""
+        ) +
+        theme_tcr() +
+        ggplot2::theme(
+          legend.position = "bottom",
+          plot.title = ggplot2::element_blank(),
+          plot.subtitle = ggplot2::element_blank()
+        )
+
+      save_plot(file.path(output_dir, "independence_summary.pdf"), p_summary,
+                width = 7, height = 4)
+      log_message("  Saved independence summary plot")
+
+    }, error = function(e) {
+      log_warning(sprintf("  Independence summary plot failed: %s", e$message))
+    })
+  }
 }
 
 #' Generate robustness comparison report
@@ -4389,29 +4761,25 @@ evaluate_benchmarked_model <- function(tuned_model, data, outcome, features, cv_
       )
 
     p_conf <- ggplot2::ggplot(conf_mat_data,
-                               ggplot2::aes(x = Prediction, y = Truth, fill = is_correct)) +
+                               ggplot2::aes(x = Prediction, y = Truth, fill = Freq)) +
       ggplot2::geom_tile(color = "white", linewidth = 2) +
-      ggplot2::geom_text(ggplot2::aes(label = label), size = 6) +
-      ggplot2::scale_fill_manual(
-        values = get_colors("boolean", cfg),
-        guide = "none"
-      ) +
+      ggplot2::geom_text(ggplot2::aes(label = label), size = 5.5, fontface = "bold") +
+      ggplot2::scale_fill_gradient(low = "white", high = "#0072B2", guide = "none") +
       ggplot2::scale_y_discrete(limits = rev) +
       ggplot2::labs(
-        title = "Confusion Matrix",
-        subtitle = sprintf("Optimal threshold = %.3f (Youden's J)", optimal_threshold),
         x = "Predicted Class",
         y = "Actual Class"
       ) +
-      ggplot2::theme_minimal(base_size = 14) +
+      theme_tcr() +
       ggplot2::theme(
-        plot.title = ggplot2::element_text(face = "bold"),
-        panel.grid = ggplot2::element_blank()
+        panel.grid = ggplot2::element_blank(),
+        plot.title = ggplot2::element_blank(),
+        plot.subtitle = ggplot2::element_blank()
       ) +
       ggplot2::coord_equal()
 
     path <- file.path(output_dir, "confusion_matrix_benchmarked.pdf")
-    save_plot(path, p_conf, width = 7, height = 7)
+    save_plot(path, p_conf, width = 5.5, height = 5)
     results$figures$confusion <- path
     log_message("    Saved confusion matrix plot")
   }, error = function(e) {

@@ -3727,22 +3727,18 @@ evaluate_tcr_hla_combined_model <- function(cfg, unified_df, hla_processed,
                             color = "white", linewidth = 2) +
         ggplot2::geom_text(ggplot2::aes(label = Label),
                             size = 6, fontface = "bold") +
-        viridis::scale_fill_viridis(option = "D", begin = 0.05, end = 0.85,
-                                     guide = "none") +
+        ggplot2::scale_fill_gradient(low = "white", high = "#0072B2",
+                                      guide = "none") +
         ggplot2::scale_y_discrete(limits = rev(c("Stable", "Non-Stable"))) +
         ggplot2::labs(
-          title = sprintf("Confusion Matrix: %s", cm$model),
-          subtitle = sprintf("n=%d, threshold=0.5, LOPO-CV\n%s", cm$n, metrics_text),
           x = "Actual", y = "Predicted"
         ) +
         theme_tcr() +
         ggplot2::theme(
-          plot.subtitle = ggplot2::element_text(size = 9, hjust = 0.5,
-                                                 lineheight = 1.2),
           panel.grid = ggplot2::element_blank(),
           axis.text = ggplot2::element_text(size = 11)
         )
-      save_plot(file_path, p, width = 5.5, height = 5.5)
+      save_plot(file_path, p, width = 5.5, height = 5)
     }
 
     # TCR-only
