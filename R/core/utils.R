@@ -515,6 +515,29 @@ bootstrap_graph_metrics <- function(g, B = 200, seed = 1) {
 # 7. SIZE NORMALIZATION
 # ==============================================================================
 
+#' Determine whether linear or GAM correction is appropriate for a metric
+#'
+#' Uses an F-test comparing linear vs quadratic fits. If the quadratic term
+#' significantly improves the fit (p < threshold), the relationship is non-linear
+#' and GAM is recommended. Otherwise, linear correction suffices.
+#'
+#' @param metric_values Numeric vector of metric values
+#' @param log_size_values Numeric vector of log-transformed network sizes
+#' @param p_threshold P-value threshold for the quadratic F-test (default: 0.01)
+#' @return Character string: "GAM" or "Linear" (or "Unknown" on error)
+determine_size_correction_method <- function(metric_values, log_size_values,
+                                              p_threshold = 0.01) {
+  tryCatch({
+    df_tmp <- data.frame(y = metric_values, x = log_size_values)
+    df_tmp <- df_tmp[complete.cases(df_tmp), ]
+    if (nrow(df_tmp) < 10) return("Unknown")
+    lm_lin <- lm(y ~ x, data = df_tmp, na.action = na.exclude)
+    lm_quad <- lm(y ~ x + I(x^2), data = df_tmp, na.action = na.exclude)
+    f_test <- anova(lm_lin, lm_quad)
+    if (!is.na(f_test$`Pr(>F)`[2]) && f_test$`Pr(>F)`[2] < p_threshold) "GAM" else "Linear"
+  }, error = function(e) "Unknown")
+}
+
 #' Add size-normalized and residualized network metrics
 #'
 #' Creates additional columns for each metric:
@@ -2819,7 +2842,11 @@ visualize_all_residual_metrics <- function(
     cor_after <- cor(df[[resid_col]], df$log_n_nodes, use = "complete.obs")
 
     # Get the method used (stored as attribute)
-    method_used <- attr(df, paste0(metric, "_method")) %||% "unknown"
+    # Try attribute first, fall back to re-derivation from F-test
+    method_used <- attr(df, paste0(metric, "_method"))
+    if (is.null(method_used) || method_used == "unknown") {
+      method_used <- determine_size_correction_method(df[[metric]], df$log_n_nodes)
+    }
 
     # Linear model for baseline R2
     model_linear <- lm(as.formula(paste(metric, "~ log_n_nodes")), data = df, na.action = na.exclude)
@@ -3091,6 +3118,217 @@ visualize_all_residual_metrics <- function(
 
   }, error = function(e) {
     log_warning(sprintf("Could not generate variance plot: %s", e$message))
+  })
+
+  # ===========================================================================
+  # FIGURE 5: Schematic — Linear vs GAM Residualization (Panel C)
+  # ===========================================================================
+
+  tryCatch({
+    has_mgcv <- requireNamespace("mgcv", quietly = TRUE)
+    has_cowplot <- requireNamespace("cowplot", quietly = TRUE)
+
+    if (has_mgcv && has_cowplot) {
+      set.seed(42)
+      n_toy <- 150
+      x_toy <- runif(n_toy, 1.5, 4.5)
+
+      # --- Linear case: metric increases linearly with size ---
+      y_linear <- 2.5 + 1.2 * x_toy + rnorm(n_toy, 0, 0.8)
+      lm_fit <- lm(y_linear ~ x_toy)
+      resid_linear <- residuals(lm_fit)
+      r2_lin <- summary(lm_fit)$r.squared
+
+      # --- Curvilinear case: non-monotonic relationship ---
+      y_curvi <- 8.0 - 3.0 * x_toy + 0.6 * x_toy^2 + rnorm(n_toy, 0, 0.4)
+      gam_fit <- mgcv::gam(y_curvi ~ s(x_toy, k = 5))
+      resid_gam <- residuals(gam_fit)
+      r2_gam <- summary(gam_fit)$r.sq
+
+      toy_df <- data.frame(
+        x = rep(x_toy, 4),
+        y = c(y_linear, y_curvi, resid_linear, resid_gam),
+        panel = factor(rep(c("linear_raw", "gam_raw", "linear_resid", "gam_resid"),
+                           each = n_toy),
+                       levels = c("linear_raw", "gam_raw", "linear_resid", "gam_resid"))
+      )
+
+      # Shared point aesthetics
+      pt_color <- "grey50"
+      pt_alpha <- 0.35
+      pt_size <- 1.2
+      line_lw <- 1.1
+
+      # --- Top-left: Linear raw + fit ---
+      p_lin_raw <- ggplot2::ggplot(
+        dplyr::filter(toy_df, panel == "linear_raw"),
+        ggplot2::aes(x = x, y = y)
+      ) +
+        ggplot2::geom_point(color = pt_color, alpha = pt_alpha, size = pt_size) +
+        ggplot2::geom_smooth(method = "lm", se = FALSE, color = "#D55E00",
+                              linewidth = line_lw) +
+        ggplot2::annotate("text", x = 1.7, y = max(y_linear) - 0.3,
+                          label = paste0("R\u00B2 = ", sprintf("%.2f", r2_lin)),
+                          hjust = 0, size = 3.2, color = "grey30") +
+        ggplot2::labs(x = NULL, y = "Metric Value") +
+        theme_tcr() +
+        ggplot2::theme(
+          plot.title = ggplot2::element_blank(),
+          plot.subtitle = ggplot2::element_blank(),
+          axis.text.x = ggplot2::element_blank(),
+          axis.ticks.x = ggplot2::element_blank(),
+          plot.margin = ggplot2::margin(5, 5, 2, 5)
+        )
+
+      # --- Top-right: Curvilinear raw + GAM fit ---
+      # Predict GAM smooth for overlay
+      x_pred <- seq(min(x_toy), max(x_toy), length.out = 200)
+      gam_pred <- predict(gam_fit, newdata = data.frame(x_toy = x_pred))
+
+      p_gam_raw <- ggplot2::ggplot(
+        dplyr::filter(toy_df, panel == "gam_raw"),
+        ggplot2::aes(x = x, y = y)
+      ) +
+        ggplot2::geom_point(color = pt_color, alpha = pt_alpha, size = pt_size) +
+        ggplot2::geom_line(data = data.frame(x = x_pred, y = gam_pred),
+                           ggplot2::aes(x = x, y = y),
+                           color = "#0072B2", linewidth = line_lw) +
+        ggplot2::annotate("text", x = 1.7, y = max(y_curvi) - 0.2,
+                          label = paste0("R\u00B2 = ", sprintf("%.2f", r2_gam)),
+                          hjust = 0, size = 3.2, color = "grey30") +
+        ggplot2::labs(x = NULL, y = NULL) +
+        theme_tcr() +
+        ggplot2::theme(
+          plot.title = ggplot2::element_blank(),
+          plot.subtitle = ggplot2::element_blank(),
+          axis.text.x = ggplot2::element_blank(),
+          axis.ticks.x = ggplot2::element_blank(),
+          plot.margin = ggplot2::margin(5, 5, 2, 5)
+        )
+
+      # --- Bottom-left: Linear residuals ---
+      r_resid_lin <- cor(resid_linear, x_toy)
+      p_lin_resid <- ggplot2::ggplot(
+        dplyr::filter(toy_df, panel == "linear_resid"),
+        ggplot2::aes(x = x, y = y)
+      ) +
+        ggplot2::geom_hline(yintercept = 0, linetype = "dashed", color = "grey60",
+                             linewidth = 0.5) +
+        ggplot2::geom_point(color = pt_color, alpha = pt_alpha, size = pt_size) +
+        ggplot2::geom_smooth(method = "lm", se = FALSE, color = "#D55E00",
+                              linewidth = 0.8, linetype = "solid") +
+        ggplot2::annotate("text", x = 1.7, y = max(resid_linear) - 0.2,
+                          label = paste0("r \u2248 ", sprintf("%.3f", r_resid_lin)),
+                          hjust = 0, size = 3.2, color = "grey30") +
+        ggplot2::labs(x = expression(log[10](n[nodes])), y = "Residual") +
+        theme_tcr() +
+        ggplot2::theme(
+          plot.title = ggplot2::element_blank(),
+          plot.subtitle = ggplot2::element_blank(),
+          plot.margin = ggplot2::margin(2, 5, 5, 5)
+        )
+
+      # --- Bottom-right: GAM residuals ---
+      r_resid_gam <- cor(resid_gam, x_toy)
+      p_gam_resid <- ggplot2::ggplot(
+        dplyr::filter(toy_df, panel == "gam_resid"),
+        ggplot2::aes(x = x, y = y)
+      ) +
+        ggplot2::geom_hline(yintercept = 0, linetype = "dashed", color = "grey60",
+                             linewidth = 0.5) +
+        ggplot2::geom_point(color = pt_color, alpha = pt_alpha, size = pt_size) +
+        ggplot2::geom_smooth(method = "lm", se = FALSE, color = "#0072B2",
+                              linewidth = 0.8, linetype = "solid") +
+        ggplot2::annotate("text", x = 1.7, y = max(resid_gam) - 0.1,
+                          label = paste0("r \u2248 ", sprintf("%.3f", r_resid_gam)),
+                          hjust = 0, size = 3.2, color = "grey30") +
+        ggplot2::labs(x = expression(log[10](n[nodes])), y = NULL) +
+        theme_tcr() +
+        ggplot2::theme(
+          plot.title = ggplot2::element_blank(),
+          plot.subtitle = ggplot2::element_blank(),
+          plot.margin = ggplot2::margin(2, 5, 5, 5)
+        )
+
+      # Assemble 2x2 grid with column labels
+      p_schematic <- cowplot::plot_grid(
+        cowplot::plot_grid(
+          NULL, NULL,
+          ncol = 2,
+          labels = c("Linear Correction", "GAM Correction"),
+          label_size = 10, label_fontface = "bold",
+          label_x = 0.05, label_y = 0.9
+        ),
+        cowplot::plot_grid(p_lin_raw, p_gam_raw, ncol = 2, align = "h", axis = "tb"),
+        cowplot::plot_grid(p_lin_resid, p_gam_resid, ncol = 2, align = "h", axis = "tb"),
+        ncol = 1,
+        rel_heights = c(0.08, 1, 1)
+      )
+
+      path <- file.path(output_dir, "size_correction_schematic.pdf")
+      save_plot(path, p_schematic, width = 5, height = 4)
+      results$figures$schematic <- path
+    } else {
+      log_warning("  Skipping schematic: requires 'mgcv' and 'cowplot' packages")
+    }
+  }, error = function(e) {
+    log_warning(sprintf("Could not generate schematic: %s", e$message))
+  })
+
+  # ===========================================================================
+  # FIGURE 6: Method Summary — Direction, Method, and Magnitude (Panel D)
+  # ===========================================================================
+
+  tryCatch({
+    method_summary <- summary_stats %>%
+      dplyr::mutate(
+        metric_label = gsub("_", " ", metric),
+        metric_label = tools::toTitleCase(metric_label),
+        # Determine direction for clarity
+        direction = ifelse(r_raw > 0, "Positive", "Negative"),
+        # Standardize method labels (attribute stores lowercase, helper uppercase)
+        method_display = dplyr::case_when(
+          toupper(method) == "GAM" ~ "GAM",
+          toupper(method) == "LINEAR" ~ "Linear",
+          TRUE ~ "Unknown"
+        ),
+        method_display = factor(method_display, levels = c("Linear", "GAM", "Unknown"))
+      ) %>%
+      dplyr::arrange(abs(r_raw)) %>%
+      dplyr::mutate(
+        metric_label = factor(metric_label, levels = metric_label)
+      )
+
+    # Colorblind palette: Blue for Linear, Vermillion for GAM
+    method_colors <- c("Linear" = "#0072B2", "GAM" = "#D55E00", "Unknown" = "#999999")
+
+    p_method_summary <- ggplot2::ggplot(
+      method_summary,
+      ggplot2::aes(x = metric_label, y = r_raw, fill = method_display)
+    ) +
+      ggplot2::geom_bar(stat = "identity", width = 0.7) +
+      ggplot2::geom_hline(yintercept = 0, linewidth = 0.5, color = "grey30") +
+      ggplot2::scale_fill_manual(values = method_colors, name = "Correction Method",
+                                  drop = FALSE) +
+      ggplot2::coord_flip() +
+      ggplot2::labs(
+        x = "",
+        y = expression(Pearson~italic(r)~with~log[10](n[nodes]))
+      ) +
+      theme_tcr() +
+      ggplot2::theme(
+        legend.position = "bottom",
+        plot.title = ggplot2::element_blank(),
+        plot.subtitle = ggplot2::element_blank()
+      )
+
+    path <- file.path(output_dir, "size_correction_method_summary.pdf")
+    save_plot(path, p_method_summary, width = 5,
+              height = max(5, 0.3 * nrow(method_summary)))
+    results$figures$method_summary <- path
+
+  }, error = function(e) {
+    log_warning(sprintf("Could not generate method summary: %s", e$message))
   })
 
   log_message("  Residual visualization complete")
