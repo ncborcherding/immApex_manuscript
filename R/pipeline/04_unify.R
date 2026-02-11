@@ -450,6 +450,24 @@ analyze_tissue_overlap <- function(cfg, unified_df) {
   # Generate summary
   generate_overlap_summary(overlap_results, output_dir)
 
+  # DRTC-specific tissue overlap sub-analysis
+  log_message("  Analyzing DRTC-specific tissue overlap...")
+  drtc_overlap <- tryCatch({
+    analyze_drtc_tissue_overlap(cfg, unified_df, overlap_results)
+  }, error = function(e) {
+    log_warning(sprintf("DRTC tissue overlap failed: %s", e$message))
+    NULL
+  })
+
+  # Venn diagrams for clonal overlap by time and status
+  log_message("  Generating Venn diagrams for clonal overlap...")
+  venn_figures <- tryCatch({
+    generate_overlap_venn_diagrams(cfg, unified_df)
+  }, error = function(e) {
+    log_warning(sprintf("Venn diagram generation failed: %s", e$message))
+    list()
+  })
+
   log_message(sprintf("  Overlap analysis: %d comparisons", nrow(overlap_results)))
 
   overlap_results
@@ -507,6 +525,388 @@ calculate_tissue_overlap <- function(cfg, sample_id, timepoint, network_dir) {
     frac_kidney_shared = length(shared_nodes) / length(kidney_nodes),
     frac_kidney_unique = length(kidney_only) / length(kidney_nodes)
   )
+}
+
+#' Calculate DRTC-specific tissue overlap for a single patient-timepoint
+#'
+#' Extracts CD4 and CD8 DRTC clones from PBMC and Kidney networks and
+#' computes overlap metrics for each subset.
+#'
+#' @param cfg Configuration
+#' @param sample_id Patient ID
+#' @param timepoint Timepoint
+#' @param network_dir Network directory
+#' @return Tibble with DRTC-specific overlap metrics or NULL
+#' @keywords internal
+calculate_drtc_tissue_overlap <- function(cfg, sample_id, timepoint, network_dir) {
+
+  pbmc_file <- file.path(network_dir,
+                         sprintf("%s_tp%02d_PBMC_Network.rds", sample_id, timepoint))
+  kidney_file <- file.path(network_dir,
+                           sprintf("%s_tp%02d_Kidney_Network.rds", sample_id, timepoint))
+
+  if (!file.exists(pbmc_file) || !file.exists(kidney_file)) return(NULL)
+
+  pbmc_net <- tryCatch(readRDS(pbmc_file), error = function(e) NULL)
+  kidney_net <- tryCatch(readRDS(kidney_file), error = function(e) NULL)
+
+  if (is.null(pbmc_net) || is.null(kidney_net)) return(NULL)
+
+  # Helper to extract DRTC clone identifiers (amino_acid) from network
+  extract_drtc_nodes <- function(net, drtc_type) {
+    if (is.null(net$drtc_labels) || is.null(net$drtc_labels[[drtc_type]])) {
+      return(character(0))
+    }
+    drtc_df <- net$drtc_labels[[drtc_type]]
+    if (is.null(drtc_df) || nrow(drtc_df) == 0) return(character(0))
+
+    # Get network nodes
+    all_nodes <- extract_network_nodes(net)
+    # DRTC clones that are present in this network
+    drtc_ids <- unique(drtc_df$amino_acid)
+    intersect(drtc_ids, all_nodes)
+  }
+
+  results <- list()
+
+  for (drtc_type in c("CD4_DRTC", "CD8_DRTC")) {
+    pbmc_drtc <- extract_drtc_nodes(pbmc_net, drtc_type)
+    kidney_drtc <- extract_drtc_nodes(kidney_net, drtc_type)
+
+    shared <- intersect(pbmc_drtc, kidney_drtc)
+    type_label <- gsub("_DRTC", "", drtc_type)
+
+    results[[drtc_type]] <- tibble::tibble(
+      sample_id = sample_id,
+      timepoint = timepoint,
+      drtc_type = type_label,
+      n_pbmc_drtc = length(pbmc_drtc),
+      n_kidney_drtc = length(kidney_drtc),
+      n_shared_drtc = length(shared),
+      jaccard_drtc = if (length(union(pbmc_drtc, kidney_drtc)) > 0)
+        length(shared) / length(union(pbmc_drtc, kidney_drtc)) else NA_real_,
+      frac_pbmc_drtc_shared = if (length(pbmc_drtc) > 0)
+        length(shared) / length(pbmc_drtc) else NA_real_,
+      frac_kidney_drtc_shared = if (length(kidney_drtc) > 0)
+        length(shared) / length(kidney_drtc) else NA_real_
+    )
+  }
+
+  dplyr::bind_rows(results)
+}
+
+#' Analyze DRTC-specific tissue overlap across all patients and timepoints
+#'
+#' @param cfg Configuration
+#' @param unified_df Unified metrics dataframe
+#' @param overlap_results Existing overlap results for metadata join
+#' @return Tibble with DRTC overlap metrics
+#' @keywords internal
+analyze_drtc_tissue_overlap <- function(cfg, unified_df, overlap_results = NULL) {
+
+  network_dir <- file.path(cfg$paths$processed_dir, "Networks")
+  output_dir <- file.path(cfg$paths$summary_dir, "TissueOverlap")
+  dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
+
+  patient_timepoints <- unified_df %>%
+    dplyr::distinct(sample_id, timepoint) %>%
+    dplyr::filter(!is.na(sample_id), !is.na(timepoint))
+
+  log_message(sprintf("  Analyzing DRTC tissue overlap for %d patient-timepoint combinations",
+                      nrow(patient_timepoints)))
+
+  drtc_overlap <- purrr::pmap_dfr(patient_timepoints, function(sample_id, timepoint) {
+    calculate_drtc_tissue_overlap(cfg, sample_id, timepoint, network_dir)
+  })
+
+  if (nrow(drtc_overlap) == 0) {
+    log_warning("No DRTC overlap comparisons found")
+    return(NULL)
+  }
+
+  # Add clinical metadata
+  metadata_cols <- c("sample_id", "status_3mo", "induction")
+  available_cols <- intersect(metadata_cols, colnames(unified_df))
+  if (length(available_cols) > 1) {
+    patient_meta <- unified_df %>%
+      dplyr::select(dplyr::all_of(available_cols)) %>%
+      dplyr::distinct()
+    drtc_overlap <- drtc_overlap %>%
+      dplyr::left_join(patient_meta, by = "sample_id")
+  }
+
+  saveRDS(drtc_overlap, file.path(output_dir, "drtc_tissue_overlap_metrics.rds"))
+  write.csv(drtc_overlap, file.path(output_dir, "drtc_tissue_overlap_metrics.csv"), row.names = FALSE)
+
+  # Generate DRTC overlap visualizations
+  generate_drtc_overlap_visualizations(drtc_overlap, output_dir)
+
+  drtc_overlap
+}
+
+#' Generate DRTC tissue overlap visualizations (CD4/CD8 fractions over time)
+#' @param drtc_overlap DRTC overlap dataframe
+#' @param output_dir Output directory
+#' @return List of figure paths
+#' @keywords internal
+generate_drtc_overlap_visualizations <- function(drtc_overlap, output_dir) {
+
+  figures <- list()
+
+  if ("status_3mo" %in% names(drtc_overlap)) {
+    drtc_overlap <- drtc_overlap %>%
+      dplyr::mutate(status_3mo = factor(status_3mo, levels = c("Stable", "Borderline", "Reject")))
+  }
+
+  # 1. CD4 and CD8 DRTC shared fraction over time, faceted by type
+  tryCatch({
+    plot_data <- drtc_overlap %>%
+      dplyr::filter(!is.na(jaccard_drtc))
+
+    if (nrow(plot_data) > 5) {
+      p <- ggplot2::ggplot(plot_data,
+                            ggplot2::aes(x = factor(timepoint), y = jaccard_drtc, fill = drtc_type)) +
+        ggplot2::geom_boxplot(alpha = 0.7, outlier.shape = NA, position = ggplot2::position_dodge(width = 0.8)) +
+        ggplot2::geom_jitter(ggplot2::aes(color = drtc_type),
+                              position = ggplot2::position_jitterdodge(jitter.width = 0.15, dodge.width = 0.8),
+                              alpha = 0.5, size = 2) +
+        ggplot2::scale_fill_manual(values = c("CD4" = "#009E73", "CD8" = "#D55E00"), name = "DRTC Type") +
+        ggplot2::scale_color_manual(values = c("CD4" = "#009E73", "CD8" = "#D55E00"), guide = "none") +
+        ggplot2::labs(
+          title = "CD4 & CD8 DRTC Tissue Overlap Over Time",
+          subtitle = "Jaccard similarity of DRTC clones between PBMC and Kidney",
+          x = "Months Post-Transplant",
+          y = "DRTC Jaccard Similarity"
+        ) +
+        theme_tcr()
+
+      path <- file.path(output_dir, "drtc_tissue_overlap_by_time.pdf")
+      save_plot(path, p, width = 10, height = 7)
+      figures$drtc_by_time <- path
+    }
+  }, error = function(e) log_warning(sprintf("DRTC overlap by time failed: %s", e$message)))
+
+  # 2. DRTC overlap stratified by status and time
+  if ("status_3mo" %in% names(drtc_overlap)) {
+    tryCatch({
+      plot_data <- drtc_overlap %>% dplyr::filter(!is.na(jaccard_drtc), !is.na(status_3mo))
+
+      if (nrow(plot_data) > 10) {
+        for (dtype in c("CD4", "CD8")) {
+          type_data <- plot_data %>% dplyr::filter(drtc_type == dtype)
+          if (nrow(type_data) < 5) next
+
+          # Trajectory plot with individual lines and group means
+          p <- ggplot2::ggplot(type_data,
+                                ggplot2::aes(x = timepoint, y = jaccard_drtc,
+                                             color = status_3mo, group = sample_id)) +
+            ggplot2::geom_line(alpha = 0.3, linewidth = 0.5) +
+            ggplot2::geom_point(alpha = 0.5, size = 1.5) +
+            ggplot2::stat_summary(ggplot2::aes(group = status_3mo), fun = mean,
+                                  geom = "line", linewidth = 2) +
+            ggplot2::stat_summary(ggplot2::aes(group = status_3mo, fill = status_3mo),
+                                  fun.data = ggplot2::mean_se, geom = "ribbon", alpha = 0.15, color = NA) +
+            ggplot2::scale_color_manual(values = OUTCOME_COLORS) +
+            ggplot2::scale_fill_manual(values = OUTCOME_COLORS) +
+            ggplot2::labs(
+              title = sprintf("%s DRTC Tissue Overlap Trajectories", dtype),
+              subtitle = "Individual patient trajectories with group means (± SE)",
+              x = "Months Post-Transplant",
+              y = "Jaccard Similarity (PBMC-Kidney DRTC Overlap)",
+              color = "Status"
+            ) +
+            theme_tcr()
+
+          path <- file.path(output_dir, sprintf("%s_drtc_overlap_trajectory.pdf", tolower(dtype)))
+          save_plot(path, p, width = 10, height = 7)
+          figures[[paste0(tolower(dtype), "_drtc_trajectory")]] <- path
+        }
+      }
+    }, error = function(e) log_warning(sprintf("DRTC overlap trajectories failed: %s", e$message)))
+  }
+
+  # 3. Shared DRTC clone counts by type over time
+  tryCatch({
+    plot_data <- drtc_overlap %>%
+      dplyr::filter(!is.na(n_shared_drtc))
+
+    if (nrow(plot_data) > 5) {
+      p <- ggplot2::ggplot(plot_data,
+                            ggplot2::aes(x = factor(timepoint), y = n_shared_drtc, fill = drtc_type)) +
+        ggplot2::geom_boxplot(alpha = 0.7, outlier.shape = NA, position = ggplot2::position_dodge(width = 0.8)) +
+        ggplot2::geom_jitter(ggplot2::aes(color = drtc_type),
+                              position = ggplot2::position_jitterdodge(jitter.width = 0.15, dodge.width = 0.8),
+                              alpha = 0.5, size = 2) +
+        ggplot2::scale_fill_manual(values = c("CD4" = "#009E73", "CD8" = "#D55E00"), name = "DRTC Type") +
+        ggplot2::scale_color_manual(values = c("CD4" = "#009E73", "CD8" = "#D55E00"), guide = "none") +
+        ggplot2::labs(
+          title = "Shared DRTC Clone Counts Between Tissues Over Time",
+          subtitle = "Number of DRTC clones shared between PBMC and Kidney",
+          x = "Months Post-Transplant",
+          y = "Number of Shared DRTC Clones"
+        ) +
+        theme_tcr()
+
+      path <- file.path(output_dir, "drtc_shared_clone_counts_by_time.pdf")
+      save_plot(path, p, width = 10, height = 7)
+      figures$drtc_shared_counts <- path
+    }
+  }, error = function(e) log_warning(sprintf("DRTC shared counts plot failed: %s", e$message)))
+
+  log_message(sprintf("    Generated %d DRTC overlap visualizations", length(figures)))
+  figures
+}
+
+#' Generate Venn diagrams for clonal overlap by time and status
+#'
+#' Creates Venn diagrams showing PBMC/Kidney clone overlap for total clones,
+#' CD4 DRTC, and CD8 DRTC, stratified by timepoint and clinical status.
+#'
+#' @param cfg Configuration
+#' @param unified_df Unified metrics dataframe
+#' @return List of figure paths
+#' @keywords internal
+generate_overlap_venn_diagrams <- function(cfg, unified_df) {
+
+  if (!requireNamespace("ggVennDiagram", quietly = TRUE) &&
+      !requireNamespace("VennDiagram", quietly = TRUE)) {
+    log_warning("Neither ggVennDiagram nor VennDiagram package available - skipping Venn diagrams")
+    return(list())
+  }
+
+  network_dir <- file.path(cfg$paths$processed_dir, "Networks")
+  output_dir <- file.path(cfg$paths$summary_dir, "TissueOverlap", "venn_diagrams")
+  dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
+
+  figures <- list()
+
+  # Get unique patient-timepoint combinations with status
+  patient_data <- unified_df %>%
+    dplyr::filter(!is.na(status_3mo), !is.na(timepoint)) %>%
+    dplyr::distinct(sample_id, timepoint, status_3mo)
+
+  timepoints <- sort(unique(patient_data$timepoint))
+  statuses <- c("Stable", "Borderline", "Reject")
+
+  use_ggvenn <- requireNamespace("ggVennDiagram", quietly = TRUE)
+
+  for (tp in timepoints) {
+    for (status in statuses) {
+      tryCatch({
+        patients <- patient_data %>%
+          dplyr::filter(timepoint == tp, status_3mo == status) %>%
+          dplyr::pull(sample_id)
+
+        if (length(patients) < 1) next
+
+        # Collect clones across patients for this stratum
+        all_pbmc_clones <- character(0)
+        all_kidney_clones <- character(0)
+        cd4_pbmc_clones <- character(0)
+        cd4_kidney_clones <- character(0)
+        cd8_pbmc_clones <- character(0)
+        cd8_kidney_clones <- character(0)
+
+        for (pid in patients) {
+          pbmc_file <- file.path(network_dir,
+                                 sprintf("%s_tp%02d_PBMC_Network.rds", pid, tp))
+          kidney_file <- file.path(network_dir,
+                                   sprintf("%s_tp%02d_Kidney_Network.rds", pid, tp))
+
+          if (!file.exists(pbmc_file) || !file.exists(kidney_file)) next
+
+          pbmc_net <- tryCatch(readRDS(pbmc_file), error = function(e) NULL)
+          kidney_net <- tryCatch(readRDS(kidney_file), error = function(e) NULL)
+
+          if (is.null(pbmc_net) || is.null(kidney_net)) next
+
+          # Total clones
+          pbmc_nodes <- extract_network_nodes(pbmc_net)
+          kidney_nodes <- extract_network_nodes(kidney_net)
+          # Prefix with patient ID to avoid cross-patient false matches
+          all_pbmc_clones <- c(all_pbmc_clones, paste0(pid, ":", pbmc_nodes))
+          all_kidney_clones <- c(all_kidney_clones, paste0(pid, ":", kidney_nodes))
+
+          # CD4 DRTC clones
+          if (!is.null(pbmc_net$drtc_labels$CD4_DRTC)) {
+            cd4_ids <- intersect(pbmc_net$drtc_labels$CD4_DRTC$amino_acid, pbmc_nodes)
+            cd4_pbmc_clones <- c(cd4_pbmc_clones, paste0(pid, ":", cd4_ids))
+          }
+          if (!is.null(kidney_net$drtc_labels$CD4_DRTC)) {
+            cd4_ids <- intersect(kidney_net$drtc_labels$CD4_DRTC$amino_acid, kidney_nodes)
+            cd4_kidney_clones <- c(cd4_kidney_clones, paste0(pid, ":", cd4_ids))
+          }
+
+          # CD8 DRTC clones
+          if (!is.null(pbmc_net$drtc_labels$CD8_DRTC)) {
+            cd8_ids <- intersect(pbmc_net$drtc_labels$CD8_DRTC$amino_acid, pbmc_nodes)
+            cd8_pbmc_clones <- c(cd8_pbmc_clones, paste0(pid, ":", cd8_ids))
+          }
+          if (!is.null(kidney_net$drtc_labels$CD8_DRTC)) {
+            cd8_ids <- intersect(kidney_net$drtc_labels$CD8_DRTC$amino_acid, kidney_nodes)
+            cd8_kidney_clones <- c(cd8_kidney_clones, paste0(pid, ":", cd8_ids))
+          }
+        }
+
+        # Generate Venn diagrams for each clone type
+        venn_sets <- list(
+          "Total Clones" = list(PBMC = all_pbmc_clones, Kidney = all_kidney_clones),
+          "CD4 DRTC" = list(PBMC = cd4_pbmc_clones, Kidney = cd4_kidney_clones),
+          "CD8 DRTC" = list(PBMC = cd8_pbmc_clones, Kidney = cd8_kidney_clones)
+        )
+
+        for (venn_name in names(venn_sets)) {
+          sets <- venn_sets[[venn_name]]
+          if (length(sets$PBMC) == 0 && length(sets$Kidney) == 0) next
+
+          safe_name <- gsub(" ", "_", tolower(venn_name))
+          filename <- sprintf("venn_T%d_%s_%s.pdf", tp, tolower(status), safe_name)
+
+          if (use_ggvenn) {
+            venn_list <- list(PBMC = sets$PBMC, Kidney = sets$Kidney)
+            p_venn <- ggVennDiagram::ggVennDiagram(venn_list, label = "count",
+                                                     label_alpha = 0, edge_size = 1) +
+              ggplot2::scale_fill_gradient(low = "#F7FBFF", high = "#0072B2") +
+              ggplot2::labs(
+                title = sprintf("%s: T%d - %s", venn_name, tp, status),
+                subtitle = sprintf("PBMC: %d | Kidney: %d | Shared: %d",
+                                   length(sets$PBMC), length(sets$Kidney),
+                                   length(intersect(sets$PBMC, sets$Kidney)))
+              ) +
+              ggplot2::theme_void() +
+              ggplot2::theme(
+                plot.title = ggplot2::element_text(hjust = 0.5, size = 14, face = "bold"),
+                plot.subtitle = ggplot2::element_text(hjust = 0.5, size = 10)
+              )
+
+            path <- file.path(output_dir, filename)
+            save_plot(path, p_venn, width = 7, height = 6)
+            figures[[paste0(safe_name, "_T", tp, "_", status)]] <- path
+          } else {
+            # Fallback: use VennDiagram
+            path <- file.path(output_dir, filename)
+            grDevices::pdf(path, width = 7, height = 6)
+            grid::grid.newpage()
+            vd <- VennDiagram::draw.pairwise.venn(
+              area1 = length(sets$PBMC), area2 = length(sets$Kidney),
+              cross.area = length(intersect(sets$PBMC, sets$Kidney)),
+              category = c("PBMC", "Kidney"),
+              fill = c("#0072B2", "#CC79A7"), alpha = 0.5,
+              cat.pos = c(-30, 30), cat.dist = c(0.05, 0.05),
+              main = sprintf("%s: T%d - %s", venn_name, tp, status)
+            )
+            grDevices::dev.off()
+            figures[[paste0(safe_name, "_T", tp, "_", status)]] <- path
+          }
+        }
+      }, error = function(e) {
+        log_warning(sprintf("Venn diagram for T%d %s failed: %s", tp, status, e$message))
+      })
+    }
+  }
+
+  log_message(sprintf("  Generated %d Venn diagrams", length(figures)))
+  figures
 }
 
 #' Generate summary statistics for overlap analysis
@@ -1036,24 +1436,58 @@ generate_overlap_visualizations <- function(overlap_results, output_dir, summary
   # 8. PBMC vs KIDNEY SIZE RELATIONSHIP WITH OVERLAP
   # ===========================================================================
   tryCatch({
-    p_size_overlap <- ggplot2::ggplot(overlap_results,
+    # Compute shared axis limits for 1:1 correlation display
+    all_sizes <- c(overlap_results$n_pbmc_nodes, overlap_results$n_kidney_nodes)
+    all_sizes <- all_sizes[all_sizes > 0]
+    axis_min <- min(all_sizes, na.rm = TRUE) * 0.8
+    axis_max <- max(all_sizes, na.rm = TRUE) * 1.2
+
+    # Prepare aesthetics based on available columns
+    has_status <- "status_3mo" %in% names(overlap_results)
+    has_timepoint <- "timepoint" %in% names(overlap_results)
+
+    plot_data <- overlap_results
+    if (has_timepoint) {
+      plot_data$tp_label <- factor(paste0("T", plot_data$timepoint),
+                                    levels = paste0("T", sort(unique(plot_data$timepoint))))
+    }
+
+    p_size_overlap <- ggplot2::ggplot(plot_data,
                                        ggplot2::aes(x = n_pbmc_nodes, y = n_kidney_nodes,
-                                                    color = jaccard_similarity)) +
-      ggplot2::geom_point(alpha = 0.7, size = 3) +
+                                                    color = if (has_status) status_3mo else jaccard_similarity,
+                                                    shape = if (has_timepoint) tp_label else NULL)) +
+      ggplot2::geom_point(alpha = 0.75, size = 3.5) +
       ggplot2::geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "gray50") +
-      ggplot2::scale_x_log10(labels = scales::comma) +
-      ggplot2::scale_y_log10(labels = scales::comma) +
-      ggplot2::scale_color_viridis_c(option = "C", name = "Jaccard\nSimilarity") +
+      ggplot2::scale_x_log10(labels = scales::comma, limits = c(axis_min, axis_max)) +
+      ggplot2::scale_y_log10(labels = scales::comma, limits = c(axis_min, axis_max)) +
+      ggplot2::coord_fixed() +
       ggplot2::labs(
         title = "Network Size vs Clone Overlap",
-        subtitle = "Relationship between tissue network sizes and overlap similarity",
+        subtitle = "1:1 line shows equal PBMC and Kidney network sizes",
         x = "PBMC Clonotypes (log scale)",
         y = "Kidney Clonotypes (log scale)"
       ) +
       theme_tcr()
 
+    # Add color scale based on available data
+    if (has_status) {
+      p_size_overlap <- p_size_overlap +
+        ggplot2::scale_color_manual(values = OUTCOME_COLORS, name = "Status")
+    } else {
+      p_size_overlap <- p_size_overlap +
+        ggplot2::scale_color_viridis_c(option = "C", name = "Jaccard\nSimilarity")
+    }
+
+    # Add shape scale for timepoints
+    if (has_timepoint) {
+      tp_shapes <- c("T0" = 16, "T3" = 17, "T6" = 15, "T12" = 18)
+      avail_tps <- levels(plot_data$tp_label)
+      p_size_overlap <- p_size_overlap +
+        ggplot2::scale_shape_manual(values = tp_shapes[avail_tps], name = "Timepoint")
+    }
+
     path <- file.path(output_dir, "overlap_size_relationship.pdf")
-    save_plot(path, p_size_overlap, width = 9, height = 7)
+    save_plot(path, p_size_overlap, width = 9, height = 9)
     figures$size_overlap <- path
   }, error = function(e) log_warning(sprintf("Size overlap plot failed: %s", e$message)))
 

@@ -2130,6 +2130,209 @@ save_longitudinal_results <- function(results, output_dir) {
 
 
 # ==============================================================================
+# MULTI-TIMEPOINT DELTA SUMMARY
+# ==============================================================================
+
+#' Compute and visualize delta changes at 3, 6, and 12 months vs baseline
+#'
+#' For each tissue (PBMC and Kidney), computes delta (tpX - tp0) at each
+#' follow-up timepoint and summarizes direction and magnitude of changes
+#' in residual-corrected network metrics.
+#'
+#' @param unified_df Unified network metrics dataframe
+#' @param cfg Configuration list
+#' @param viz_dir Visualization output directory
+#' @param summary_dir Summary output directory
+#' @return List with delta summary dataframe and figure paths
+#' @noRd
+compute_multi_timepoint_delta_summary <- function(unified_df, cfg, viz_dir, summary_dir) {
+
+  followup_tps <- cfg$statistics$longitudinal_timepoints %||% c(3, 6, 12)
+  baseline_tp <- cfg$longitudinal$baseline_timepoint %||% 0
+  tissues <- cfg$longitudinal$descriptive_tissues %||% c("PBMC", "Kidney")
+
+  metrics <- get_longitudinal_metrics(unified_df)
+  resid_metrics <- metrics$resid
+  if (length(resid_metrics) == 0) resid_metrics <- metrics$all
+
+  delta_dir <- file.path(viz_dir, "multi_timepoint_deltas")
+  dir.create(delta_dir, recursive = TRUE, showWarnings = FALSE)
+
+  figures <- list()
+  all_summaries <- list()
+
+  for (tiss in tissues) {
+    tp0_data <- unified_df %>%
+      dplyr::filter(timepoint == baseline_tp, tissue == tiss, !is.na(status_3mo)) %>%
+      dplyr::distinct(sample_id, .keep_all = TRUE)
+
+    for (fu_tp in followup_tps) {
+      tpX_data <- unified_df %>%
+        dplyr::filter(timepoint == fu_tp, tissue == tiss, !is.na(status_3mo)) %>%
+        dplyr::distinct(sample_id, .keep_all = TRUE)
+
+      paired_ids <- intersect(tp0_data$sample_id, tpX_data$sample_id)
+      if (length(paired_ids) < 3) next
+
+      tp0_paired <- tp0_data %>% dplyr::filter(sample_id %in% paired_ids) %>% dplyr::arrange(sample_id)
+      tpX_paired <- tpX_data %>% dplyr::filter(sample_id %in% paired_ids) %>% dplyr::arrange(sample_id)
+
+      available_metrics <- intersect(resid_metrics, names(tp0_paired))
+      available_metrics <- intersect(available_metrics, names(tpX_paired))
+
+      for (metric in available_metrics) {
+        tp0_vals <- tp0_paired[[metric]]
+        tpX_vals <- tpX_paired[[metric]]
+        delta_vals <- tpX_vals - tp0_vals
+
+        # Wilcoxon signed-rank test for overall direction
+        wt <- tryCatch(wilcox.test(delta_vals, mu = 0), error = function(e) NULL)
+
+        # By outcome group
+        outcome_stable <- tp0_paired$status_3mo == "Stable"
+        outcome_reject <- tp0_paired$status_3mo == "Reject"
+
+        stable_delta <- delta_vals[outcome_stable]
+        reject_delta <- delta_vals[outcome_reject]
+
+        wt_group <- tryCatch(
+          wilcox.test(stable_delta, reject_delta),
+          error = function(e) NULL
+        )
+
+        all_summaries[[length(all_summaries) + 1]] <- data.frame(
+          tissue = tiss,
+          timepoint = fu_tp,
+          metric = metric,
+          n_paired = length(paired_ids),
+          mean_delta = mean(delta_vals, na.rm = TRUE),
+          sd_delta = sd(delta_vals, na.rm = TRUE),
+          median_delta = median(delta_vals, na.rm = TRUE),
+          direction = ifelse(mean(delta_vals, na.rm = TRUE) > 0, "Increase", "Decrease"),
+          p_vs_zero = if (!is.null(wt)) wt$p.value else NA_real_,
+          stable_mean_delta = mean(stable_delta, na.rm = TRUE),
+          reject_mean_delta = mean(reject_delta, na.rm = TRUE),
+          p_stable_vs_reject = if (!is.null(wt_group)) wt_group$p.value else NA_real_,
+          cohens_d = cohens_d(reject_delta, stable_delta),
+          stringsAsFactors = FALSE
+        )
+      }
+    }
+  }
+
+  if (length(all_summaries) == 0) {
+    log_warning("No multi-timepoint delta comparisons available")
+    return(list(figures = list(), summary = NULL))
+  }
+
+  summary_df <- dplyr::bind_rows(all_summaries)
+
+  # Save CSV
+  write.csv(summary_df, file.path(summary_dir, "multi_timepoint_delta_summary.csv"), row.names = FALSE)
+
+  # =========================================================================
+  # Visualization 1: Arrow/tile plot showing direction and magnitude by tissue
+  # =========================================================================
+  tryCatch({
+    plot_data <- summary_df %>%
+      dplyr::mutate(
+        metric_label = gsub("_resid$", "", metric),
+        metric_label = gsub("_", " ", tools::toTitleCase(metric_label)),
+        tp_label = paste0("T", timepoint, " vs T0"),
+        sig_label = ifelse(!is.na(p_stable_vs_reject) & p_stable_vs_reject < 0.05, "*", "")
+      )
+
+    p_tile <- ggplot2::ggplot(plot_data,
+                               ggplot2::aes(x = tp_label, y = reorder(metric_label, abs(mean_delta)),
+                                            fill = mean_delta)) +
+      ggplot2::geom_tile(color = "white", linewidth = 0.5) +
+      ggplot2::geom_text(ggplot2::aes(label = sprintf("%.2f%s", mean_delta, sig_label)),
+                          size = 2.2) +
+      ggplot2::facet_wrap(~tissue) +
+      ggplot2::scale_fill_gradient2(low = "#0072B2", mid = "white", high = "#D55E00",
+                                     midpoint = 0, name = "Mean Delta") +
+      ggplot2::labs(
+        title = "Network Metric Changes vs Baseline (Residual-Corrected)",
+        subtitle = "Mean delta (tpX - tp0) across all patients | * = p < 0.05 (Stable vs Reject)",
+        x = "Comparison",
+        y = "Network Metric"
+      ) +
+      theme_tcr()
+
+    path <- file.path(delta_dir, "multi_timepoint_delta_heatmap.pdf")
+    n_metrics <- length(unique(plot_data$metric_label))
+    save_plot(path, p_tile, width = 12, height = max(8, n_metrics * 0.35))
+    figures$delta_heatmap <- path
+  }, error = function(e) log_warning(sprintf("Multi-tp delta heatmap failed: %s", e$message)))
+
+  # =========================================================================
+  # Visualization 2: Diverging bar chart of effect sizes by tissue and timepoint
+  # =========================================================================
+  tryCatch({
+    plot_data <- summary_df %>%
+      dplyr::mutate(
+        metric_label = gsub("_resid$", "", metric),
+        metric_label = gsub("_", " ", tools::toTitleCase(metric_label)),
+        tp_label = factor(paste0("T", timepoint), levels = paste0("T", sort(unique(timepoint))))
+      )
+
+    for (tiss in unique(plot_data$tissue)) {
+      tiss_data <- plot_data %>% dplyr::filter(tissue == tiss)
+
+      p_bar <- ggplot2::ggplot(tiss_data,
+                                ggplot2::aes(x = reorder(metric_label, cohens_d),
+                                             y = cohens_d, fill = tp_label)) +
+        ggplot2::geom_col(position = ggplot2::position_dodge(width = 0.8), alpha = 0.8, width = 0.7) +
+        ggplot2::geom_hline(yintercept = 0, color = "gray40") +
+        ggplot2::geom_hline(yintercept = c(-0.5, 0.5), linetype = "dashed", color = "gray70") +
+        ggplot2::coord_flip() +
+        ggplot2::scale_fill_manual(values = TIMEPOINT_COLORS[as.character(sort(unique(summary_df$timepoint)))],
+                                    name = "Timepoint") +
+        ggplot2::labs(
+          title = sprintf("%s: Effect Size of Delta Changes by Timepoint", tiss),
+          subtitle = "Cohen's d (Reject vs Stable) | Dashed lines = medium effect threshold",
+          x = "Network Metric",
+          y = "Cohen's d (Reject vs Stable)"
+        ) +
+        theme_tcr()
+
+      path <- file.path(delta_dir, sprintf("delta_effect_sizes_%s.pdf", tolower(tiss)))
+      save_plot(path, p_bar, width = 11, height = max(7, length(unique(tiss_data$metric_label)) * 0.35))
+      figures[[paste0("delta_effects_", tolower(tiss))]] <- path
+    }
+  }, error = function(e) log_warning(sprintf("Delta effect size plot failed: %s", e$message)))
+
+  # =========================================================================
+  # Visualization 3: Summary table of significant findings
+  # =========================================================================
+  tryCatch({
+    sig_summary <- summary_df %>%
+      dplyr::filter(!is.na(p_stable_vs_reject)) %>%
+      dplyr::mutate(
+        metric_label = gsub("_resid$", "", metric),
+        metric_label = gsub("_", " ", tools::toTitleCase(metric_label)),
+        divergent = sign(stable_mean_delta) != sign(reject_mean_delta),
+        interpretation = dplyr::case_when(
+          abs(cohens_d) >= 0.8 ~ "Large",
+          abs(cohens_d) >= 0.5 ~ "Medium",
+          abs(cohens_d) >= 0.2 ~ "Small",
+          TRUE ~ "Negligible"
+        )
+      ) %>%
+      dplyr::arrange(p_stable_vs_reject)
+
+    write.csv(sig_summary, file.path(summary_dir, "multi_timepoint_delta_significance.csv"),
+              row.names = FALSE)
+  }, error = function(e) log_warning(sprintf("Delta significance summary failed: %s", e$message)))
+
+  log_message(sprintf("  Multi-timepoint delta: %d comparisons, %d figures",
+                      nrow(summary_df), length(figures)))
+
+  list(figures = figures, summary = summary_df)
+}
+
+
+# ==============================================================================
 # MAIN ENTRY FUNCTION
 # ==============================================================================
 
@@ -2229,6 +2432,21 @@ run_longitudinal_analysis <- function(cfg, unified_df) {
   } else {
     log_message("[3/3] Skipping ensemble model (run_ensemble = FALSE)")
   }
+
+  # =========================================================================
+  # 4. MULTI-TIMEPOINT DELTA SUMMARY (3, 6, 12 months vs baseline)
+  # =========================================================================
+  log_message("[4/4] Computing multi-timepoint delta summary...")
+
+  multi_tp_results <- tryCatch({
+    compute_multi_timepoint_delta_summary(unified_df, cfg, viz_dir, summary_dir)
+  }, error = function(e) {
+    log_warning(sprintf("  Multi-timepoint delta summary failed: %s", e$message))
+    list(figures = list(), summary = NULL)
+  })
+
+  results$figures <- c(results$figures, multi_tp_results$figures)
+  results$multi_timepoint_summary <- multi_tp_results$summary
 
   # =========================================================================
   # SAVE AND SUMMARIZE

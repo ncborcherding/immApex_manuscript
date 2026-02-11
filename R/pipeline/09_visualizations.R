@@ -85,6 +85,164 @@ get_all_network_metrics <- function() {
 #' Generate all visualizations (unified function)
 #'
 #' Creates comprehensive set of figures for manuscript and supplementary material.
+#' Generate comprehensive summary of residual-corrected network metrics
+#'
+#' Creates a structured summary CSV and heatmap visualization for a given
+#' analysis context (clinical outcome, temporal, tissue, etc.) across all
+#' residual-corrected metrics. Includes effect sizes, p-values, directions,
+#' and interpretations.
+#'
+#' @param plot_df Plotting dataframe
+#' @param output_dir Output directory for summary files
+#' @param analysis_type Label for the analysis (e.g., "clinical_outcome", "temporal")
+#' @param grouping_var Column name for grouping (e.g., "status_3mo", "tissue")
+#' @param cfg Optional configuration for colors
+#' @return Path to saved summary CSV
+#' @keywords internal
+generate_resid_metric_summary <- function(plot_df, output_dir, analysis_type,
+                                           grouping_var = "status_3mo", cfg = NULL) {
+
+  resid_cols <- grep("_resid$", names(plot_df), value = TRUE)
+  if (length(resid_cols) == 0) {
+    log_warning(sprintf("No residual-corrected metrics found for %s summary", analysis_type))
+    return(NULL)
+  }
+
+  summary_rows <- list()
+  for (metric in resid_cols) {
+    tryCatch({
+      valid <- plot_df %>% dplyr::filter(!is.na(.data[[metric]]), !is.na(.data[[grouping_var]]))
+      if (nrow(valid) < 10) next
+
+      groups <- unique(valid[[grouping_var]])
+
+      # KW test
+      kw_p <- tryCatch({
+        kruskal.test(as.formula(paste0("`", metric, "` ~ `", grouping_var, "`")), valid)$p.value
+      }, error = function(e) NA_real_)
+
+      # Group means
+      group_means <- valid %>%
+        dplyr::group_by(.data[[grouping_var]]) %>%
+        dplyr::summarise(mean_val = mean(.data[[metric]], na.rm = TRUE),
+                          sd_val = sd(.data[[metric]], na.rm = TRUE),
+                          median_val = median(.data[[metric]], na.rm = TRUE),
+                          n = dplyr::n(), .groups = "drop")
+
+      # Effect size (if applicable)
+      d_val <- NA_real_
+      direction <- NA_character_
+      if ("Reject" %in% groups && "Stable" %in% groups) {
+        reject_vals <- valid[[metric]][valid[[grouping_var]] == "Reject"]
+        stable_vals <- valid[[metric]][valid[[grouping_var]] == "Stable"]
+        d_val <- cohens_d(reject_vals, stable_vals)
+        direction <- ifelse(mean(reject_vals, na.rm = TRUE) > mean(stable_vals, na.rm = TRUE),
+                            "Reject > Stable", "Stable > Reject")
+      } else if ("PBMC" %in% groups && "Kidney" %in% groups) {
+        pbmc_vals <- valid[[metric]][valid[[grouping_var]] == "PBMC"]
+        kidney_vals <- valid[[metric]][valid[[grouping_var]] == "Kidney"]
+        d_val <- cohens_d(pbmc_vals, kidney_vals)
+        direction <- ifelse(mean(pbmc_vals, na.rm = TRUE) > mean(kidney_vals, na.rm = TRUE),
+                            "PBMC > Kidney", "Kidney > PBMC")
+      }
+
+      # Mixed-effects p-value for clinical comparisons
+      mixed_p <- NA_real_
+      if (grouping_var == "status_3mo" && "sample_id" %in% names(valid)) {
+        mixed_p <- tryCatch({
+          formula_str <- paste0("`", metric, "` ~ status_3mo + tissue + timepoint + (1|sample_id)")
+          model <- lme4::lmer(as.formula(formula_str), data = valid, REML = FALSE)
+          anova_result <- car::Anova(model, type = "III")
+          if ("status_3mo" %in% rownames(anova_result)) {
+            anova_result["status_3mo", "Pr(>Chisq)"]
+          } else NA_real_
+        }, error = function(e) NA_real_)
+      }
+
+      row <- data.frame(
+        metric = metric,
+        metric_clean = gsub("_resid$", "", metric),
+        analysis = analysis_type,
+        n = nrow(valid),
+        kw_p = kw_p,
+        mixed_effects_p = mixed_p,
+        cohens_d = d_val,
+        effect_size = dplyr::case_when(
+          abs(d_val) >= 0.8 ~ "Large",
+          abs(d_val) >= 0.5 ~ "Medium",
+          abs(d_val) >= 0.2 ~ "Small",
+          TRUE ~ "Negligible"
+        ),
+        direction = direction,
+        stringsAsFactors = FALSE
+      )
+
+      # Add group means as columns
+      for (i in seq_len(nrow(group_means))) {
+        grp <- as.character(group_means[[grouping_var]][i])
+        row[[paste0("mean_", grp)]] <- group_means$mean_val[i]
+        row[[paste0("sd_", grp)]] <- group_means$sd_val[i]
+        row[[paste0("n_", grp)]] <- group_means$n[i]
+      }
+
+      summary_rows[[metric]] <- row
+    }, error = function(e) NULL)
+  }
+
+  if (length(summary_rows) == 0) return(NULL)
+
+  summary_df <- dplyr::bind_rows(summary_rows) %>%
+    dplyr::arrange(kw_p)
+
+  # Save CSV
+  csv_path <- file.path(output_dir, sprintf("resid_metrics_summary_%s.csv", analysis_type))
+  write.csv(summary_df, csv_path, row.names = FALSE)
+
+  # Generate summary heatmap
+  tryCatch({
+    # Create significance + effect size plot
+    plot_data <- summary_df %>%
+      dplyr::mutate(
+        neg_log_p = -log10(kw_p + 1e-10),
+        metric_label = gsub("_", " ", tools::toTitleCase(metric_clean)),
+        sig_star = dplyr::case_when(
+          kw_p < 0.001 ~ "***",
+          kw_p < 0.01 ~ "**",
+          kw_p < 0.05 ~ "*",
+          TRUE ~ ""
+        )
+      )
+
+    p_summary <- ggplot2::ggplot(plot_data,
+                                   ggplot2::aes(x = neg_log_p, y = abs(cohens_d))) +
+      ggplot2::geom_point(ggplot2::aes(color = direction), size = 3, alpha = 0.8) +
+      ggplot2::geom_text(ggplot2::aes(label = metric_label), hjust = -0.1, vjust = 0.5,
+                          size = 2.5, check_overlap = TRUE) +
+      ggplot2::geom_vline(xintercept = -log10(0.05), linetype = "dashed", color = "red") +
+      ggplot2::geom_hline(yintercept = 0.5, linetype = "dashed", color = "gray60") +
+      ggplot2::scale_color_manual(values = c("Reject > Stable" = "#D55E00",
+                                               "Stable > Reject" = "#0072B2",
+                                               "PBMC > Kidney" = "#0072B2",
+                                               "Kidney > PBMC" = "#CC79A7"),
+                                    na.value = "gray50", name = "Direction") +
+      ggplot2::labs(
+        title = sprintf("Residual-Corrected Metrics: %s Summary",
+                        gsub("_", " ", tools::toTitleCase(analysis_type))),
+        subtitle = "Effect size vs significance | Dashed lines: p=0.05, |d|=0.5",
+        x = "-log10(p-value)",
+        y = "|Cohen's d|"
+      ) +
+      theme_tcr() +
+      ggplot2::theme(legend.position = "right")
+
+    path <- file.path(output_dir, sprintf("resid_metrics_volcano_%s.pdf", analysis_type))
+    save_plot(path, p_summary, width = 11, height = 8)
+  }, error = function(e) log_warning(sprintf("Resid summary plot failed: %s", e$message)))
+
+  csv_path
+}
+
+
 #' Combines run_visualizations and run_extended_visualizations into single function.
 #' All figures are saved as individual plots (no patchwork combining).
 #'
@@ -228,6 +386,45 @@ log_message("══════════════════════�
     log_warning(sprintf("Viral figures failed: %s", e$message))
     list()
   })
+
+  # ---------------------------------------------------------------------------
+  # 17. COMPREHENSIVE RESIDUAL-CORRECTED METRIC SUMMARIES
+  # ---------------------------------------------------------------------------
+  log_message("[17/17] Generating comprehensive residual-corrected metric summaries...")
+  summary_dir <- file.path(cfg$paths$viz_dir, "metric_summaries")
+  dir.create(summary_dir, recursive = TRUE, showWarnings = FALSE)
+
+  # Clinical outcome summary
+  tryCatch({
+    generate_resid_metric_summary(plot_df, summary_dir, "clinical_outcome",
+                                   grouping_var = "status_3mo", cfg = cfg)
+  }, error = function(e) log_warning(sprintf("Clinical outcome summary failed: %s", e$message)))
+
+  # Tissue comparison summary
+  tryCatch({
+    generate_resid_metric_summary(plot_df, summary_dir, "tissue_comparison",
+                                   grouping_var = "tissue", cfg = cfg)
+  }, error = function(e) log_warning(sprintf("Tissue comparison summary failed: %s", e$message)))
+
+  # Per-timepoint clinical summaries
+  for (tp in sort(unique(plot_df$timepoint))) {
+    tryCatch({
+      tp_data <- plot_df %>% dplyr::filter(timepoint == tp)
+      generate_resid_metric_summary(tp_data, summary_dir,
+                                     sprintf("clinical_T%d", tp),
+                                     grouping_var = "status_3mo", cfg = cfg)
+    }, error = function(e) NULL)
+  }
+
+  # Per-tissue clinical summaries
+  for (tiss in unique(plot_df$tissue)) {
+    tryCatch({
+      tiss_data <- plot_df %>% dplyr::filter(tissue == tiss)
+      generate_resid_metric_summary(tiss_data, summary_dir,
+                                     sprintf("clinical_%s", tolower(tiss)),
+                                     grouping_var = "status_3mo", cfg = cfg)
+    }, error = function(e) NULL)
+  }
 
   # Count total figures
   total_figures <- sum(sapply(figures, function(x) {
@@ -754,9 +951,15 @@ generate_temporal_slope_analysis <- function(plot_df, output_dir, tissue_dirs) {
 generate_tissue_temporal_summary <- function(plot_df, stat_results, output_dir) {
 
   tryCatch({
-    # Key metrics for comparison
-    key_metrics <- c("modularity", "density", "mean_degree", "giant_comp_frac")
-    available_metrics <- intersect(key_metrics, names(plot_df))
+    # Use residual-corrected metrics for trajectory comparison
+    resid_metrics <- grep("_resid$", names(plot_df), value = TRUE)
+    if (length(resid_metrics) >= 3) {
+      available_metrics <- resid_metrics
+    } else {
+      # Fallback to raw metrics
+      key_metrics <- c("modularity", "density", "mean_degree", "giant_comp_frac")
+      available_metrics <- intersect(key_metrics, names(plot_df))
+    }
 
     if (length(available_metrics) == 0) return(NULL)
 
@@ -812,10 +1015,21 @@ generate_tissue_temporal_summary <- function(plot_df, stat_results, output_dir) 
     }
 
     # Create a multi-metric summary comparing PBMC vs Kidney effect sizes
+    # Filter to residual-corrected metrics only
     if (!is.null(stat_results$temporal$summary) && nrow(stat_results$temporal$summary) > 0) {
       summary_df <- stat_results$temporal$summary %>%
+        dplyr::filter(grepl("_resid$", metric)) %>%
         dplyr::select(metric, pbmc_p_interaction, kidney_p_interaction, p_tissue_diff) %>%
-        dplyr::filter(!is.na(pbmc_p_interaction) | !is.na(kidney_p_interaction)) %>%
+        dplyr::filter(!is.na(pbmc_p_interaction) | !is.na(kidney_p_interaction))
+
+      # If no residual metrics in stat results, fallback to all metrics
+      if (nrow(summary_df) == 0) {
+        summary_df <- stat_results$temporal$summary %>%
+          dplyr::select(metric, pbmc_p_interaction, kidney_p_interaction, p_tissue_diff) %>%
+          dplyr::filter(!is.na(pbmc_p_interaction) | !is.na(kidney_p_interaction))
+      }
+
+      summary_df <- summary_df %>%
         tidyr::pivot_longer(
           cols = c(pbmc_p_interaction, kidney_p_interaction),
           names_to = "tissue",
@@ -824,8 +1038,15 @@ generate_tissue_temporal_summary <- function(plot_df, stat_results, output_dir) 
         dplyr::mutate(
           tissue = ifelse(grepl("pbmc", tissue), "PBMC", "Kidney"),
           neg_log_p = -log10(p_value + 1e-10),
-          metric_label = gsub("_", " ", tools::toTitleCase(metric))
+          metric_label = gsub("_resid$", "", metric),
+          metric_label = gsub("_", " ", tools::toTitleCase(metric_label))
         )
+
+      is_resid_only <- all(grepl("_resid$", unique(
+        stat_results$temporal$summary %>%
+          dplyr::filter(grepl("_resid$", metric)) %>%
+          dplyr::pull(metric)
+      )))
 
       p_summary <- ggplot2::ggplot(summary_df,
                                     ggplot2::aes(x = reorder(metric_label, neg_log_p),
@@ -835,8 +1056,8 @@ generate_tissue_temporal_summary <- function(plot_df, stat_results, output_dir) 
         ggplot2::coord_flip() +
         ggplot2::scale_fill_manual(values = TISSUE_COLORS) +
         ggplot2::labs(
-          title = "Tissue-Specific Temporal Interactions",
-          subtitle = "Comparison of time × outcome interaction p-values by tissue",
+          title = "Tissue-Specific Temporal Interactions (Residual-Corrected)",
+          subtitle = "Time × outcome interaction p-values | Size-corrected network metrics only",
           x = "Network Metric",
           y = "-log10(p-value)",
           fill = "Tissue"
@@ -1223,6 +1444,168 @@ generate_drtc_figures_single <- function(plot_df, stat_results, output_dir) {
       }, error = function(e) NULL)
     }
   }
+
+  # 5. Expanded DRTC analysis: all residual-corrected metrics + comprehensive summary
+  drtc_resid_cols <- grep("DRTC.*_resid$", names(plot_df), value = TRUE)
+  drtc_all_cols <- c(drtc_cols, drtc_resid_cols)
+  drtc_all_cols <- unique(drtc_all_cols)
+
+  # Process all DRTC columns (including residual-corrected)
+  for (drtc_col in setdiff(drtc_all_cols, all_fraction_cols)) {
+    tryCatch({
+      valid_data <- plot_df %>% dplyr::filter(!is.na(.data[[drtc_col]]), !is.na(status_3mo))
+      if (nrow(valid_data) < 20) next
+
+      kw_test <- kruskal.test(as.formula(paste(drtc_col, "~ status_3mo")), valid_data)
+
+      reject_vals <- valid_data[[drtc_col]][valid_data$status_3mo == "Reject"]
+      stable_vals <- valid_data[[drtc_col]][valid_data$status_3mo == "Stable"]
+      d <- cohens_d(reject_vals, stable_vals)
+      d_interp <- interpret_cohens_d(d)
+
+      is_resid <- grepl("_resid$", drtc_col)
+      y_label <- if (is_resid) "Residualized Value" else gsub("_", " ", drtc_col)
+
+      p <- ggplot2::ggplot(valid_data, ggplot2::aes(x = status_3mo, y = .data[[drtc_col]], fill = status_3mo)) +
+        ggplot2::geom_violin(alpha = 0.7, trim = FALSE) +
+        ggplot2::geom_boxplot(width = 0.15, fill = "white", outlier.shape = NA) +
+        ggplot2::geom_jitter(width = 0.15, alpha = 0.4, size = 1.5) +
+        ggplot2::scale_fill_manual(values = OUTCOME_COLORS) +
+        ggplot2::labs(
+          title = sprintf("%s by Clinical Outcome%s", gsub("_", " ", drtc_col),
+                          if (is_resid) " (Size-Corrected)" else ""),
+          subtitle = sprintf("KW p = %.4f | Cohen's d = %.2f (%s)", kw_test$p.value, d, d_interp),
+          x = "Clinical Outcome",
+          y = y_label
+        ) +
+        theme_tcr() +
+        ggplot2::theme(legend.position = "none")
+
+      path <- file.path(output_dir, sprintf("%s_by_outcome.pdf", drtc_col))
+      save_plot(path, p, width = 8, height = 6)
+      figures[[drtc_col]] <- path
+
+      # Tissue-faceted version
+      p_tissue <- p + ggplot2::facet_wrap(~tissue)
+      path_tissue <- file.path(output_dir, sprintf("%s_by_outcome_tissue.pdf", drtc_col))
+      save_plot(path_tissue, p_tissue, width = 12, height = 6)
+      figures[[paste0(drtc_col, "_tissue")]] <- path_tissue
+
+    }, error = function(e) {
+      log_warning(sprintf("DRTC expanded plot for %s failed: %s", drtc_col, e$message))
+    })
+  }
+
+  # 6. Comprehensive DRTC Summary Table
+  tryCatch({
+    summary_rows <- list()
+    for (drtc_col in drtc_all_cols) {
+      valid_data <- plot_df %>% dplyr::filter(!is.na(.data[[drtc_col]]), !is.na(status_3mo))
+      if (nrow(valid_data) < 10) next
+
+      kw_p <- tryCatch(kruskal.test(as.formula(paste(drtc_col, "~ status_3mo")), valid_data)$p.value,
+                         error = function(e) NA)
+
+      reject_vals <- valid_data[[drtc_col]][valid_data$status_3mo == "Reject"]
+      stable_vals <- valid_data[[drtc_col]][valid_data$status_3mo == "Stable"]
+      border_vals <- valid_data[[drtc_col]][valid_data$status_3mo == "Borderline"]
+
+      d_val <- cohens_d(reject_vals, stable_vals)
+
+      summary_rows[[drtc_col]] <- data.frame(
+        metric = drtc_col,
+        is_residualized = grepl("_resid$", drtc_col),
+        n = nrow(valid_data),
+        stable_mean = mean(stable_vals, na.rm = TRUE),
+        stable_sd = sd(stable_vals, na.rm = TRUE),
+        borderline_mean = mean(border_vals, na.rm = TRUE),
+        reject_mean = mean(reject_vals, na.rm = TRUE),
+        reject_sd = sd(reject_vals, na.rm = TRUE),
+        kw_p = kw_p,
+        cohens_d = d_val,
+        direction = ifelse(mean(reject_vals, na.rm = TRUE) > mean(stable_vals, na.rm = TRUE),
+                           "Reject > Stable", "Stable > Reject"),
+        stringsAsFactors = FALSE
+      )
+    }
+
+    if (length(summary_rows) > 0) {
+      summary_df <- dplyr::bind_rows(summary_rows) %>%
+        dplyr::arrange(kw_p)
+
+      # Save CSV
+      write.csv(summary_df, file.path(output_dir, "drtc_comprehensive_summary.csv"), row.names = FALSE)
+
+      # Create summary forest plot
+      plot_summary <- summary_df %>%
+        dplyr::mutate(
+          metric_label = gsub("_", " ", metric),
+          sig = ifelse(kw_p < 0.05, "p < 0.05", "NS"),
+          metric_type = ifelse(is_residualized, "Residual-Corrected", "Raw")
+        )
+
+      p_forest <- ggplot2::ggplot(plot_summary,
+                                    ggplot2::aes(x = reorder(metric_label, abs(cohens_d)),
+                                                 y = cohens_d, fill = metric_type)) +
+        ggplot2::geom_col(alpha = 0.8) +
+        ggplot2::geom_hline(yintercept = 0, linetype = "solid", color = "gray40") +
+        ggplot2::geom_hline(yintercept = c(-0.5, 0.5), linetype = "dashed", color = "gray70") +
+        ggplot2::coord_flip() +
+        ggplot2::scale_fill_manual(values = c("Raw" = "#E69F00", "Residual-Corrected" = "#0072B2"),
+                                    name = "Metric Type") +
+        ggplot2::labs(
+          title = "DRTC Metrics: Effect Sizes (Reject vs Stable)",
+          subtitle = "Cohen's d with dashed lines at |d| = 0.5 (medium effect)",
+          x = "DRTC Metric",
+          y = "Cohen's d (Reject vs Stable)"
+        ) +
+        theme_tcr()
+
+      path_forest <- file.path(output_dir, "drtc_comprehensive_forest_plot.pdf")
+      save_plot(path_forest, p_forest, width = 10, height = max(6, nrow(plot_summary) * 0.35))
+      figures$drtc_forest <- path_forest
+
+      # Summary heatmap: metrics × status (mean values)
+      heatmap_data <- summary_df %>%
+        dplyr::select(metric, stable_mean, borderline_mean, reject_mean) %>%
+        tidyr::pivot_longer(cols = c(stable_mean, borderline_mean, reject_mean),
+                            names_to = "status", values_to = "mean_value") %>%
+        dplyr::mutate(
+          status = gsub("_mean$", "", status),
+          status = tools::toTitleCase(status),
+          metric_label = gsub("_", " ", metric)
+        )
+
+      # Z-score within each metric for heatmap coloring
+      heatmap_data <- heatmap_data %>%
+        dplyr::group_by(metric) %>%
+        dplyr::mutate(z_value = (mean_value - mean(mean_value, na.rm = TRUE)) /
+                        (sd(mean_value, na.rm = TRUE) + 1e-10)) %>%
+        dplyr::ungroup()
+
+      p_heatmap <- ggplot2::ggplot(heatmap_data,
+                                     ggplot2::aes(x = status, y = reorder(metric_label, abs(z_value)),
+                                                  fill = z_value)) +
+        ggplot2::geom_tile(color = "white", linewidth = 0.5) +
+        ggplot2::scale_fill_gradient2(low = "#0072B2", mid = "white", high = "#D55E00",
+                                       midpoint = 0, name = "Z-score") +
+        ggplot2::geom_text(ggplot2::aes(label = sprintf("%.3f", mean_value)), size = 2.5) +
+        ggplot2::labs(
+          title = "DRTC Metrics Across Clinical Outcomes",
+          subtitle = "Z-scored mean values; text shows raw means",
+          x = "Clinical Outcome",
+          y = "DRTC Metric"
+        ) +
+        theme_tcr() +
+        ggplot2::theme(axis.text.x = ggplot2::element_text(angle = 0))
+
+      path_heatmap <- file.path(output_dir, "drtc_comprehensive_heatmap.pdf")
+      save_plot(path_heatmap, p_heatmap, width = 8, height = max(6, nrow(summary_df) * 0.4))
+      figures$drtc_heatmap <- path_heatmap
+    }
+  }, error = function(e) {
+    log_warning(sprintf("DRTC comprehensive summary failed: %s", e$message))
+  })
 
   figures
 }
@@ -5905,6 +6288,174 @@ generate_network_clinical_pca <- function(unified_df, cfg, output_dir = NULL,
   write.csv(scores_export,
             file.path(output_dir, "pca_sample_scores.csv"),
             row.names = FALSE)
+
+  # ---------------------------------------------------------------------------
+  # 10. INDIVIDUAL TIMEPOINT PCA PLOTS
+  # ---------------------------------------------------------------------------
+  tp_dir <- file.path(output_dir, "by_timepoint")
+  dir.create(tp_dir, recursive = TRUE, showWarnings = FALSE)
+
+  timepoints <- sort(unique(scores$timepoint))
+
+  for (tp in timepoints) {
+    tp_scores <- scores %>% dplyr::filter(timepoint == tp)
+    if (nrow(tp_scores) < 5) next
+
+    # Single timepoint - color by outcome, shape by tissue
+    p_tp <- ggplot2::ggplot(tp_scores,
+                             ggplot2::aes(x = PC1, y = PC2, color = outcome, shape = tissue)) +
+      ggplot2::geom_point(size = 3.5, alpha = 0.8) +
+      ggplot2::scale_color_manual(values = outcome_colors, name = "Outcome") +
+      ggplot2::scale_shape_manual(values = tissue_shapes, name = "Tissue") +
+      ggplot2::labs(
+        title = sprintf("PCA: T%d (Months Post-Transplant)", tp),
+        subtitle = sprintf("%s metrics | n = %d samples", metric_type, nrow(tp_scores)),
+        x = sprintf("PC1 (%.1f%%)", var_explained[1]),
+        y = sprintf("PC2 (%.1f%%)", var_explained[2])
+      ) +
+      theme_tcr() +
+      ggplot2::theme(legend.position = "right", aspect.ratio = 1) +
+      ggplot2::coord_fixed()
+
+    path <- file.path(tp_dir, sprintf("pca_T%d_combined.pdf", tp))
+    save_plot(path, p_tp, width = 9, height = 7)
+    results$figures[[paste0("pca_T", tp, "_combined")]] <- path
+  }
+
+  # ---------------------------------------------------------------------------
+  # 11. INDIVIDUAL TISSUE PCA PLOTS
+  # ---------------------------------------------------------------------------
+  tissue_dir <- file.path(output_dir, "by_tissue")
+  dir.create(tissue_dir, recursive = TRUE, showWarnings = FALSE)
+
+  for (tiss in unique(scores$tissue)) {
+    tiss_scores <- scores %>% dplyr::filter(tissue == tiss)
+    if (nrow(tiss_scores) < 5) next
+
+    # Color by outcome
+    p_tiss <- ggplot2::ggplot(tiss_scores,
+                               ggplot2::aes(x = PC1, y = PC2, color = outcome)) +
+      ggplot2::geom_point(size = 3.5, alpha = 0.8) +
+      ggplot2::scale_color_manual(values = outcome_colors, name = "Outcome") +
+      ggplot2::labs(
+        title = sprintf("PCA: %s Only", tiss),
+        subtitle = sprintf("%s metrics | n = %d samples", metric_type, nrow(tiss_scores)),
+        x = sprintf("PC1 (%.1f%%)", var_explained[1]),
+        y = sprintf("PC2 (%.1f%%)", var_explained[2])
+      ) +
+      theme_tcr() +
+      ggplot2::theme(legend.position = "right", aspect.ratio = 1) +
+      ggplot2::coord_fixed()
+
+    path <- file.path(tissue_dir, sprintf("pca_%s.pdf", tolower(tiss)))
+    save_plot(path, p_tiss, width = 9, height = 7)
+    results$figures[[paste0("pca_", tolower(tiss))]] <- path
+  }
+
+  # ---------------------------------------------------------------------------
+  # 12. INDIVIDUAL TIMEPOINT × TISSUE PCA PLOTS
+  # ---------------------------------------------------------------------------
+  tp_tissue_dir <- file.path(output_dir, "by_timepoint_tissue")
+  dir.create(tp_tissue_dir, recursive = TRUE, showWarnings = FALSE)
+
+  for (tp in timepoints) {
+    for (tiss in unique(scores$tissue)) {
+      sub_scores <- scores %>% dplyr::filter(timepoint == tp, tissue == tiss)
+      if (nrow(sub_scores) < 5) next
+
+      p_sub <- ggplot2::ggplot(sub_scores,
+                                ggplot2::aes(x = PC1, y = PC2, color = outcome)) +
+        ggplot2::geom_point(size = 3.5, alpha = 0.8) +
+        ggplot2::scale_color_manual(values = outcome_colors, name = "Outcome") +
+        ggplot2::labs(
+          title = sprintf("PCA: %s at T%d", tiss, tp),
+          subtitle = sprintf("%s metrics | n = %d samples", metric_type, nrow(sub_scores)),
+          x = sprintf("PC1 (%.1f%%)", var_explained[1]),
+          y = sprintf("PC2 (%.1f%%)", var_explained[2])
+        ) +
+        theme_tcr() +
+        ggplot2::theme(legend.position = "right", aspect.ratio = 1) +
+        ggplot2::coord_fixed()
+
+      path <- file.path(tp_tissue_dir, sprintf("pca_T%d_%s.pdf", tp, tolower(tiss)))
+      save_plot(path, p_sub, width = 9, height = 7)
+      results$figures[[paste0("pca_T", tp, "_", tolower(tiss))]] <- path
+    }
+  }
+
+  # ---------------------------------------------------------------------------
+  # 13. COMBINED TISSUE PCA PER TIMEPOINT (shape = tissue, color = outcome)
+  # ---------------------------------------------------------------------------
+  for (tp in timepoints) {
+    tp_scores <- scores %>% dplyr::filter(timepoint == tp)
+    if (nrow(tp_scores) < 5 || length(unique(tp_scores$tissue)) < 2) next
+
+    p_combined <- ggplot2::ggplot(tp_scores,
+                                   ggplot2::aes(x = PC1, y = PC2, color = outcome, shape = tissue)) +
+      ggplot2::geom_point(size = 3.5, alpha = 0.8) +
+      ggplot2::scale_color_manual(values = outcome_colors, name = "Outcome") +
+      ggplot2::scale_shape_manual(values = tissue_shapes, name = "Tissue") +
+      # Add convex hulls per tissue
+      ggplot2::stat_ellipse(ggplot2::aes(linetype = tissue), level = 0.68,
+                             geom = "path", linewidth = 0.6, alpha = 0.5) +
+      ggplot2::scale_linetype_manual(values = c("PBMC" = "solid", "Kidney" = "dashed"),
+                                      name = "Tissue") +
+      ggplot2::labs(
+        title = sprintf("PCA: Combined Tissues at T%d", tp),
+        subtitle = sprintf("%s metrics | Shape = tissue, Color = outcome | 68%% ellipses",
+                           metric_type),
+        x = sprintf("PC1 (%.1f%%)", var_explained[1]),
+        y = sprintf("PC2 (%.1f%%)", var_explained[2])
+      ) +
+      theme_tcr() +
+      ggplot2::theme(legend.position = "right", aspect.ratio = 1) +
+      ggplot2::coord_fixed()
+
+    path <- file.path(tp_dir, sprintf("pca_T%d_tissue_combined.pdf", tp))
+    save_plot(path, p_combined, width = 10, height = 8)
+    results$figures[[paste0("pca_T", tp, "_tissue_combined")]] <- path
+  }
+
+  # ---------------------------------------------------------------------------
+  # 14. PCA SUMMARY: Centroid trajectories across time
+  # ---------------------------------------------------------------------------
+  tryCatch({
+    centroids <- scores %>%
+      dplyr::group_by(outcome, tissue, timepoint) %>%
+      dplyr::summarise(
+        PC1_mean = mean(PC1, na.rm = TRUE),
+        PC2_mean = mean(PC2, na.rm = TRUE),
+        n = dplyr::n(),
+        .groups = "drop"
+      )
+
+    if (nrow(centroids) > 3) {
+      p_trajectory <- ggplot2::ggplot(centroids,
+                                       ggplot2::aes(x = PC1_mean, y = PC2_mean,
+                                                    color = outcome, shape = tissue)) +
+        ggplot2::geom_path(ggplot2::aes(group = interaction(outcome, tissue)),
+                            linewidth = 1, alpha = 0.7,
+                            arrow = ggplot2::arrow(length = ggplot2::unit(0.15, "cm"), type = "closed")) +
+        ggplot2::geom_point(size = 4, alpha = 0.9) +
+        ggplot2::geom_text(ggplot2::aes(label = paste0("T", timepoint)),
+                            hjust = -0.3, vjust = -0.3, size = 3) +
+        ggplot2::scale_color_manual(values = outcome_colors, name = "Outcome") +
+        ggplot2::scale_shape_manual(values = tissue_shapes, name = "Tissue") +
+        ggplot2::labs(
+          title = "PCA Centroid Trajectories Over Time",
+          subtitle = "Group centroids with directional arrows showing temporal progression",
+          x = sprintf("PC1 (%.1f%%)", var_explained[1]),
+          y = sprintf("PC2 (%.1f%%)", var_explained[2])
+        ) +
+        theme_tcr() +
+        ggplot2::theme(legend.position = "right", aspect.ratio = 1) +
+        ggplot2::coord_fixed()
+
+      path <- file.path(output_dir, "pca_centroid_trajectories.pdf")
+      save_plot(path, p_trajectory, width = 10, height = 8)
+      results$figures$centroid_trajectories <- path
+    }
+  }, error = function(e) log_warning(sprintf("PCA centroid trajectories failed: %s", e$message)))
 
   log_message(sprintf("  Generated %d PCA landscape figures", length(results$figures)))
 
