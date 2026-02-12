@@ -2234,26 +2234,35 @@ compute_multi_timepoint_delta_summary <- function(unified_df, cfg, viz_dir, summ
   # Visualization 1: Arrow/tile plot showing direction and magnitude by tissue
   # =========================================================================
   tryCatch({
+    # Build ordered comparison labels
+    tp_levels <- paste0("T0 vs T", sort(unique(summary_df$timepoint)))
+
     plot_data <- summary_df %>%
       dplyr::mutate(
         metric_label = gsub("_resid$", "", metric),
         metric_label = gsub("_", " ", tools::toTitleCase(metric_label)),
-        tp_label = paste0("T", timepoint, " vs T0"),
+        tp_label = factor(paste0("T0 vs T", timepoint), levels = tp_levels),
         sig_label = ifelse(!is.na(p_stable_vs_reject) & p_stable_vs_reject < 0.05, "*", "")
-      )
+      ) %>%
+      # Row-scale: z-score within each metric (across timepoints, within tissue)
+      dplyr::group_by(metric, tissue) %>%
+      dplyr::mutate(
+        row_scaled = (mean_delta - mean(mean_delta, na.rm = TRUE)) /
+          (sd(mean_delta, na.rm = TRUE) + 1e-10)
+      ) %>%
+      dplyr::ungroup()
 
     p_tile <- ggplot2::ggplot(plot_data,
                                ggplot2::aes(x = tp_label, y = reorder(metric_label, abs(mean_delta)),
-                                            fill = mean_delta)) +
+                                            fill = row_scaled)) +
       ggplot2::geom_tile(color = "white", linewidth = 0.5) +
       ggplot2::geom_text(ggplot2::aes(label = sprintf("%.2f%s", mean_delta, sig_label)),
-                          size = 2.2) +
+                          size = 2.2, color = "white") +
       ggplot2::facet_wrap(~tissue) +
-      ggplot2::scale_fill_gradient2(low = "#0072B2", mid = "white", high = "#D55E00",
-                                     midpoint = 0, name = "Mean Delta") +
+      ggplot2::scale_fill_viridis_c(option = "D", name = "Row-Scaled\nMean Delta") +
       ggplot2::labs(
         title = "Network Metric Changes vs Baseline (Residual-Corrected)",
-        subtitle = "Mean delta (tpX - tp0) across all patients | * = p < 0.05 (Stable vs Reject)",
+        subtitle = "Row-scaled (z-score within metric); text = raw mean delta | * = p < 0.05 (Stable vs Reject)",
         x = "Comparison",
         y = "Network Metric"
       ) +

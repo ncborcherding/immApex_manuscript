@@ -74,7 +74,7 @@ build_unified_dataframe <- function(cfg, import_results) {
     metrics <- readRDS(f)
     if (!is.null(metrics$graph_metrics)) {
       metrics$graph_metrics %>%
-        mutate(metric_file = basename(f))
+        dplyr::mutate(metric_file = basename(f))
     } else {
       NULL
     }
@@ -91,21 +91,21 @@ build_unified_dataframe <- function(cfg, import_results) {
 
     if (!is.null(status_col) && "sample_id" %in% colnames(meta)) {
       patient_status <- meta %>%
-        select(sample_id, !!sym(status_col)) %>%
-        distinct(sample_id, .keep_all = TRUE) %>%
-        rename(status_from_meta = !!sym(status_col))
+        dplyr::select(sample_id, dplyr::all_of(status_col)) %>%
+        dplyr::distinct(sample_id, .keep_all = TRUE) %>%
+        dplyr::rename(status_from_meta = dplyr::all_of(status_col))
 
+      has_existing_status <- "status_3mo" %in% colnames(all_graph_metrics)
       all_graph_metrics <- all_graph_metrics %>%
-        left_join(patient_status, by = "sample_id") %>%
-        mutate(
-          # Use metadata status, fall back to existing status_3mo if present
-          status_3mo = if ("status_3mo" %in% names(.)) {
-            coalesce(status_from_meta, as.character(status_3mo))
+        dplyr::left_join(patient_status, by = "sample_id") %>%
+        dplyr::mutate(
+          status_3mo = if (has_existing_status) {
+            dplyr::coalesce(status_from_meta, as.character(status_3mo))
           } else {
             status_from_meta
           }
         ) %>%
-        select(-status_from_meta)
+        dplyr::select(-status_from_meta)
     }
   }
 
@@ -185,8 +185,8 @@ build_unified_dataframe <- function(cfg, import_results) {
     hla_levels <- cfg$factors$hla_mismatch_levels %||% c("0", "1-2", "3-4", "5-6")
 
     all_graph_metrics <- all_graph_metrics %>%
-      mutate(
-        hla_mismatch_cat = case_when(
+      dplyr::mutate(
+        hla_mismatch_cat = dplyr::case_when(
           hla_mismatch_num == 0 ~ "0",
           hla_mismatch_num %in% c(1, 2) ~ "1-2",
           hla_mismatch_num %in% c(3, 4) ~ "3-4",
@@ -414,8 +414,8 @@ analyze_tissue_overlap <- function(cfg, unified_df) {
 
   # Get unique patient-timepoint combinations
   patient_timepoints <- unified_df %>%
-    distinct(sample_id, timepoint) %>%
-    filter(!is.na(sample_id), !is.na(timepoint))
+    dplyr::distinct(sample_id, timepoint) %>%
+    dplyr::filter(!is.na(sample_id), !is.na(timepoint))
 
   log_message(sprintf("  Analyzing %d patient-timepoint combinations",
                       nrow(patient_timepoints)))
@@ -436,11 +436,11 @@ analyze_tissue_overlap <- function(cfg, unified_df) {
 
   if (length(available_cols) > 1) {
     patient_meta <- unified_df %>%
-      select(all_of(available_cols)) %>%
-      distinct()
+      dplyr::select(dplyr::all_of(available_cols)) %>%
+      dplyr::distinct()
 
     overlap_results <- overlap_results %>%
-      left_join(patient_meta, by = "sample_id")
+      dplyr::left_join(patient_meta, by = "sample_id")
   }
 
   # Save results
@@ -866,7 +866,7 @@ generate_overlap_venn_diagrams <- function(cfg, unified_df) {
             venn_list <- list(PBMC = sets$PBMC, Kidney = sets$Kidney)
             p_venn <- ggVennDiagram::ggVennDiagram(venn_list, label = "count",
                                                      label_alpha = 0, edge_size = 1) +
-              ggplot2::scale_fill_gradient(low = "#F7FBFF", high = "#0072B2") +
+              ggplot2::scale_fill_viridis_c(option = "D") +
               ggplot2::labs(
                 title = sprintf("%s: T%d - %s", venn_name, tp, status),
                 subtitle = sprintf("PBMC: %d | Kidney: %d | Shared: %d",
@@ -929,7 +929,7 @@ generate_overlap_summary <- function(overlap_results, output_dir) {
   # 1. OVERALL SUMMARY
   # ===========================================================================
   overall_summary <- overlap_results %>%
-    summarise(
+    dplyr::summarise(
       n_comparisons = n(),
       n_patients = n_distinct(sample_id),
       # Jaccard similarity
@@ -960,8 +960,8 @@ generate_overlap_summary <- function(overlap_results, output_dir) {
   # 2. TIMEPOINT-SPECIFIC SUMMARY WITH STATISTICS
   # ===========================================================================
   timepoint_summary <- overlap_results %>%
-    group_by(timepoint) %>%
-    summarise(
+    dplyr::group_by(timepoint) %>%
+    dplyr::summarise(
       n = n(),
       n_patients = n_distinct(sample_id),
       # Jaccard
@@ -990,7 +990,7 @@ generate_overlap_summary <- function(overlap_results, output_dir) {
                                           method = "spearman")
 
   timepoint_summary <- timepoint_summary %>%
-    mutate(
+    dplyr::mutate(
       temporal_trend_jaccard_rho = temporal_cor_jaccard$estimate,
       temporal_trend_jaccard_p = temporal_cor_jaccard$p.value,
       temporal_trend_kidney_unique_rho = temporal_cor_kidney_unique$estimate,
@@ -1006,14 +1006,14 @@ generate_overlap_summary <- function(overlap_results, output_dir) {
   status_summary <- NULL
   if ("status_3mo" %in% names(overlap_results)) {
     status_summary <- overlap_results %>%
-      filter(!is.na(status_3mo)) %>%
-      group_by(status_3mo) %>%
-      summarise(
-        n = n(),
-        n_patients = n_distinct(sample_id),
+      dplyr::filter(!is.na(status_3mo)) %>%
+      dplyr::group_by(status_3mo) %>%
+      dplyr::summarise(
+        n = dplyr::n(),
+        n_patients = dplyr::n_distinct(sample_id),
         # Jaccard
         mean_jaccard = mean(jaccard_similarity, na.rm = TRUE),
-        se_jaccard = sd(jaccard_similarity, na.rm = TRUE) / sqrt(n()),
+        se_jaccard = sd(jaccard_similarity, na.rm = TRUE) / sqrt(dplyr::n()),
         median_jaccard = median(jaccard_similarity, na.rm = TRUE),
         # Sorensen
         mean_sorensen = mean(sorensen_dice, na.rm = TRUE),
@@ -1021,18 +1021,18 @@ generate_overlap_summary <- function(overlap_results, output_dir) {
         mean_pbmc_shared = mean(frac_pbmc_shared, na.rm = TRUE),
         mean_kidney_shared = mean(frac_kidney_shared, na.rm = TRUE),
         mean_kidney_unique = mean(frac_kidney_unique, na.rm = TRUE),
-        se_kidney_unique = sd(frac_kidney_unique, na.rm = TRUE) / sqrt(n()),
+        se_kidney_unique = sd(frac_kidney_unique, na.rm = TRUE) / sqrt(dplyr::n()),
         .groups = "drop"
       )
 
     # Test for outcome differences
     kw_jaccard <- kruskal.test(jaccard_similarity ~ status_3mo,
-                                data = overlap_results %>% filter(!is.na(status_3mo)))
+                                data = overlap_results %>% dplyr::filter(!is.na(status_3mo)))
     kw_kidney_unique <- kruskal.test(frac_kidney_unique ~ status_3mo,
-                                      data = overlap_results %>% filter(!is.na(status_3mo)))
+                                      data = overlap_results %>% dplyr::filter(!is.na(status_3mo)))
 
     status_summary <- status_summary %>%
-      mutate(
+      dplyr::mutate(
         kw_jaccard_p = kw_jaccard$p.value,
         kw_kidney_unique_p = kw_kidney_unique$p.value
       )
@@ -1046,9 +1046,9 @@ generate_overlap_summary <- function(overlap_results, output_dir) {
   # ===========================================================================
   if ("status_3mo" %in% names(overlap_results)) {
     tp_status_summary <- overlap_results %>%
-      filter(!is.na(status_3mo)) %>%
-      group_by(timepoint, status_3mo) %>%
-      summarise(
+      dplyr::filter(!is.na(status_3mo)) %>%
+      dplyr::group_by(timepoint, status_3mo) %>%
+      dplyr::summarise(
         n = n(),
         mean_jaccard = mean(jaccard_similarity, na.rm = TRUE),
         se_jaccard = sd(jaccard_similarity, na.rm = TRUE) / sqrt(n()),
@@ -1061,18 +1061,18 @@ generate_overlap_summary <- function(overlap_results, output_dir) {
     # Test for interaction effect using linear model
     interaction_test_jaccard <- tryCatch({
       model <- lm(jaccard_similarity ~ timepoint * status_3mo,
-                  data = overlap_results %>% filter(!is.na(status_3mo)))
+                  data = overlap_results %>% dplyr::filter(!is.na(status_3mo)))
       anova(model)["timepoint:status_3mo", "Pr(>F)"]
     }, error = function(e) NA)
 
     interaction_test_kidney_unique <- tryCatch({
       model <- lm(frac_kidney_unique ~ timepoint * status_3mo,
-                  data = overlap_results %>% filter(!is.na(status_3mo)))
+                  data = overlap_results %>% dplyr::filter(!is.na(status_3mo)))
       anova(model)["timepoint:status_3mo", "Pr(>F)"]
     }, error = function(e) NA)
 
     tp_status_summary <- tp_status_summary %>%
-      mutate(
+      dplyr::mutate(
         interaction_p_jaccard = interaction_test_jaccard,
         interaction_p_kidney_unique = interaction_test_kidney_unique
       )
@@ -1088,7 +1088,7 @@ generate_overlap_summary <- function(overlap_results, output_dir) {
 
     for (tp in timepoints) {
       tp_data <- overlap_results %>%
-        filter(timepoint == tp, !is.na(status_3mo))
+        dplyr::filter(timepoint == tp, !is.na(status_3mo))
 
       if (nrow(tp_data) >= 10 && length(unique(tp_data$status_3mo)) >= 2) {
         # Pairwise Wilcoxon tests for Jaccard
@@ -1118,18 +1118,18 @@ generate_overlap_summary <- function(overlap_results, output_dir) {
       all_pairwise <- purrr::map_dfr(pairwise_results, function(x) {
         if (!is.null(x$jaccard_pvals)) {
           x$jaccard_pvals %>%
-            filter(!is.na(Freq)) %>%
-            mutate(
+            dplyr::filter(!is.na(Freq)) %>%
+            dplyr::mutate(
               timepoint = x$timepoint,
               metric = "jaccard_similarity"
             ) %>%
-            rename(group1 = Var1, group2 = Var2, p_value = Freq)
+            dplyr::rename(group1 = Var1, group2 = Var2, p_value = Freq)
         }
       })
 
       if (nrow(all_pairwise) > 0) {
         all_pairwise <- all_pairwise %>%
-          mutate(p_adj = p.adjust(p_value, method = "BH"))
+          dplyr::mutate(p_adj = p.adjust(p_value, method = "BH"))
 
         results$pairwise_by_timepoint <- all_pairwise
         write_csv(all_pairwise, file.path(output_dir, "overlap_pairwise_by_timepoint.csv"))
@@ -1168,7 +1168,7 @@ generate_overlap_visualizations <- function(overlap_results, output_dir, summary
   # Ensure status order
   if ("status_3mo" %in% names(overlap_results)) {
     overlap_results <- overlap_results %>%
-      mutate(status_3mo = factor(status_3mo, levels = c("Stable", "Borderline", "Reject")))
+      dplyr::mutate(status_3mo = factor(status_3mo, levels = c("Stable", "Borderline", "Reject")))
   }
 
   # ===========================================================================
@@ -1203,7 +1203,7 @@ generate_overlap_visualizations <- function(overlap_results, output_dir, summary
   # ===========================================================================
   if ("status_3mo" %in% names(overlap_results)) {
     tryCatch({
-      outcome_data <- overlap_results %>% filter(!is.na(status_3mo))
+      outcome_data <- overlap_results %>% dplyr::filter(!is.na(status_3mo))
       kw_result <- kruskal.test(jaccard_similarity ~ status_3mo, data = outcome_data)
 
       p_outcome_jaccard <- ggplot2::ggplot(outcome_data,
@@ -1254,11 +1254,11 @@ generate_overlap_visualizations <- function(overlap_results, output_dir, summary
     # ===========================================================================
     tryCatch({
       heatmap_data <- overlap_results %>%
-        filter(!is.na(status_3mo)) %>%
-        group_by(timepoint, status_3mo) %>%
-        summarise(
+        dplyr::filter(!is.na(status_3mo)) %>%
+        dplyr::group_by(timepoint, status_3mo) %>%
+        dplyr::summarise(
           mean_jaccard = mean(jaccard_similarity, na.rm = TRUE),
-          n = n(),
+          n = dplyr::n(),
           .groups = "drop"
         )
 
@@ -1291,17 +1291,17 @@ generate_overlap_visualizations <- function(overlap_results, output_dir, summary
       # Test for interaction
       interaction_p <- tryCatch({
         model <- lm(jaccard_similarity ~ timepoint * status_3mo,
-                    data = overlap_results %>% filter(!is.na(status_3mo)))
+                    data = overlap_results %>% dplyr::filter(!is.na(status_3mo)))
         anova(model)["timepoint:status_3mo", "Pr(>F)"]
       }, error = function(e) NA)
 
       trajectory_data <- overlap_results %>%
-        filter(!is.na(status_3mo)) %>%
-        group_by(status_3mo, timepoint) %>%
-        summarise(
+        dplyr::filter(!is.na(status_3mo)) %>%
+        dplyr::group_by(status_3mo, timepoint) %>%
+        dplyr::summarise(
           mean_jaccard = mean(jaccard_similarity, na.rm = TRUE),
-          se_jaccard = sd(jaccard_similarity, na.rm = TRUE) / sqrt(n()),
-          n = n(),
+          se_jaccard = sd(jaccard_similarity, na.rm = TRUE) / sqrt(dplyr::n()),
+          n = dplyr::n(),
           .groups = "drop"
         )
 
@@ -1316,7 +1316,7 @@ generate_overlap_visualizations <- function(overlap_results, output_dir, summary
         ) +
         # Add individual points with jitter
         ggplot2::geom_jitter(
-          data = overlap_results %>% filter(!is.na(status_3mo)),
+          data = overlap_results %>% dplyr::filter(!is.na(status_3mo)),
           ggplot2::aes(x = timepoint, y = jaccard_similarity),
           alpha = 0.25, width = 0.2, size = 1.5
         ) +
@@ -1342,11 +1342,11 @@ generate_overlap_visualizations <- function(overlap_results, output_dir, summary
     tryCatch({
       interaction_p_ku <- tryCatch({
         model <- lm(frac_kidney_unique ~ timepoint * status_3mo,
-                    data = overlap_results %>% filter(!is.na(status_3mo)))
+                    data = overlap_results %>% dplyr::filter(!is.na(status_3mo)))
         anova(model)["timepoint:status_3mo", "Pr(>F)"]
       }, error = function(e) NA)
 
-      p_kidney_unique <- ggplot2::ggplot(overlap_results %>% filter(!is.na(status_3mo)),
+      p_kidney_unique <- ggplot2::ggplot(overlap_results %>% dplyr::filter(!is.na(status_3mo)),
                                           ggplot2::aes(x = factor(timepoint), y = frac_kidney_unique,
                                                        fill = status_3mo)) +
         ggplot2::geom_boxplot(position = ggplot2::position_dodge(width = 0.8), alpha = 0.7, outlier.shape = NA) +
@@ -1378,13 +1378,13 @@ generate_overlap_visualizations <- function(overlap_results, output_dir, summary
   tryCatch({
     # Compare different overlap metrics
     overlap_long <- overlap_results %>%
-      select(sample_id, timepoint, jaccard_similarity, sorensen_dice, overlap_coefficient) %>%
+      dplyr::select(sample_id, timepoint, jaccard_similarity, sorensen_dice, overlap_coefficient) %>%
       tidyr::pivot_longer(
         cols = c(jaccard_similarity, sorensen_dice, overlap_coefficient),
         names_to = "metric",
         values_to = "value"
       ) %>%
-      mutate(metric = case_when(
+      dplyr::mutate(metric = dplyr::case_when(
         metric == "jaccard_similarity" ~ "Jaccard Similarity",
         metric == "sorensen_dice" ~ "Sorensen-Dice",
         metric == "overlap_coefficient" ~ "Overlap Coefficient"

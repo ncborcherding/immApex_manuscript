@@ -429,9 +429,6 @@ run_pipeline <- function(
       })
     }
 
-    # Note: HLA visualizations are now generated within run_hla_analysis()
-    # and saved to {viz_dir}/HLA_Analysis/ for consistency
-
   }
 
   # ==========================================================================

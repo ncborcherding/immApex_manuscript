@@ -139,7 +139,9 @@ run_statistics <- function(cfg, unified_df, run_sensitivity = TRUE) {
   # Generate summary report
   generate_statistics_report(results, output_dir)
 
-  results
+  # Strip heavy model objects before returning to prevent C stack overflow
+  # in downstream code that may attempt to serialize the results
+  strip_model_objects(results)
 }
 
 # ==============================================================================
@@ -151,20 +153,22 @@ run_statistics <- function(cfg, unified_df, run_sensitivity = TRUE) {
 #' @param cfg Configuration
 #' @return Prepared analysis dataframe
 prepare_analysis_data <- function(unified_df, cfg) {
+  has_log_n_nodes <- "log_n_nodes" %in% colnames(unified_df)
+  has_n_edges <- "n_edges" %in% colnames(unified_df)
   df <- unified_df %>%
-    filter(!is.na(sample_id), !is.na(tissue), !is.na(timepoint)) %>%
-    mutate(
+    dplyr::filter(!is.na(sample_id), !is.na(tissue), !is.na(timepoint)) %>%
+    dplyr::mutate(
       tissue = factor(tissue),
       timepoint_factor = factor(timepoint),
-      log_n_nodes = if (!"log_n_nodes" %in% names(.)) log10(n_nodes + 1) else log_n_nodes,
-      log_n_edges = if ("n_edges" %in% names(.)) log10(n_edges + 1) else NA_real_
+      log_n_nodes = if (!has_log_n_nodes) log10(n_nodes + 1) else log_n_nodes,
+      log_n_edges = if (has_n_edges) log10(n_edges + 1) else NA_real_
     )
 
   # Only convert status_3mo to factor if it exists
 
   if ("status_3mo" %in% colnames(df)) {
     df <- df %>%
-      mutate(status_3mo = factor(status_3mo, levels = cfg$factors$status_levels))
+      dplyr::mutate(status_3mo = factor(status_3mo, levels = cfg$factors$status_levels))
   } else {
     log_warning("status_3mo column not found in unified dataframe - clinical outcome analyses will be skipped")
   }
@@ -495,7 +499,8 @@ run_clinical_analysis <- function(analysis_df, metrics) {
       if (!is.null(mixed_model)) {
         # Type III ANOVA for outcome effect
         anova_result <- safe_anova(mixed_model, type = 3)
-        result$mixed_model <- mixed_model
+        # Store ANOVA table (lightweight) but not the full model object
+        # (lmerMod objects carry large environments that cause C stack overflow on serialization)
         result$mixed_anova <- anova_result
 
         # Extract outcome p-value from ANOVA
@@ -548,7 +553,6 @@ run_clinical_analysis <- function(analysis_df, metrics) {
             }
 
             result$tissue_stratified[[tissue_type]] <- list(
-              model = tissue_model,
               anova = tissue_anova,
               p_value = tissue_p,
               n_samples = nrow(tissue_df),
@@ -1511,11 +1515,63 @@ determine_viral_threshold <- function(df, viral_metric, outcome_col) {
 # OUTPUT FUNCTIONS
 # ==============================================================================
 
+#' Recursively strip heavy model objects (lmerMod, glmerMod, emmGrid, etc.)
+#' from a nested list to make it safe for saveRDS serialization.
+#' Replaces model objects with a lightweight summary string.
+#' @param x Object to strip
+#' @param depth Current recursion depth
+#' @return Stripped object
+strip_model_objects <- function(x, depth = 0) {
+  if (depth > 20) return("[stripped: max depth]")
+
+  heavy_classes <- c("lmerMod", "glmerMod", "lmerModLmerTest", "merMod",
+                     "emmGrid", "emm_list", "lm", "glm")
+
+  if (inherits(x, heavy_classes)) {
+    return(paste0("[stripped: ", class(x)[1], " object]"))
+  }
+
+  if (is.list(x) && !is.data.frame(x)) {
+    for (nm in names(x)) {
+      x[[nm]] <- strip_model_objects(x[[nm]], depth + 1)
+    }
+    # Also handle unnamed list elements
+    if (is.null(names(x)) && length(x) > 0) {
+      for (i in seq_along(x)) {
+        x[[i]] <- strip_model_objects(x[[i]], depth + 1)
+      }
+    }
+  }
+
+  x
+}
+
 #' Save statistical results to files
 #' @param results Results list
 #' @param output_dir Output directory
 save_statistical_results <- function(results, output_dir) {
-  saveRDS(results, file.path(output_dir, "all_statistical_tests.rds"))
+  # Strip heavy lme4 model objects before serialization to prevent C stack overflow.
+  # Model objects carry large environments with circular references that cause
+
+  # infinite recursion during saveRDS. We keep only the extracted summary statistics.
+  results_light <- strip_model_objects(results)
+
+  tryCatch({
+    saveRDS(results_light, file.path(output_dir, "all_statistical_tests.rds"))
+  }, error = function(e) {
+    log_warning(sprintf("Could not save full results RDS (likely too large): %s", e$message))
+    # Fallback: save just the key summary data
+    tryCatch({
+      saveRDS(list(
+        temporal_summary = results$temporal$summary,
+        has_clinical = !is.null(results$clinical),
+        has_tissue = !is.null(results$tissue),
+        note = "Full results too large to serialize; see CSV summaries"
+      ), file.path(output_dir, "all_statistical_tests.rds"))
+    }, error = function(e2) {
+      log_warning(sprintf("Fallback save also failed: %s", e2$message))
+    })
+  })
 
   # Extract p-values summary
   p_summary <- extract_all_p_values(results)
@@ -1631,8 +1687,8 @@ extract_all_p_values <- function(results) {
   }
 
   if (length(p_vals) > 0) {
-    bind_rows(p_vals) %>%
-      mutate(p_adjusted = p.adjust(p_value, method = "BH"))
+    dplyr::bind_rows(p_vals) %>%
+      dplyr::mutate(p_adjusted = p.adjust(p_value, method = "BH"))
   } else {
     tibble(analysis = character(), metric = character(),
            test = character(), tissue = character(),
@@ -1659,7 +1715,7 @@ extract_effect_sizes <- function(results) {
   }
 
   if (length(effect_sizes) > 0) {
-    bind_rows(effect_sizes)
+    dplyr::bind_rows(effect_sizes)
   } else {
     tibble(analysis = character(), metric = character(),
            effect_type = character(), value = numeric(),
