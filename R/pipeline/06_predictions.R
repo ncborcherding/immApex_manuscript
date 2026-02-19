@@ -121,6 +121,16 @@ run_predictions <- function(cfg, unified_df) {
   log_message("[5/5] Evaluating model performance...")
   evaluation <- evaluate_model(model_results, model_data, output_dir)
 
+  # Correct stored CV predictions direction if needed
+  # evaluate_model() ensures higher = NonStable; propagate to stored predictions
+  valid_idx <- !is.na(model_results$cv_predictions)
+  stored_roc <- pROC::roc(model_results$y_true[valid_idx],
+                           model_results$cv_predictions[valid_idx], quiet = TRUE)
+  if (stored_roc$direction == ">") {
+    log_message("  Correcting stored cv_predictions direction")
+    model_results$cv_predictions <- 1 - model_results$cv_predictions
+  }
+
   # Generate comparison visualizations
   generate_model_comparison_plots(model_comparison, all_model_results, output_dir)
 
@@ -909,13 +919,21 @@ compare_nested_cv_models <- function(all_model_results, model_data) {
     }
 
     roc_obj <- tryCatch({
-      # Use auto-detect for direction (consistent with evaluate_model)
-      # This handles cases where feature coefficients might be negative
-      pROC::roc(
+      roc_tmp <- pROC::roc(
         response = res$y_true[valid_idx],
         predictor = res$cv_predictions[valid_idx],
         quiet = TRUE
       )
+      # Correct direction: ensure higher predictions = NonStable (event class)
+      if (roc_tmp$direction == ">") {
+        res$cv_predictions <- 1 - res$cv_predictions
+        roc_tmp <- pROC::roc(
+          response = res$y_true[valid_idx],
+          predictor = res$cv_predictions[valid_idx],
+          quiet = TRUE
+        )
+      }
+      roc_tmp
     }, error = function(e) NULL)
 
     if (is.null(roc_obj)) {
@@ -1244,6 +1262,16 @@ evaluate_model <- function(model_results, model_df, output_dir) {
 
   # ROC analysis (CV predictions!)
   roc_obj <- pROC::roc(y_true, predictions, quiet = TRUE)
+
+  # Ensure predictions are oriented so higher = NonStable (event class, y=1)
+  # pROC auto-detects direction: if direction == ">" it means higher values
+  # correspond to controls (Stable), so we need to flip predictions
+  if (roc_obj$direction == ">") {
+    log_message("  Correcting prediction direction: flipping so higher = NonStable")
+    predictions <- 1 - predictions
+    roc_obj <- pROC::roc(y_true, predictions, quiet = TRUE)
+  }
+
   cv_auc <- as.numeric(pROC::auc(roc_obj))
 
   # AUC confidence interval
@@ -1320,7 +1348,8 @@ evaluate_model <- function(model_results, model_df, output_dir) {
     n_samples = length(y_true),
     n_events = sum(y_true),
     roc_obj = roc_obj,
-    individual_rocs = individual_rocs
+    individual_rocs = individual_rocs,
+    direction_corrected = TRUE  # predictions have been oriented: higher = NonStable
   )
 }
 
