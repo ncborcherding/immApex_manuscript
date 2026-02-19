@@ -1198,6 +1198,12 @@ get_bh_corrected_pvalues <- function(data, y_var, group_var,
               "Clinical" = "#009E73", "HLA" = "#E69F00", "Interaction" = "#CC79A7"),
   sankey = c("PBMC" = "#0072B2", "Kidney" = "#CC79A7", "Stable" = "#0072B2",
              "Borderline" = "#E69F00", "Reject" = "#D55E00"),
+  etiology = c("Immune-Reactive" = "#D55E00", "Hypertension" = "#0072B2",
+               "Diabetes" = "#E69F00", "PKD" = "#009E73", "Other" = "#CC79A7"),
+  donor_type = c("No" = "#0072B2", "Yes" = "#D55E00"),
+  prior_transplant = c("No" = "#0072B2", "Yes" = "#D55E00"),
+  pre_tx_dsa = c("No" = "#0072B2", "Yes" = "#D55E00"),
+  pra = c("0" = "#009E73", "1-20" = "#F0E442", "21-80" = "#E69F00", "81-100" = "#D55E00"),
   gradients = list(
     sequential = c(low = "#F7FBFF", mid = "#6BAED6", high = "#08306B"),
     diverging = c(low = "#D55E00", mid = "#F5F5F5", high = "#0072B2"),
@@ -1232,7 +1238,12 @@ get_colors <- function(palette_name, cfg = NULL) {
     boolean = "boolean_colors",
     model = "model_colors",
     feature = "feature_colors",
-    sankey = "sankey_colors"
+    sankey = "sankey_colors",
+    etiology = "etiology_colors",
+    donor_type = "donor_type_colors",
+    prior_transplant = "prior_transplant_colors",
+    pre_tx_dsa = "pre_tx_dsa_colors",
+    pra = "pra_colors"
   )
 
   # Try to get from config

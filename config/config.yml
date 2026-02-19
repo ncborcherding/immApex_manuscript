@@ -10,7 +10,8 @@ paths:
   data_dir: "data/Sanders_IA_2024/tsvs"
   sample_overview: "data/Sanders_IA_2024/Sanders_IA_2024_sample_overview.tsv"
   supplemental_xlsx: "data/Sanders_IA_2024/HLA_TCR_Meta.xlsx"
-  
+  supplemental_table2: "data/Sanders_IA_2024/SupplementalTable2.xlsx"
+
   # Output directories
   processed_dir: "output/Objects"
   viz_dir: "output/Visuals"
@@ -47,6 +48,13 @@ factors:
   
   # Induction therapy types
   induction_levels: ["atg", "alemtuzumab", "basiliximab", "none"]
+
+  # Clinical parameters from SupplementalTable2
+  etiology_levels: ["Immune-Reactive", "Hypertension", "Diabetes", "PKD", "Other"]
+  prior_transplant_levels: ["No", "Yes"]
+  donor_type_levels: ["No", "Yes"]
+  pre_tx_dsa_levels: ["No", "Yes"]
+  pra_levels: ["0", "1-20", "21-80", "81-100"]
 
 # ------------------------------------------------------------------------------
 # NETWORK CONSTRUCTION PARAMETERS
@@ -163,6 +171,40 @@ visualization:
     "1-2": "#F0E442"        # Yellow
     "3-4": "#E69F00"        # Orange
     "5-6": "#D55E00"        # Vermillion (high mismatch)
+
+  # ==========================================================================
+  # CLINICAL PARAMETER COLORS (SupplementalTable2)
+  # ==========================================================================
+
+  # Etiology category colors
+  etiology_colors:
+    "Immune-Reactive": "#D55E00"    # Vermillion
+    "Hypertension": "#0072B2"       # Blue
+    "Diabetes": "#E69F00"           # Orange
+    "PKD": "#009E73"                # Bluish green
+    "Other": "#CC79A7"              # Reddish purple
+
+  # Donor type colors (No=Deceased, Yes=Living)
+  donor_type_colors:
+    "No": "#0072B2"                 # Blue
+    "Yes": "#D55E00"                # Vermillion
+
+  # Prior transplant colors
+  prior_transplant_colors:
+    "No": "#0072B2"                 # Blue
+    "Yes": "#D55E00"                # Vermillion
+
+  # Pre-Tx DSA colors
+  pre_tx_dsa_colors:
+    "No": "#0072B2"                 # Blue
+    "Yes": "#D55E00"                # Vermillion
+
+  # PRA class level colors (binned)
+  pra_colors:
+    "0": "#009E73"                  # Bluish green
+    "1-20": "#F0E442"               # Yellow
+    "21-80": "#E69F00"              # Orange
+    "81-100": "#D55E00"             # Vermillion
 
   # ==========================================================================
   # ADDITIONAL COLOR SCHEMES FOR SPECIFIC ANALYSES

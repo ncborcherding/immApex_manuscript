@@ -52,6 +52,173 @@ run_unify <- function(cfg, import_results) {
 }
 
 # ==============================================================================
+# SUPPLEMENTAL TABLE 2 CLINICAL DATA
+# ==============================================================================
+
+#' Load and clean SupplementalTable2 clinical data
+#'
+#' Reads SupplementalTable2.xlsx, standardizes sample IDs (mapping EV##R -> R##
+#' and ##R -> R## where needed), cleans inconsistent values, categorizes
+#' etiologies, and bins PRA classes.
+#'
+#' @param xlsx_path Path to SupplementalTable2.xlsx
+#' @param cfg Configuration list
+#' @param unified_sample_ids Character vector of sample_ids in unified dataframe
+#'   (used for ID mapping verification)
+#' @return Cleaned tibble with clinical parameters, or NULL if file not found
+load_supplemental_table2 <- function(xlsx_path, cfg, unified_sample_ids = NULL) {
+  if (is.null(xlsx_path) || !file.exists(xlsx_path)) {
+    log_warning("SupplementalTable2 not found - skipping clinical parameter merge")
+    return(NULL)
+  }
+
+  log_message("  Loading SupplementalTable2 clinical data...")
+  raw <- readxl::read_excel(xlsx_path, sheet = 1)
+
+  # Standardize column names: lowercase, spaces/hyphens -> underscore, remove parens
+  names(raw) <- tolower(trimws(gsub("[[:space:]]+", "_", names(raw))))
+  names(raw) <- gsub("-", "_", names(raw))
+  names(raw) <- gsub("[()]", "", names(raw))
+
+  # Identify the subject ID column
+  id_col <- grep("subject|patient|sample", names(raw), value = TRUE, ignore.case = TRUE)[1]
+  if (is.na(id_col)) {
+    log_warning("Cannot find subject ID column in SupplementalTable2")
+    return(NULL)
+  }
+
+  # Rename ID column
+  raw <- dplyr::rename(raw, raw_id = dplyr::all_of(id_col))
+
+  # ---------------------------------------------------------------------------
+  # Map sample IDs to unified dataframe format
+  # SupplementalTable2 uses: "01R", "EV 01R", "EV 12", "70 R"
+
+  # Unified dataframe uses:  "01R", "R01",    "R12",  "R70"
+  # ---------------------------------------------------------------------------
+  raw <- raw %>%
+    dplyr::mutate(
+      # Step 1: Remove all whitespace
+      sample_id = gsub("[[:space:]]+", "", raw_id),
+      # Step 2: Map EV##R or EV## to R## (zero-padded 2 digits)
+      sample_id = dplyr::if_else(
+        grepl("^EV", sample_id),
+        paste0("R", sprintf("%02d", as.integer(sub("R$", "", sub("^EV", "", sample_id))))),
+        sample_id
+      )
+    )
+
+  # Step 3: For remaining ##R IDs not in unified, try R## mapping
+  if (!is.null(unified_sample_ids)) {
+    raw <- raw %>%
+      dplyr::mutate(
+        sample_id = dplyr::if_else(
+          !(sample_id %in% unified_sample_ids) & grepl("^[0-9]+R$", sample_id),
+          paste0("R", sub("R$", "", sample_id)),
+          sample_id
+        )
+      )
+    n_matched <- sum(raw$sample_id %in% unified_sample_ids)
+    log_message(sprintf("    ID mapping: %d/%d patients matched to unified dataframe",
+                        n_matched, nrow(raw)))
+  }
+
+  # ---------------------------------------------------------------------------
+  # Standardize etiology column name
+  # ---------------------------------------------------------------------------
+  etiology_col <- grep("etiology", names(raw), value = TRUE, ignore.case = TRUE)[1]
+  if (!is.na(etiology_col) && etiology_col != "etiology") {
+    raw <- dplyr::rename(raw, etiology = dplyr::all_of(etiology_col))
+  }
+
+  # ---------------------------------------------------------------------------
+  # Standardize status column name
+  # ---------------------------------------------------------------------------
+  status_col <- grep("status", names(raw), value = TRUE, ignore.case = TRUE)[1]
+  if (!is.na(status_col) && status_col != "status_supp") {
+    raw <- dplyr::rename(raw, status_supp = dplyr::all_of(status_col))
+  }
+
+  # ---------------------------------------------------------------------------
+  # Clean and transform clinical parameters
+  # ---------------------------------------------------------------------------
+  clinical <- raw %>%
+    dplyr::mutate(
+      # Clean Prior Transplant: "No"/"NO" -> "No"
+      prior_transplant = dplyr::case_when(
+        toupper(prior_transplant) == "NO" ~ "No",
+        toupper(prior_transplant) == "YES" ~ "Yes",
+        TRUE ~ prior_transplant
+      ),
+      # Clean Pre-Tx DSA: "no"/"No" -> "No"
+      pre_tx_dsa = dplyr::case_when(
+        toupper(pre_tx_dsa) == "NO" ~ "No",
+        toupper(pre_tx_dsa) == "YES" ~ "Yes",
+        TRUE ~ pre_tx_dsa
+      ),
+      # Clean Donor Type: "No"/"NO" -> "No"
+      donor_type = dplyr::case_when(
+        toupper(donor_type) == "NO" ~ "No",
+        toupper(donor_type) == "YES" ~ "Yes",
+        TRUE ~ donor_type
+      ),
+      # Clean Race: "Decline***" -> "Decline"
+      race = gsub("\\*+$", "", race),
+      # Categorize etiology of renal disease
+      etiology_category = dplyr::case_when(
+        etiology %in% c("SLE", "IgA nephropathy", "FSGS",
+                         "chronic glomerulonephritis",
+                         "chronic glomerulonephritis/SLE",
+                         "membranous glomerulonephritis",
+                         "membranous nephropathy") ~ "Immune-Reactive",
+        etiology %in% c("HTN", "HTN/NSAIDs") ~ "Hypertension",
+        etiology %in% c("DM II", "HTN, DM II") ~ "Diabetes",
+        etiology == "PKD" ~ "PKD",
+        TRUE ~ "Other"  # Agenesis, RAS, Unknown, Alports, Thin basement membrane
+      ),
+      # Bin PRA classes
+      pra_class_i_cat = dplyr::case_when(
+        pra_class_i == 0 ~ "0",
+        pra_class_i <= 20 ~ "1-20",
+        pra_class_i <= 80 ~ "21-80",
+        pra_class_i > 80 ~ "81-100",
+        TRUE ~ NA_character_
+      ),
+      pra_class_ii_cat = dplyr::case_when(
+        pra_class_ii == 0 ~ "0",
+        pra_class_ii <= 20 ~ "1-20",
+        pra_class_ii <= 80 ~ "21-80",
+        pra_class_ii > 80 ~ "81-100",
+        TRUE ~ NA_character_
+      )
+    )
+
+  # Apply factor levels from config
+  etiology_levels <- cfg$factors$etiology_levels %||%
+    c("Immune-Reactive", "Hypertension", "Diabetes", "PKD", "Other")
+  clinical$etiology_category <- factor(clinical$etiology_category, levels = etiology_levels)
+
+  pra_levels <- cfg$factors$pra_levels %||% c("0", "1-20", "21-80", "81-100")
+  clinical$pra_class_i_cat <- factor(clinical$pra_class_i_cat, levels = pra_levels)
+  clinical$pra_class_ii_cat <- factor(clinical$pra_class_ii_cat, levels = pra_levels)
+
+  clinical$prior_transplant <- factor(clinical$prior_transplant,
+                                       levels = cfg$factors$prior_transplant_levels %||% c("No", "Yes"))
+  clinical$donor_type <- factor(clinical$donor_type,
+                                 levels = cfg$factors$donor_type_levels %||% c("No", "Yes"))
+  clinical$pre_tx_dsa <- factor(clinical$pre_tx_dsa,
+                                 levels = cfg$factors$pre_tx_dsa_levels %||% c("No", "Yes"))
+
+  log_message(sprintf("    Loaded %d patients with clinical data", nrow(clinical)))
+  log_message(sprintf("    Etiology categories: %s",
+                      paste(names(table(clinical$etiology_category)),
+                            table(clinical$etiology_category),
+                            sep = "=", collapse = ", ")))
+
+  clinical
+}
+
+# ==============================================================================
 # UNIFIED DATAFRAME CONSTRUCTION
 # ==============================================================================
 
@@ -198,6 +365,47 @@ build_unified_dataframe <- function(cfg, import_results) {
 
     log_message(sprintf("    HLA mismatch categories: %s",
                         paste(table(all_graph_metrics$hla_mismatch_cat), collapse = ", ")))
+  }
+
+  # ===========================================================================
+  # MERGE SUPPLEMENTAL TABLE 2 CLINICAL DATA
+  # ===========================================================================
+  supp2_path <- cfg$paths$supplemental_table2 %||% NULL
+  if (!is.null(supp2_path)) {
+    unified_ids <- unique(all_graph_metrics$sample_id)
+    clinical_data <- load_supplemental_table2(supp2_path, cfg, unified_ids)
+
+    if (!is.null(clinical_data) && nrow(clinical_data) > 0) {
+      log_message("  Merging SupplementalTable2 clinical data...")
+
+      # Select columns for merge (avoid duplicating existing columns)
+      clinical_merge_cols <- c("sample_id", "age", "etiology_category", "etiology",
+                                "race", "prior_transplant", "donor_type",
+                                "pra_class_i", "pra_class_ii",
+                                "pra_class_i_cat", "pra_class_ii_cat",
+                                "pre_tx_dsa")
+      available_merge <- intersect(clinical_merge_cols, names(clinical_data))
+
+      # Remove columns already in all_graph_metrics (except sample_id)
+      existing_cols <- intersect(available_merge, names(all_graph_metrics))
+      existing_cols <- setdiff(existing_cols, "sample_id")
+      if (length(existing_cols) > 0) {
+        log_message(sprintf("    Skipping existing columns: %s",
+                            paste(existing_cols, collapse = ", ")))
+        available_merge <- setdiff(available_merge, existing_cols)
+      }
+
+      clinical_for_merge <- clinical_data %>%
+        dplyr::select(dplyr::all_of(available_merge)) %>%
+        dplyr::distinct(sample_id, .keep_all = TRUE)
+
+      all_graph_metrics <- all_graph_metrics %>%
+        dplyr::left_join(clinical_for_merge, by = "sample_id")
+
+      n_with_clinical <- sum(!is.na(all_graph_metrics$etiology_category))
+      log_message(sprintf("    Clinical data merged: %d/%d observations matched",
+                          n_with_clinical, nrow(all_graph_metrics)))
+    }
   }
 
   # Add size-normalized metrics
@@ -696,6 +904,13 @@ generate_drtc_overlap_visualizations <- function(drtc_overlap, output_dir) {
           type_data <- plot_data %>% dplyr::filter(drtc_type == dtype)
           if (nrow(type_data) < 5) next
 
+          # Test for time x outcome interaction (same as overlap_trajectory_by_outcome)
+          interaction_p_drtc <- tryCatch({
+            model <- lm(jaccard_drtc ~ timepoint * status_3mo,
+                        data = type_data %>% dplyr::filter(!is.na(status_3mo)))
+            anova(model)["timepoint:status_3mo", "Pr(>F)"]
+          }, error = function(e) NA)
+
           # Trajectory plot with individual lines and group means
           p <- ggplot2::ggplot(type_data,
                                 ggplot2::aes(x = timepoint, y = jaccard_drtc,
@@ -710,7 +925,7 @@ generate_drtc_overlap_visualizations <- function(drtc_overlap, output_dir) {
             ggplot2::scale_fill_manual(values = OUTCOME_COLORS) +
             ggplot2::labs(
               title = sprintf("%s DRTC Tissue Overlap Trajectories", dtype),
-              subtitle = "Individual patient trajectories with group means (± SE)",
+              subtitle = sprintf("Time × Outcome interaction p = %.4f | Individual trajectories with group means (± SE)", interaction_p_drtc %||% NA),
               x = "Months Post-Transplant",
               y = "Jaccard Similarity (PBMC-Kidney DRTC Overlap)",
               color = "Status"

@@ -360,6 +360,30 @@ log_message("══════════════════════�
   log_message("[10/16] Generating induction therapy figures...")
   figures$induction <- generate_induction_figures(plot_df, dirs$induction)
 
+  # 10b. Clinical parameter stratification figures (SupplementalTable2)
+  if ("etiology_category" %in% names(plot_df)) {
+    log_message("[10b/16] Generating clinical parameter figures...")
+    dirs$clinical_params <- file.path(cfg$paths$viz_dir, "clinical_params")
+    dir.create(dirs$clinical_params, recursive = TRUE, showWarnings = FALSE)
+    figures$clinical_params <- tryCatch({
+      generate_clinical_parameter_figures(plot_df, dirs$clinical_params, cfg)
+    }, error = function(e) {
+      log_warning(sprintf("Clinical parameter figures failed: %s", e$message))
+      list()
+    })
+  }
+
+  # 10c. Bimodal distribution investigation (Non-Stable prediction distribution)
+  if (!is.null(prediction_results) && !is.null(prediction_results$patient_predictions)) {
+    log_message("[10c/16] Investigating bimodal prediction distribution...")
+    figures$bimodal <- tryCatch({
+      generate_bimodal_investigation(plot_df, prediction_results, dirs$predictions, cfg)
+    }, error = function(e) {
+      log_warning(sprintf("Bimodal investigation failed: %s", e$message))
+      list()
+    })
+  }
+
   # 11. Representative network visualizations
   log_message("[11/16] Generating representative network figures...")
   figures$representative_networks <- generate_representative_network_figures(
@@ -3376,6 +3400,7 @@ generate_prediction_figures_single <- function(plot_df, prediction_results, outp
       threshold <- prediction_results$optimal_threshold
 
       # Create confusion matrix data
+      # NOTE: predicted_prob is oriented so higher = NonStable (corrected in evaluate_model)
       pred_df <- pred_df %>%
         dplyr::mutate(
           predicted_class = ifelse(predicted_prob >= threshold, "Non-Stable", "Stable"),
@@ -4791,6 +4816,733 @@ generate_induction_figures <- function(plot_df, output_dir) {
   }
 
   log_message(sprintf("  Generated %d induction analysis figures", length(figures)))
+
+  figures
+}
+
+
+# ==============================================================================
+# CLINICAL PARAMETER STRATIFICATION FIGURES
+# ==============================================================================
+
+#' Generate clinical parameter stratification figures
+#'
+#' Creates violin + boxplot + jitter plots for network metrics stratified
+#' by clinical parameters from SupplementalTable2 (etiology, donor type,
+#' prior transplant, DSA, PRA classes).
+#'
+#' @param plot_df Data frame with unified metrics and clinical columns
+#' @param output_dir Output directory for clinical_params/
+#' @param cfg Configuration list
+#' @return List of figure paths
+generate_clinical_parameter_figures <- function(plot_df, output_dir, cfg) {
+
+  set.seed(VISUALIZATION_SEED)
+  figures <- list()
+
+  # Define clinical variables to analyze with their display labels and color keys
+  clinical_vars <- list(
+    list(col = "etiology_category", label = "Etiology of Renal Disease",
+         color_key = "etiology", min_groups = 2),
+    list(col = "donor_type", label = "Donor Type (Living vs Deceased)",
+         color_key = "donor_type", min_groups = 2),
+    list(col = "prior_transplant", label = "Prior Transplant",
+         color_key = "prior_transplant", min_groups = 2),
+    list(col = "pre_tx_dsa", label = "Pre-Transplant DSA",
+         color_key = "pre_tx_dsa", min_groups = 2),
+    list(col = "pra_class_i_cat", label = "PRA Class I",
+         color_key = "pra", min_groups = 2),
+    list(col = "pra_class_ii_cat", label = "PRA Class II",
+         color_key = "pra", min_groups = 2)
+  )
+
+  # Key metrics to visualize (subset for readability)
+  key_metrics <- c("density", "modularity", "mean_degree", "giant_comp_frac",
+                   "global_clust_coef", "degree_entropy", "n_communities",
+                   "CD8_DRTC_fraction", "CD4_DRTC_fraction",
+                   "density_resid", "modularity_resid", "mean_degree_resid")
+  available_metrics <- intersect(key_metrics, names(plot_df))
+
+  if (length(available_metrics) == 0) {
+    log_message("  No network metrics available for clinical parameter analysis")
+    return(figures)
+  }
+
+  log_message(sprintf("  Analyzing %d clinical variables x %d metrics",
+                      length(clinical_vars), length(available_metrics)))
+
+  for (cvar in clinical_vars) {
+    # Check column exists and has data
+    if (!cvar$col %in% names(plot_df)) next
+
+    var_df <- plot_df %>%
+      dplyr::filter(!is.na(.data[[cvar$col]]), .data[[cvar$col]] != "")
+
+    n_groups <- length(unique(var_df[[cvar$col]]))
+    if (n_groups < cvar$min_groups || nrow(var_df) < 10) {
+      log_message(sprintf("    Skipping %s: %d groups, %d observations",
+                          cvar$col, n_groups, nrow(var_df)))
+      next
+    }
+
+    # Create subdirectory for this variable
+    var_dir <- file.path(output_dir, cvar$col)
+    dir.create(var_dir, recursive = TRUE, showWarnings = FALSE)
+
+    # Get colors
+    colors <- tryCatch(
+      get_colors(cvar$color_key, cfg),
+      error = function(e) NULL
+    )
+
+    log_message(sprintf("    %s: %d groups, %d observations",
+                        cvar$label, n_groups, nrow(var_df)))
+
+    # Log group sizes
+    group_counts <- table(var_df[[cvar$col]])
+    log_message(sprintf("      Groups: %s",
+                        paste(sprintf("%s (n=%d)", names(group_counts), group_counts),
+                              collapse = ", ")))
+
+    for (metric in available_metrics) {
+      metric_df <- var_df %>% dplyr::filter(!is.na(.data[[metric]]))
+      if (nrow(metric_df) < 10) next
+
+      # Statistical test: Kruskal-Wallis for >2 groups, Wilcoxon for 2
+      stat_test <- tryCatch({
+        if (n_groups == 2) {
+          wilcox.test(as.formula(paste(metric, "~", cvar$col)), data = metric_df)
+        } else {
+          kruskal.test(as.formula(paste(metric, "~", cvar$col)), data = metric_df)
+        }
+      }, error = function(e) NULL)
+
+      test_label <- if (!is.null(stat_test)) {
+        test_name <- if (n_groups == 2) "Wilcoxon" else "Kruskal-Wallis"
+        sprintf("%s p = %.4f", test_name, stat_test$p.value)
+      } else {
+        ""
+      }
+
+      metric_label <- gsub("_", " ", tools::toTitleCase(metric))
+
+      p <- ggplot2::ggplot(metric_df,
+                           ggplot2::aes(x = .data[[cvar$col]],
+                                        y = .data[[metric]],
+                                        fill = .data[[cvar$col]])) +
+        ggplot2::geom_violin(alpha = 0.7, trim = FALSE) +
+        ggplot2::geom_boxplot(width = 0.15, fill = "white", alpha = 0.8,
+                              outlier.shape = NA) +
+        ggplot2::geom_jitter(width = 0.15, alpha = 0.3, size = 1.5) +
+        ggplot2::labs(
+          title = sprintf("%s by %s", metric_label, cvar$label),
+          subtitle = test_label,
+          x = cvar$label,
+          y = metric_label
+        ) +
+        theme_tcr() +
+        ggplot2::theme(legend.position = "none")
+
+      # Apply colors if available
+      if (!is.null(colors)) {
+        p <- p + ggplot2::scale_fill_manual(values = colors)
+      }
+
+      # Rotate x-axis labels if many groups
+      if (n_groups > 3) {
+        p <- p + ggplot2::theme(
+          axis.text.x = ggplot2::element_text(angle = 30, hjust = 1)
+        )
+      }
+
+      # Add pairwise comparisons for >2 groups
+      if (n_groups > 2 && requireNamespace("ggsignif", quietly = TRUE)) {
+        signif_layers <- add_bh_corrected_comparisons(
+          metric_df, metric, cvar$col
+        )
+        if (!is.null(signif_layers)) {
+          for (layer in signif_layers) p <- p + layer
+        }
+      }
+
+      path <- file.path(var_dir, sprintf("%s_%s.pdf", cvar$col, metric))
+      save_plot(path, p, width = 10, height = 7)
+      figures[[paste0(cvar$col, "_", metric)]] <- path
+    }
+
+    # =========================================================================
+    # Summary heatmap for this clinical variable (like induction heatmap)
+    # =========================================================================
+    summary_metrics <- c("density", "modularity", "mean_degree", "giant_comp_frac",
+                         "global_clust_coef", "CD8_DRTC_fraction", "CD4_DRTC_fraction")
+    avail_summary <- intersect(summary_metrics, names(var_df))
+
+    if (length(avail_summary) >= 3 && n_groups >= 2) {
+      tryCatch({
+        # Group means
+        group_means <- var_df %>%
+          dplyr::group_by(.data[[cvar$col]]) %>%
+          dplyr::summarise(
+            dplyr::across(dplyr::all_of(avail_summary),
+                          ~mean(., na.rm = TRUE), .names = "{.col}_mean"),
+            n = dplyr::n(),
+            .groups = "drop"
+          )
+
+        # KW p-values
+        kw_pvals <- sapply(avail_summary, function(m) {
+          tryCatch({
+            if (n_groups == 2) {
+              wilcox.test(var_df[[m]] ~ var_df[[cvar$col]])$p.value
+            } else {
+              kruskal.test(var_df[[m]] ~ var_df[[cvar$col]])$p.value
+            }
+          }, error = function(e) NA)
+        })
+
+        mean_cols <- paste0(avail_summary, "_mean")
+        heatmap_data <- as.data.frame(group_means[, mean_cols])
+        rownames(heatmap_data) <- group_means[[cvar$col]]
+
+        heatmap_scaled <- scale(heatmap_data)
+        colnames(heatmap_scaled) <- gsub("_mean", "", colnames(heatmap_scaled))
+
+        heatmap_long <- as.data.frame(heatmap_scaled) %>%
+          tibble::rownames_to_column("group") %>%
+          tidyr::pivot_longer(-group, names_to = "metric", values_to = "z_score") %>%
+          dplyr::left_join(
+            tibble::tibble(metric = names(kw_pvals), pval = kw_pvals),
+            by = "metric"
+          ) %>%
+          dplyr::mutate(
+            sig_label = dplyr::case_when(
+              pval < 0.01 ~ "**",
+              pval < 0.05 ~ "*",
+              pval < 0.1 ~ "\u2020",
+              TRUE ~ ""
+            ),
+            metric = factor(gsub("_", " ", tools::toTitleCase(metric)),
+                           levels = gsub("_", " ", tools::toTitleCase(avail_summary)))
+          )
+
+        p_heat <- ggplot2::ggplot(heatmap_long,
+                                  ggplot2::aes(x = group, y = metric, fill = z_score)) +
+          ggplot2::geom_tile(color = "white", linewidth = 0.5) +
+          ggplot2::geom_text(ggplot2::aes(label = sprintf("%.2f", z_score)),
+                             color = "white", size = 3.5) +
+          ggplot2::scale_fill_viridis_c(option = "D", name = "Z-score") +
+          ggplot2::labs(
+            title = sprintf("Network Metric Profiles by %s", cvar$label),
+            subtitle = "Z-scores (standardized within each metric)",
+            x = cvar$label,
+            y = "Network Metric"
+          ) +
+          theme_tcr() +
+          ggplot2::theme(axis.text.x = ggplot2::element_text(
+            angle = if (n_groups > 3) 30 else 0,
+            hjust = if (n_groups > 3) 1 else 0.5
+          ))
+
+        path <- file.path(var_dir, sprintf("%s_summary_heatmap.pdf", cvar$col))
+        save_plot(path, p_heat, width = max(8, n_groups * 2), height = 8)
+        figures[[paste0(cvar$col, "_heatmap")]] <- path
+      }, error = function(e) {
+        log_warning(sprintf("    Heatmap for %s failed: %s", cvar$col, e$message))
+      })
+    }
+
+    # =========================================================================
+    # Clinical variable x Outcome interaction (stacked bar)
+    # =========================================================================
+    if ("status_3mo" %in% names(var_df)) {
+      tryCatch({
+        # Patient-level (one per patient)
+        patient_df <- var_df %>%
+          dplyr::filter(timepoint == 0, tissue == "PBMC") %>%
+          dplyr::distinct(sample_id, .keep_all = TRUE)
+
+        if (nrow(patient_df) >= 10) {
+          outcome_props <- patient_df %>%
+            dplyr::count(.data[[cvar$col]], status_3mo) %>%
+            dplyr::group_by(.data[[cvar$col]]) %>%
+            dplyr::mutate(
+              prop = n / sum(n),
+              total = sum(n)
+            ) %>%
+            dplyr::ungroup()
+
+          p_outcome <- ggplot2::ggplot(outcome_props,
+                                       ggplot2::aes(x = .data[[cvar$col]],
+                                                    y = prop,
+                                                    fill = status_3mo)) +
+            ggplot2::geom_col(position = "fill", alpha = 0.85) +
+            ggplot2::geom_text(ggplot2::aes(label = n),
+                               position = ggplot2::position_fill(vjust = 0.5),
+                               color = "white", fontface = "bold", size = 4) +
+            ggplot2::scale_fill_manual(values = OUTCOME_COLORS) +
+            ggplot2::scale_y_continuous(labels = scales::percent) +
+            ggplot2::labs(
+              title = sprintf("Clinical Outcome by %s", cvar$label),
+              subtitle = "Patient-level (pre-transplant PBMC)",
+              x = cvar$label,
+              y = "Proportion of Patients",
+              fill = "Outcome"
+            ) +
+            theme_tcr()
+
+          if (n_groups > 3) {
+            p_outcome <- p_outcome + ggplot2::theme(
+              axis.text.x = ggplot2::element_text(angle = 30, hjust = 1)
+            )
+          }
+
+          path <- file.path(var_dir, sprintf("%s_outcome_distribution.pdf", cvar$col))
+          save_plot(path, p_outcome, width = 10, height = 6)
+          figures[[paste0(cvar$col, "_outcome")]] <- path
+        }
+      }, error = function(e) NULL)
+    }
+  }
+
+  # ===========================================================================
+  # Age as continuous variable: scatter plots with correlation
+  # ===========================================================================
+  if ("age" %in% names(plot_df)) {
+    age_dir <- file.path(output_dir, "age")
+    dir.create(age_dir, recursive = TRUE, showWarnings = FALSE)
+
+    age_df <- plot_df %>% dplyr::filter(!is.na(age))
+    log_message(sprintf("    Age: %d observations (range %d-%d)",
+                        nrow(age_df), min(age_df$age), max(age_df$age)))
+
+    for (metric in available_metrics) {
+      metric_df <- age_df %>% dplyr::filter(!is.na(.data[[metric]]))
+      if (nrow(metric_df) < 10) next
+
+      cor_test <- tryCatch(
+        cor.test(metric_df$age, metric_df[[metric]], method = "spearman"),
+        error = function(e) NULL
+      )
+
+      cor_label <- if (!is.null(cor_test)) {
+        sprintf("Spearman rho = %.3f, p = %.4f", cor_test$estimate, cor_test$p.value)
+      } else {
+        ""
+      }
+
+      metric_label <- gsub("_", " ", tools::toTitleCase(metric))
+
+      # Color by outcome if available
+      if ("status_3mo" %in% names(metric_df)) {
+        p <- ggplot2::ggplot(metric_df,
+                             ggplot2::aes(x = age, y = .data[[metric]],
+                                          color = status_3mo)) +
+          ggplot2::geom_point(alpha = 0.5, size = 2) +
+          ggplot2::geom_smooth(method = "lm", se = TRUE, color = "grey30",
+                               linetype = "dashed", linewidth = 0.8) +
+          ggplot2::scale_color_manual(values = get_colors("binary_outcome", cfg))
+      } else {
+        p <- ggplot2::ggplot(metric_df,
+                             ggplot2::aes(x = age, y = .data[[metric]])) +
+          ggplot2::geom_point(alpha = 0.5, size = 2) +
+          ggplot2::geom_smooth(method = "lm", se = TRUE, color = "grey30",
+                               linetype = "dashed", linewidth = 0.8)
+      }
+
+      p <- p +
+        ggplot2::labs(
+          title = sprintf("%s vs Age", metric_label),
+          subtitle = cor_label,
+          x = "Age (years)",
+          y = metric_label,
+          color = "Outcome"
+        ) +
+        theme_tcr()
+
+      path <- file.path(age_dir, sprintf("age_%s.pdf", metric))
+      save_plot(path, p, width = 8, height = 6)
+      figures[[paste0("age_", metric)]] <- path
+    }
+  }
+
+  log_message(sprintf("  Generated %d clinical parameter figures", length(figures)))
+
+  figures
+}
+
+
+# ==============================================================================
+# BIMODAL DISTRIBUTION INVESTIGATION
+# ==============================================================================
+
+#' Investigate whether the bimodal prediction distribution in Non-Stable
+#' patients is driven by Borderline vs Reject status or clinical parameters
+#'
+#' @param plot_df Unified data frame with clinical columns
+#' @param prediction_results Prediction results from run_predictions()
+#' @param output_dir Predictions output directory
+#' @param cfg Configuration list
+#' @return List of figure paths and summary table path
+generate_bimodal_investigation <- function(plot_df, prediction_results, output_dir, cfg) {
+
+  set.seed(VISUALIZATION_SEED)
+  figures <- list()
+
+  pred_df <- prediction_results$patient_predictions
+  if (is.null(pred_df) || nrow(pred_df) == 0) return(figures)
+
+  # =========================================================================
+  # 1. Three-class prediction distribution (Stable / Borderline / Reject)
+  # =========================================================================
+  tryCatch({
+    # Merge 3-class status from plot_df (patient-level)
+    patient_status <- plot_df %>%
+      dplyr::filter(timepoint == 0, tissue == "PBMC") %>%
+      dplyr::distinct(sample_id, .keep_all = TRUE) %>%
+      dplyr::select(sample_id, status_3mo)
+
+    pred_3class <- pred_df %>%
+      dplyr::select(-dplyr::any_of("status_3mo")) %>%
+      dplyr::left_join(patient_status, by = "sample_id")
+
+    outcome_cols <- get_colors("outcome", cfg)
+
+    p <- ggplot2::ggplot(pred_3class,
+                         ggplot2::aes(x = predicted_prob, fill = status_3mo)) +
+      ggplot2::geom_density(alpha = 0.5, color = NA) +
+      ggplot2::geom_rug(ggplot2::aes(color = status_3mo), alpha = 0.7,
+                        length = ggplot2::unit(0.03, "npc")) +
+      ggplot2::geom_vline(xintercept = prediction_results$optimal_threshold,
+                          linetype = "dashed", color = "grey30", linewidth = 0.8) +
+      ggplot2::scale_fill_manual(values = outcome_cols) +
+      ggplot2::scale_color_manual(values = outcome_cols, guide = "none") +
+      ggplot2::labs(
+        title = "Prediction Distribution by 3-Class Outcome",
+        subtitle = "Borderline and Reject shown separately within Non-Stable",
+        x = "Predicted Probability of Non-Stable",
+        y = "Density",
+        fill = "Outcome (3-class)"
+      ) +
+      theme_tcr() +
+      ggplot2::theme(legend.position = "bottom")
+
+    path <- file.path(output_dir, "prediction_distribution_3class.pdf")
+    save_plot(path, p, width = 8, height = 5)
+    figures$pred_dist_3class <- path
+    log_message("  Created 3-class prediction distribution")
+
+    # Also create histogram version for Non-Stable only
+    nonstable_df <- pred_3class %>%
+      dplyr::filter(status_3mo %in% c("Borderline", "Reject"))
+
+    if (nrow(nonstable_df) >= 5) {
+      p_ns <- ggplot2::ggplot(nonstable_df,
+                              ggplot2::aes(x = predicted_prob, fill = status_3mo)) +
+        ggplot2::geom_histogram(alpha = 0.7, position = "identity", bins = 12) +
+        ggplot2::geom_rug(ggplot2::aes(color = status_3mo), alpha = 0.7) +
+        ggplot2::scale_fill_manual(values = outcome_cols) +
+        ggplot2::scale_color_manual(values = outcome_cols, guide = "none") +
+        ggplot2::labs(
+          title = "Prediction Distribution: Non-Stable Patients Only",
+          subtitle = sprintf("Borderline (n=%d) vs Reject (n=%d)",
+                             sum(nonstable_df$status_3mo == "Borderline"),
+                             sum(nonstable_df$status_3mo == "Reject")),
+          x = "Predicted Probability of Non-Stable",
+          y = "Count",
+          fill = "Outcome"
+        ) +
+        theme_tcr() +
+        ggplot2::theme(legend.position = "bottom")
+
+      path <- file.path(output_dir, "prediction_distribution_nonstable_only.pdf")
+      save_plot(path, p_ns, width = 8, height = 5)
+      figures$pred_dist_nonstable <- path
+    }
+  }, error = function(e) {
+    log_warning(sprintf("  3-class distribution failed: %s", e$message))
+  })
+
+  # =========================================================================
+  # 2. Clinical parameter overlay plots on prediction distribution
+  # =========================================================================
+  clinical_vars <- list(
+    list(col = "etiology_category", label = "Etiology", color_key = "etiology"),
+    list(col = "donor_type", label = "Donor Type", color_key = "donor_type"),
+    list(col = "prior_transplant", label = "Prior Transplant", color_key = "prior_transplant"),
+    list(col = "pre_tx_dsa", label = "Pre-Tx DSA", color_key = "pre_tx_dsa"),
+    list(col = "pra_class_i_cat", label = "PRA Class I", color_key = "pra"),
+    list(col = "pra_class_ii_cat", label = "PRA Class II", color_key = "pra")
+  )
+
+  # Merge clinical data from plot_df into pred_df
+  clinical_cols <- c("sample_id", "etiology_category", "donor_type",
+                     "prior_transplant", "pre_tx_dsa",
+                     "pra_class_i_cat", "pra_class_ii_cat", "age")
+  available_clinical <- intersect(clinical_cols, names(plot_df))
+
+  if (length(available_clinical) > 1) {
+    patient_clinical <- plot_df %>%
+      dplyr::filter(timepoint == 0, tissue == "PBMC") %>%
+      dplyr::distinct(sample_id, .keep_all = TRUE) %>%
+      dplyr::select(dplyr::all_of(available_clinical))
+
+    pred_clinical <- pred_df %>%
+      dplyr::left_join(patient_clinical, by = "sample_id")
+
+    for (cvar in clinical_vars) {
+      if (!cvar$col %in% names(pred_clinical)) next
+
+      var_df <- pred_clinical %>%
+        dplyr::filter(!is.na(.data[[cvar$col]]))
+
+      if (nrow(var_df) < 10) next
+
+      colors <- tryCatch(get_colors(cvar$color_key, cfg), error = function(e) NULL)
+
+      # Full distribution colored by clinical variable
+      p <- ggplot2::ggplot(var_df,
+                           ggplot2::aes(x = predicted_prob,
+                                        fill = .data[[cvar$col]])) +
+        ggplot2::geom_density(alpha = 0.4, color = NA) +
+        ggplot2::geom_rug(ggplot2::aes(color = .data[[cvar$col]]), alpha = 0.5) +
+        ggplot2::geom_vline(xintercept = prediction_results$optimal_threshold,
+                            linetype = "dashed", color = "grey30", linewidth = 0.8) +
+        ggplot2::labs(
+          title = sprintf("Prediction Distribution by %s", cvar$label),
+          x = "Predicted Probability of Non-Stable",
+          y = "Density",
+          fill = cvar$label,
+          color = cvar$label
+        ) +
+        theme_tcr() +
+        ggplot2::theme(legend.position = "bottom")
+
+      if (!is.null(colors)) {
+        p <- p +
+          ggplot2::scale_fill_manual(values = colors) +
+          ggplot2::scale_color_manual(values = colors, guide = "none")
+      }
+
+      path <- file.path(output_dir, sprintf("prediction_dist_by_%s.pdf", cvar$col))
+      save_plot(path, p, width = 8, height = 5)
+      figures[[paste0("pred_dist_", cvar$col)]] <- path
+
+      # Non-Stable only histogram
+      ns_df <- var_df %>%
+        dplyr::filter(actual_outcome == "Non-Stable")
+
+      if (nrow(ns_df) >= 5) {
+        p_ns <- ggplot2::ggplot(ns_df,
+                                ggplot2::aes(x = predicted_prob,
+                                             fill = .data[[cvar$col]])) +
+          ggplot2::geom_histogram(alpha = 0.7, position = "identity", bins = 10) +
+          ggplot2::labs(
+            title = sprintf("Non-Stable Predictions by %s", cvar$label),
+            subtitle = sprintf("n = %d Non-Stable patients", nrow(ns_df)),
+            x = "Predicted Probability of Non-Stable",
+            y = "Count",
+            fill = cvar$label
+          ) +
+          theme_tcr() +
+          ggplot2::theme(legend.position = "bottom")
+
+        if (!is.null(colors)) {
+          p_ns <- p_ns + ggplot2::scale_fill_manual(values = colors)
+        }
+
+        path <- file.path(output_dir, sprintf("prediction_dist_nonstable_%s.pdf", cvar$col))
+        save_plot(path, p_ns, width = 8, height = 5)
+        figures[[paste0("pred_dist_nonstable_", cvar$col)]] <- path
+      }
+    }
+
+    # Age overlay (continuous - scatter)
+    if ("age" %in% names(pred_clinical)) {
+      age_df <- pred_clinical %>% dplyr::filter(!is.na(age))
+      if (nrow(age_df) >= 10) {
+        binary_cols <- get_colors("binary_outcome", cfg)
+
+        p <- ggplot2::ggplot(age_df,
+                             ggplot2::aes(x = age, y = predicted_prob,
+                                          color = actual_outcome)) +
+          ggplot2::geom_point(size = 3, alpha = 0.7) +
+          ggplot2::geom_smooth(method = "lm", se = TRUE, color = "grey30",
+                               linetype = "dashed", linewidth = 0.8) +
+          ggplot2::geom_hline(yintercept = prediction_results$optimal_threshold,
+                              linetype = "dashed", color = "grey50") +
+          ggplot2::scale_color_manual(values = binary_cols) +
+          ggplot2::labs(
+            title = "Predicted Probability vs Age",
+            x = "Age (years)",
+            y = "Predicted Probability of Non-Stable",
+            color = "Actual Outcome"
+          ) +
+          theme_tcr()
+
+        cor_test <- tryCatch(
+          cor.test(age_df$age, age_df$predicted_prob, method = "spearman"),
+          error = function(e) NULL
+        )
+        if (!is.null(cor_test)) {
+          p <- p + ggplot2::labs(
+            subtitle = sprintf("Spearman rho = %.3f, p = %.4f",
+                               cor_test$estimate, cor_test$p.value)
+          )
+        }
+
+        path <- file.path(output_dir, "prediction_dist_by_age.pdf")
+        save_plot(path, p, width = 8, height = 6)
+        figures$pred_dist_age <- path
+      }
+    }
+  }
+
+  # =========================================================================
+  # 3. Bimodal driver analysis — statistical summary
+  # =========================================================================
+  tryCatch({
+    # Merge all clinical data with predictions
+    patient_clinical <- plot_df %>%
+      dplyr::filter(timepoint == 0, tissue == "PBMC") %>%
+      dplyr::distinct(sample_id, .keep_all = TRUE) %>%
+      dplyr::select(sample_id, status_3mo,
+                    dplyr::any_of(c("etiology_category", "donor_type",
+                                    "prior_transplant", "pre_tx_dsa",
+                                    "pra_class_i_cat", "pra_class_ii_cat",
+                                    "age", "pra_class_i", "pra_class_ii")))
+
+    pred_analysis <- pred_df %>%
+      dplyr::select(-dplyr::any_of("status_3mo")) %>%
+      dplyr::left_join(patient_clinical, by = "sample_id") %>%
+      dplyr::filter(actual_outcome == "Non-Stable")
+
+    if (nrow(pred_analysis) >= 5) {
+      results <- list()
+
+      # Test 3-class status (Borderline vs Reject)
+      if ("status_3mo" %in% names(pred_analysis) &&
+          length(unique(pred_analysis$status_3mo)) >= 2) {
+        wt <- tryCatch(
+          wilcox.test(predicted_prob ~ status_3mo, data = pred_analysis),
+          error = function(e) NULL
+        )
+        results[[length(results) + 1]] <- data.frame(
+          variable = "status_3mo (Borderline vs Reject)",
+          type = "categorical",
+          test = "Wilcoxon",
+          statistic = if (!is.null(wt)) wt$statistic else NA,
+          p_value = if (!is.null(wt)) wt$p.value else NA,
+          n = nrow(pred_analysis),
+          stringsAsFactors = FALSE
+        )
+      }
+
+      # Test each categorical clinical variable
+      cat_vars <- c("etiology_category", "donor_type", "prior_transplant",
+                    "pre_tx_dsa", "pra_class_i_cat", "pra_class_ii_cat")
+      for (v in cat_vars) {
+        if (!v %in% names(pred_analysis)) next
+        valid <- pred_analysis %>% dplyr::filter(!is.na(.data[[v]]))
+        n_groups <- length(unique(valid[[v]]))
+        if (n_groups < 2 || nrow(valid) < 5) next
+
+        test_result <- tryCatch({
+          if (n_groups == 2) {
+            wt <- wilcox.test(as.formula(paste("predicted_prob ~", v)), data = valid)
+            list(test = "Wilcoxon", stat = wt$statistic, p = wt$p.value)
+          } else {
+            kt <- kruskal.test(as.formula(paste("predicted_prob ~", v)), data = valid)
+            list(test = "Kruskal-Wallis", stat = kt$statistic, p = kt$p.value)
+          }
+        }, error = function(e) NULL)
+
+        if (!is.null(test_result)) {
+          results[[length(results) + 1]] <- data.frame(
+            variable = v,
+            type = "categorical",
+            test = test_result$test,
+            statistic = test_result$stat,
+            p_value = test_result$p,
+            n = nrow(valid),
+            stringsAsFactors = FALSE
+          )
+        }
+      }
+
+      # Test continuous variables (age, PRA)
+      cont_vars <- c("age", "pra_class_i", "pra_class_ii")
+      for (v in cont_vars) {
+        if (!v %in% names(pred_analysis)) next
+        valid <- pred_analysis %>% dplyr::filter(!is.na(.data[[v]]))
+        if (nrow(valid) < 5) next
+
+        cor_test <- tryCatch(
+          cor.test(valid[[v]], valid$predicted_prob, method = "spearman"),
+          error = function(e) NULL
+        )
+
+        if (!is.null(cor_test)) {
+          results[[length(results) + 1]] <- data.frame(
+            variable = v,
+            type = "continuous",
+            test = "Spearman",
+            statistic = cor_test$estimate,
+            p_value = cor_test$p.value,
+            n = nrow(valid),
+            stringsAsFactors = FALSE
+          )
+        }
+      }
+
+      # Hartigan's dip test for bimodality
+      if (requireNamespace("diptest", quietly = TRUE)) {
+        dip_result <- tryCatch({
+          diptest::dip.test(pred_analysis$predicted_prob)
+        }, error = function(e) NULL)
+
+        if (!is.null(dip_result)) {
+          results[[length(results) + 1]] <- data.frame(
+            variable = "bimodality (dip test)",
+            type = "distribution",
+            test = "Hartigan dip",
+            statistic = dip_result$statistic,
+            p_value = dip_result$p.value,
+            n = nrow(pred_analysis),
+            stringsAsFactors = FALSE
+          )
+        }
+      }
+
+      if (length(results) > 0) {
+        summary_df <- dplyr::bind_rows(results) %>%
+          dplyr::arrange(p_value)
+
+        summary_dir <- file.path(dirname(output_dir), "..", "Summaries", "PredictiveModels")
+        if (!dir.exists(summary_dir)) {
+          summary_dir <- file.path(cfg$paths$summary_dir %||% "output/Summaries",
+                                   "PredictiveModels")
+        }
+        dir.create(summary_dir, recursive = TRUE, showWarnings = FALSE)
+
+        summary_path <- file.path(summary_dir, "bimodal_driver_analysis.csv")
+        utils::write.csv(summary_df, summary_path, row.names = FALSE)
+        figures$bimodal_summary <- summary_path
+
+        log_message("  Bimodal driver analysis results:")
+        for (i in seq_len(nrow(summary_df))) {
+          row <- summary_df[i, ]
+          sig <- if (row$p_value < 0.05) " *" else ""
+          log_message(sprintf("    %s: %s stat=%.3f, p=%.4f%s",
+                              row$variable, row$test, row$statistic,
+                              row$p_value, sig))
+        }
+      }
+    }
+  }, error = function(e) {
+    log_warning(sprintf("  Bimodal driver analysis failed: %s", e$message))
+  })
+
+  log_message(sprintf("  Generated %d bimodal investigation figures", length(figures)))
 
   figures
 }
@@ -6527,10 +7279,21 @@ generate_network_clinical_pca <- function(unified_df, cfg, output_dir = NULL,
   # ---------------------------------------------------------------------------
 
   # Start with samples that have outcome information
-  # Include induction therapy column if available (for downstream faceting)
+  # Include induction therapy and clinical parameter columns if available
   has_induction <- "induction" %in% names(unified_df)
   meta_cols <- c("sample_id", "tissue", "timepoint", "status_3mo")
   if (has_induction) meta_cols <- c(meta_cols, "induction")
+
+  # Carry clinical parameter columns for downstream overlays and driver analysis
+  clinical_param_cols <- c("etiology_category", "age", "race", "prior_transplant",
+                           "donor_type", "pre_tx_dsa", "pra_class_i", "pra_class_ii",
+                           "pra_class_i_cat", "pra_class_ii_cat")
+  available_clinical <- intersect(clinical_param_cols, names(unified_df))
+  if (length(available_clinical) > 0) {
+    meta_cols <- c(meta_cols, available_clinical)
+    log_message(sprintf("  Including %d clinical parameter columns for PCA overlays",
+                        length(available_clinical)))
+  }
 
   pca_df <- unified_df %>%
     dplyr::filter(!is.na(status_3mo)) %>%
@@ -7497,6 +8260,29 @@ generate_network_clinical_pca <- function(unified_df, cfg, output_dir = NULL,
       }
     }
 
+    # SupplementalTable2 clinical parameters
+    if ("age" %in% names(pca_df) && !all(is.na(pca_df$age))) {
+      clinical_vars[["Age"]] <- pca_df$age
+    }
+    if ("etiology_category" %in% names(pca_df) && !all(is.na(pca_df$etiology_category))) {
+      clinical_vars[["Etiology"]] <- as.numeric(factor(pca_df$etiology_category))
+    }
+    if ("prior_transplant" %in% names(pca_df) && !all(is.na(pca_df$prior_transplant))) {
+      clinical_vars[["Prior Transplant"]] <- as.numeric(pca_df$prior_transplant == "Yes")
+    }
+    if ("donor_type" %in% names(pca_df) && !all(is.na(pca_df$donor_type))) {
+      clinical_vars[["Donor Type (Living=1)"]] <- as.numeric(pca_df$donor_type == "Yes")
+    }
+    if ("pre_tx_dsa" %in% names(pca_df) && !all(is.na(pca_df$pre_tx_dsa))) {
+      clinical_vars[["Pre-Tx DSA"]] <- as.numeric(pca_df$pre_tx_dsa == "Yes")
+    }
+    if ("pra_class_i" %in% names(pca_df) && !all(is.na(pca_df$pra_class_i))) {
+      clinical_vars[["PRA Class I"]] <- pca_df$pra_class_i
+    }
+    if ("pra_class_ii" %in% names(pca_df) && !all(is.na(pca_df$pra_class_ii))) {
+      clinical_vars[["PRA Class II"]] <- pca_df$pra_class_ii
+    }
+
     # Also correlate with original network metrics (before PCA) to identify
     # which raw measures drive PC variation
     for (m in pca_metrics_used) {
@@ -7712,6 +8498,35 @@ generate_network_clinical_pca <- function(unified_df, cfg, output_dir = NULL,
             F_stat = perm_ind$F[1],
             p_value = perm_ind$`Pr(>F)`[1]
           )
+        }
+      }
+
+      # Clinical parameter PERMANOVA tests (SupplementalTable2 variables)
+      clinical_permanova_vars <- list(
+        list(col = "etiology_category", name = "etiology"),
+        list(col = "donor_type", name = "donor_type"),
+        list(col = "prior_transplant", name = "prior_transplant"),
+        list(col = "pre_tx_dsa", name = "pre_tx_dsa"),
+        list(col = "pra_class_i_cat", name = "pra_class_i")
+      )
+
+      for (cpv in clinical_permanova_vars) {
+        if (cpv$col %in% names(pca_df)) {
+          cpv_valid <- !is.na(pca_df[[cpv$col]]) & pca_df[[cpv$col]] != ""
+          n_groups <- length(unique(pca_df[[cpv$col]][cpv_valid]))
+          if (sum(cpv_valid) >= 10 && n_groups >= 2) {
+            tryCatch({
+              dist_cpv <- dist(pca_matrix_scaled[cpv_valid, ], method = "euclidean")
+              pred_cpv <- data.frame(var = pca_df[[cpv$col]][cpv_valid])
+              perm_cpv <- vegan::adonis2(dist_cpv ~ var,
+                                          data = pred_cpv, permutations = 999)
+              permanova_results[[cpv$name]] <- list(
+                R2 = perm_cpv$R2[1],
+                F_stat = perm_cpv$F[1],
+                p_value = perm_cpv$`Pr(>F)`[1]
+              )
+            }, error = function(e) NULL)
+          }
         }
       }
 
@@ -8353,6 +9168,561 @@ generate_network_clinical_pca <- function(unified_df, cfg, output_dir = NULL,
   }, error = function(e) log_warning(sprintf("PC violin plots failed: %s", e$message)))
 
   # ---------------------------------------------------------------------------
+  # 14g-ii. CLINICAL PARAMETER PCA OVERLAYS — Biplots and Violins
+
+  # ---------------------------------------------------------------------------
+  # Creates biplots colored by each clinical variable and PC score violin
+  # plots stratified by clinical groups. This demonstrates that PCA-captured
+  # variation in corrected network metrics reflects underlying biology.
+  tryCatch({
+    clinical_overlay_vars <- list(
+      list(col = "etiology_category", label = "Etiology", color_key = "etiology",
+           type = "categorical"),
+      list(col = "donor_type", label = "Donor Type", color_key = "donor_type",
+           type = "categorical"),
+      list(col = "prior_transplant", label = "Prior Transplant",
+           color_key = "prior_transplant", type = "categorical"),
+      list(col = "pre_tx_dsa", label = "Pre-Tx DSA", color_key = "pre_tx_dsa",
+           type = "categorical"),
+      list(col = "pra_class_i_cat", label = "PRA Class I", color_key = "pra",
+           type = "categorical"),
+      list(col = "pra_class_ii_cat", label = "PRA Class II", color_key = "pra",
+           type = "categorical"),
+      list(col = "age", label = "Age", type = "continuous"),
+      list(col = "pra_class_i", label = "PRA Class I (continuous)",
+           type = "continuous"),
+      list(col = "pra_class_ii", label = "PRA Class II (continuous)",
+           type = "continuous")
+    )
+
+    clinical_dir <- file.path(output_dir, "clinical")
+    dir.create(clinical_dir, recursive = TRUE, showWarnings = FALSE)
+
+    n_clinical_figs <- 0
+
+    # Merge clinical columns from pca_df into scores via sample_label
+    clinical_to_merge <- intersect(
+      sapply(clinical_overlay_vars, `[[`, "col"),
+      setdiff(names(pca_df), names(scores))
+    )
+    if (length(clinical_to_merge) > 0) {
+      merge_df <- pca_df[, c("sample_label", clinical_to_merge), drop = FALSE]
+      scores <- dplyr::left_join(scores, merge_df, by = "sample_label")
+    }
+
+    for (cov in clinical_overlay_vars) {
+      if (!cov$col %in% names(scores)) next
+
+      valid_idx <- !is.na(scores[[cov$col]])
+      if (sum(valid_idx) < 10) next
+
+      scores_valid <- scores[valid_idx, ]
+
+      # --- Biplot colored by clinical variable ---
+      if (cov$type == "categorical") {
+        n_groups <- length(unique(scores_valid[[cov$col]]))
+        if (n_groups < 2) next
+
+        colors <- tryCatch(get_colors(cov$color_key, cfg), error = function(e) NULL)
+
+        p_clin <- ggplot2::ggplot() +
+          ggplot2::geom_point(
+            data = scores_valid,
+            ggplot2::aes(x = PC1, y = PC2, color = .data[[cov$col]]),
+            size = 2.5, alpha = 0.7
+          ) +
+          ggplot2::geom_segment(
+            data = loadings,
+            ggplot2::aes(x = 0, y = 0, xend = PC1_scaled, yend = PC2_scaled),
+            arrow = ggplot2::arrow(length = ggplot2::unit(0.2, "cm"), type = "closed"),
+            color = "gray30", linewidth = 0.7, alpha = 0.7
+          ) +
+          ggplot2::geom_text(
+            data = loadings,
+            ggplot2::aes(x = PC1_scaled * 1.12, y = PC2_scaled * 1.12,
+                         label = metric_clean),
+            size = 2.8, color = "gray20", fontface = "bold"
+          ) +
+          ggplot2::labs(
+            title = sprintf("PCA Biplot Colored by %s", cov$label),
+            subtitle = sprintf("%s metrics | n = %d | PC1: %.1f%%, PC2: %.1f%%",
+                               metric_type, nrow(scores_valid),
+                               var_explained[1], var_explained[2]),
+            x = sprintf("PC1 (%.1f%%)", var_explained[1]),
+            y = sprintf("PC2 (%.1f%%)", var_explained[2]),
+            color = cov$label
+          ) +
+          theme_tcr() +
+          ggplot2::theme(legend.position = "right", aspect.ratio = 1) +
+          ggplot2::coord_fixed()
+
+        if (!is.null(colors)) {
+          p_clin <- p_clin + ggplot2::scale_color_manual(values = colors)
+        }
+
+        # Add 68% confidence ellipses for groups with n >= 5
+        ell_groups <- scores_valid %>%
+          dplyr::count(.data[[cov$col]]) %>%
+          dplyr::filter(n >= 5) %>%
+          dplyr::pull(.data[[cov$col]])
+
+        if (length(ell_groups) >= 2) {
+          ell_data <- scores_valid %>%
+            dplyr::filter(.data[[cov$col]] %in% ell_groups)
+          p_clin <- p_clin +
+            ggplot2::stat_ellipse(
+              data = ell_data,
+              ggplot2::aes(x = PC1, y = PC2, color = .data[[cov$col]]),
+              level = 0.68, linewidth = 0.8, alpha = 0.6, linetype = "dashed"
+            )
+        }
+
+        path <- file.path(clinical_dir, sprintf("pca_biplot_%s.pdf", cov$col))
+        save_plot(path, p_clin, width = 10, height = 8)
+        results$figures[[paste0("clinical_biplot_", cov$col)]] <- path
+        n_clinical_figs <- n_clinical_figs + 1
+
+      } else if (cov$type == "continuous") {
+        p_clin <- ggplot2::ggplot() +
+          ggplot2::geom_point(
+            data = scores_valid,
+            ggplot2::aes(x = PC1, y = PC2, color = .data[[cov$col]]),
+            size = 2.5, alpha = 0.7
+          ) +
+          ggplot2::geom_segment(
+            data = loadings,
+            ggplot2::aes(x = 0, y = 0, xend = PC1_scaled, yend = PC2_scaled),
+            arrow = ggplot2::arrow(length = ggplot2::unit(0.2, "cm"), type = "closed"),
+            color = "gray30", linewidth = 0.7, alpha = 0.7
+          ) +
+          ggplot2::geom_text(
+            data = loadings,
+            ggplot2::aes(x = PC1_scaled * 1.12, y = PC2_scaled * 1.12,
+                         label = metric_clean),
+            size = 2.8, color = "gray20", fontface = "bold"
+          ) +
+          ggplot2::scale_color_viridis_c(option = "D", name = cov$label) +
+          ggplot2::labs(
+            title = sprintf("PCA Biplot Colored by %s", cov$label),
+            subtitle = sprintf("%s metrics | n = %d | PC1: %.1f%%, PC2: %.1f%%",
+                               metric_type, nrow(scores_valid),
+                               var_explained[1], var_explained[2]),
+            x = sprintf("PC1 (%.1f%%)", var_explained[1]),
+            y = sprintf("PC2 (%.1f%%)", var_explained[2])
+          ) +
+          theme_tcr() +
+          ggplot2::theme(legend.position = "right", aspect.ratio = 1) +
+          ggplot2::coord_fixed()
+
+        path <- file.path(clinical_dir, sprintf("pca_biplot_%s.pdf", cov$col))
+        save_plot(path, p_clin, width = 10, height = 8)
+        results$figures[[paste0("clinical_biplot_", cov$col)]] <- path
+        n_clinical_figs <- n_clinical_figs + 1
+      }
+
+      # --- PC score violin plots by clinical variable (categorical only) ---
+      if (cov$type == "categorical") {
+        n_groups <- length(unique(scores_valid[[cov$col]]))
+        if (n_groups < 2) next
+
+        colors <- tryCatch(get_colors(cov$color_key, cfg), error = function(e) NULL)
+        pc_cols <- intersect(c("PC1", "PC2", "PC3"), names(scores_valid))
+
+        pc_long <- scores_valid %>%
+          tidyr::pivot_longer(cols = dplyr::all_of(pc_cols),
+                              names_to = "PC", values_to = "score")
+
+        # Statistical tests per PC
+        stat_labels <- sapply(pc_cols, function(pc) {
+          vals <- scores_valid[[pc]]
+          grps <- scores_valid[[cov$col]]
+          test <- tryCatch({
+            if (n_groups == 2) {
+              wilcox.test(vals ~ grps)
+            } else {
+              kruskal.test(vals ~ grps)
+            }
+          }, error = function(e) NULL)
+          if (!is.null(test)) sprintf("p = %.4f", test$p.value) else ""
+        })
+
+        # Create facet labels with p-values
+        pc_labels <- setNames(
+          sprintf("%s (%.1f%%) %s", pc_cols, var_explained[seq_along(pc_cols)],
+                  stat_labels),
+          pc_cols
+        )
+
+        p_viol <- ggplot2::ggplot(pc_long,
+                                  ggplot2::aes(x = .data[[cov$col]], y = score,
+                                               fill = .data[[cov$col]])) +
+          ggplot2::geom_violin(alpha = 0.7, trim = FALSE) +
+          ggplot2::geom_boxplot(width = 0.15, fill = "white", alpha = 0.8,
+                                outlier.shape = NA) +
+          ggplot2::geom_jitter(width = 0.15, alpha = 0.3, size = 1.5) +
+          ggplot2::facet_wrap(~ PC, scales = "free_y",
+                              labeller = ggplot2::as_labeller(pc_labels)) +
+          ggplot2::labs(
+            title = sprintf("PC Scores by %s", cov$label),
+            subtitle = sprintf("n = %d | %s metrics", nrow(scores_valid), metric_type),
+            x = cov$label,
+            y = "PC Score"
+          ) +
+          theme_tcr() +
+          ggplot2::theme(legend.position = "none")
+
+        if (!is.null(colors)) {
+          p_viol <- p_viol + ggplot2::scale_fill_manual(values = colors)
+        }
+
+        if (n_groups > 3) {
+          p_viol <- p_viol + ggplot2::theme(
+            axis.text.x = ggplot2::element_text(angle = 30, hjust = 1)
+          )
+        }
+
+        path <- file.path(clinical_dir, sprintf("pc_violins_%s.pdf", cov$col))
+        save_plot(path, p_viol, width = max(10, n_groups * 2.5),
+                  height = 6)
+        results$figures[[paste0("clinical_violins_", cov$col)]] <- path
+        n_clinical_figs <- n_clinical_figs + 1
+      }
+    }
+
+    log_message(sprintf("  Generated %d clinical parameter PCA overlay figures",
+                        n_clinical_figs))
+  }, error = function(e) log_warning(sprintf("Clinical PCA overlays failed: %s", e$message)))
+
+  # ---------------------------------------------------------------------------
+  # 14g-iii. INTERPRETIVE LOADING ANNOTATION — Metric category coloring
+  # ---------------------------------------------------------------------------
+  # Color loadings by biological metric category to help interpret what each
+  # PC captures biologically (topology vs clustering vs DRTC vs community).
+  tryCatch({
+    # Map metrics to biological categories
+    metric_categories <- dplyr::case_when(
+      grepl("modularity|n_communities|max_kcore|mean_kcore|frac_in_max_core",
+            loadings$metric) ~ "Community Structure",
+      grepl("density|mean_degree|n_nodes|n_edges|log_n", loadings$metric) ~ "Network Topology",
+      grepl("clust|clustering", loadings$metric) ~ "Clustering",
+      grepl("degree_entropy|degree_cv|sd_degree|degree_variance",
+            loadings$metric) ~ "Degree Distribution",
+      grepl("DRTC|drtc|mix_drtc", loadings$metric) ~ "Donor-Reactive T Cells",
+      grepl("strength|edge_weight", loadings$metric) ~ "Edge Weights",
+      grepl("path_length|diameter", loadings$metric) ~ "Path/Distance",
+      grepl("betweenness|constraint", loadings$metric) ~ "Centrality",
+      grepl("turnover|retention|jaccard", loadings$metric) ~ "Temporal Dynamics",
+      TRUE ~ "Other"
+    )
+    loadings$category <- metric_categories
+
+    category_colors <- c(
+      "Community Structure" = "#D55E00",
+      "Network Topology" = "#0072B2",
+      "Clustering" = "#009E73",
+      "Degree Distribution" = "#E69F00",
+      "Donor-Reactive T Cells" = "#CC79A7",
+      "Edge Weights" = "#56B4E9",
+      "Path/Distance" = "#F0E442",
+      "Centrality" = "#999999",
+      "Temporal Dynamics" = "#000000",
+      "Other" = "#AAAAAA"
+    )
+
+    # PC1 loadings colored by category
+    load_pc1 <- loadings %>%
+      dplyr::arrange(dplyr::desc(abs(PC1))) %>%
+      dplyr::mutate(metric_clean = factor(metric_clean,
+                                           levels = metric_clean[order(abs(PC1))]))
+
+    p_cat_load <- ggplot2::ggplot(load_pc1,
+                                  ggplot2::aes(x = metric_clean, y = PC1,
+                                               fill = category)) +
+      ggplot2::geom_col(alpha = 0.85) +
+      ggplot2::coord_flip() +
+      ggplot2::scale_fill_manual(values = category_colors, name = "Metric Category") +
+      ggplot2::labs(
+        title = "PC1 Loadings by Metric Category",
+        subtitle = sprintf("PC1 explains %.1f%% of variance | %s metrics",
+                           var_explained[1], metric_type),
+        x = "Network Metric",
+        y = "PC1 Loading"
+      ) +
+      theme_tcr() +
+      ggplot2::theme(legend.position = "right")
+
+    path <- file.path(summary_dir, "pca_loadings_by_category.pdf")
+    save_plot(path, p_cat_load, width = 12, height = max(6, 0.4 * nrow(loadings)))
+    results$figures$loadings_by_category <- path
+
+    # Stacked contribution: which categories drive each PC
+    pc_cat_contrib <- loadings %>%
+      dplyr::select(metric, category, PC1, PC2) %>%
+      tidyr::pivot_longer(cols = c(PC1, PC2), names_to = "PC",
+                          values_to = "loading") %>%
+      dplyr::group_by(PC, category) %>%
+      dplyr::summarise(
+        abs_contribution = sum(loading^2),
+        .groups = "drop"
+      ) %>%
+      dplyr::group_by(PC) %>%
+      dplyr::mutate(pct_contribution = abs_contribution / sum(abs_contribution) * 100) %>%
+      dplyr::ungroup()
+
+    p_cat_stack <- ggplot2::ggplot(pc_cat_contrib,
+                                   ggplot2::aes(x = PC, y = pct_contribution,
+                                                fill = category)) +
+      ggplot2::geom_col(alpha = 0.85, position = "stack") +
+      ggplot2::scale_fill_manual(values = category_colors, name = "Metric Category") +
+      ggplot2::labs(
+        title = "PC Composition by Metric Category",
+        subtitle = "Proportion of variance explained by each biological domain",
+        x = "Principal Component",
+        y = "Contribution (%)"
+      ) +
+      theme_tcr()
+
+    path <- file.path(summary_dir, "pca_category_composition.pdf")
+    save_plot(path, p_cat_stack, width = 8, height = 6)
+    results$figures$category_composition <- path
+    log_message("  Saved interpretive loading annotation figures")
+  }, error = function(e) log_warning(sprintf("Loading annotation failed: %s", e$message)))
+
+  # ---------------------------------------------------------------------------
+  # 14g-iv. MAJOR CLINICAL DRIVER ANALYSIS
+  # ---------------------------------------------------------------------------
+  # Quantify which clinical variables are the dominant contributors to the
+  # PCA variation using PERMANOVA R2 decomposition and variable importance.
+  tryCatch({
+    driver_results <- list()
+
+    # a) Combined PERMANOVA with all clinical variables
+    if (requireNamespace("vegan", quietly = TRUE)) {
+      # Recompute distance matrix (may not be in scope from earlier tryCatch)
+      dist_mat <- dist(pca_matrix_scaled, method = "euclidean")
+
+      # Build predictor dataframe with all available clinical variables
+      driver_vars <- list(
+        list(col = "outcome", label = "Outcome"),
+        list(col = "tissue", label = "Tissue"),
+        list(col = "etiology_category", label = "Etiology"),
+        list(col = "donor_type", label = "Donor Type"),
+        list(col = "prior_transplant", label = "Prior Transplant"),
+        list(col = "pre_tx_dsa", label = "Pre-Tx DSA"),
+        list(col = "pra_class_i_cat", label = "PRA Class I")
+      )
+
+      # Filter to variables with >=2 groups and sufficient data
+      pred_combined <- data.frame(row.names = seq_len(nrow(pca_df)))
+      valid_driver_labels <- c()
+
+      for (dv in driver_vars) {
+        if (dv$col %in% names(pca_df)) {
+          vals <- pca_df[[dv$col]]
+          valid <- !is.na(vals) & vals != ""
+          n_groups <- length(unique(vals[valid]))
+          if (all(valid) && n_groups >= 2) {
+            pred_combined[[dv$label]] <- vals
+            valid_driver_labels <- c(valid_driver_labels, dv$label)
+          }
+        }
+      }
+
+      if (length(valid_driver_labels) >= 2) {
+        # Run combined PERMANOVA (marginal = Type III-like)
+        formula_str <- paste("dist_mat ~",
+                             paste(paste0("`", valid_driver_labels, "`"),
+                                   collapse = " + "))
+        perm_combined <- vegan::adonis2(as.formula(formula_str),
+                                         data = pred_combined,
+                                         permutations = 999, by = "margin")
+
+        # Extract per-variable R2
+        n_terms <- length(valid_driver_labels)
+        for (i in seq_len(n_terms)) {
+          driver_results[[valid_driver_labels[i]]] <- list(
+            R2 = perm_combined$R2[i],
+            F_stat = perm_combined$F[i],
+            p_value = perm_combined$`Pr(>F)`[i]
+          )
+        }
+
+        # Create driver comparison bar chart
+        driver_df <- purrr::map_dfr(names(driver_results), function(nm) {
+          r <- driver_results[[nm]]
+          tibble::tibble(Variable = nm, R2 = r$R2, F_stat = r$F_stat,
+                         p_value = r$p_value)
+        }) %>%
+          dplyr::mutate(
+            sig_label = dplyr::case_when(
+              p_value < 0.001 ~ "***",
+              p_value < 0.01  ~ "**",
+              p_value < 0.05  ~ "*",
+              TRUE ~ "ns"
+            ),
+            Variable = factor(Variable, levels = Variable[order(R2)])
+          )
+
+        p_driver <- ggplot2::ggplot(driver_df,
+                                    ggplot2::aes(x = R2 * 100, y = Variable)) +
+          ggplot2::geom_col(ggplot2::aes(fill = p_value < 0.05),
+                            alpha = 0.85, width = 0.6) +
+          ggplot2::geom_text(ggplot2::aes(
+            label = sprintf("R\u00B2=%.1f%%, p=%s %s",
+                            R2 * 100,
+                            ifelse(p_value < 0.001, "<0.001",
+                                   sprintf("%.3f", p_value)),
+                            sig_label)
+          ), hjust = -0.05, size = 3.2) +
+          ggplot2::scale_fill_manual(
+            values = c("TRUE" = "#0072B2", "FALSE" = "#999999"),
+            labels = c("TRUE" = "p < 0.05", "FALSE" = "Not sig."),
+            name = "Significance"
+          ) +
+          ggplot2::scale_x_continuous(
+            limits = c(0, max(driver_df$R2 * 100) * 2.5),
+            expand = c(0, 0)
+          ) +
+          ggplot2::labs(
+            title = "Clinical Drivers of Network Topology Variation",
+            subtitle = sprintf("Combined PERMANOVA (marginal R\u00B2) | %s metrics | n = %d",
+                               metric_type, nrow(pca_df)),
+            x = expression("Marginal Variance Explained (R"^2*" %)"),
+            y = "Clinical Variable"
+          ) +
+          theme_tcr()
+
+        path <- file.path(summary_dir, "pca_clinical_driver_permanova.pdf")
+        save_plot(path, p_driver, width = 10,
+                  height = max(4, length(valid_driver_labels) * 1.0))
+        results$figures$clinical_driver_permanova <- path
+        log_message("  Saved clinical driver PERMANOVA analysis")
+      }
+    }
+
+    # b) Variable importance for PC scores using linear models
+    # (more accessible than RF, no extra dependencies)
+    importance_results <- list()
+    pc_cols_vi <- intersect(c("PC1", "PC2"), names(scores))
+
+    for (pc in pc_cols_vi) {
+      vi_df <- data.frame(score = scores[[pc]])
+
+      # Add clinical variables
+      vi_predictors <- c()
+      for (dv in driver_vars) {
+        if (dv$col %in% names(pca_df)) {
+          vals <- pca_df[[dv$col]]
+          if (!all(is.na(vals)) && length(unique(na.omit(vals))) >= 2) {
+            vi_df[[dv$label]] <- vals
+            vi_predictors <- c(vi_predictors, dv$label)
+          }
+        }
+      }
+
+      # Add age if available
+      if ("age" %in% names(pca_df) && !all(is.na(pca_df$age))) {
+        vi_df[["Age"]] <- pca_df$age
+        vi_predictors <- c(vi_predictors, "Age")
+      }
+
+      if (length(vi_predictors) >= 2) {
+        # Individual R2 for each predictor
+        for (pred in vi_predictors) {
+          valid <- !is.na(vi_df[[pred]]) & vi_df[[pred]] != ""
+          if (sum(valid) < 10) next
+          tryCatch({
+            fml <- as.formula(sprintf("score ~ `%s`", pred))
+            fit <- lm(fml, data = vi_df[valid, ])
+            r2 <- summary(fit)$r.squared
+            f_stat <- summary(fit)$fstatistic
+            p_val <- if (!is.null(f_stat)) {
+              pf(f_stat[1], f_stat[2], f_stat[3], lower.tail = FALSE)
+            } else NA
+
+            importance_results[[length(importance_results) + 1]] <- data.frame(
+              PC = pc,
+              Variable = pred,
+              R2 = r2,
+              p_value = p_val,
+              stringsAsFactors = FALSE
+            )
+          }, error = function(e) NULL)
+        }
+      }
+    }
+
+    if (length(importance_results) > 0) {
+      vi_summary <- dplyr::bind_rows(importance_results) %>%
+        dplyr::mutate(
+          sig_label = dplyr::case_when(
+            p_value < 0.001 ~ "***",
+            p_value < 0.01  ~ "**",
+            p_value < 0.05  ~ "*",
+            TRUE ~ "ns"
+          )
+        )
+
+      # Variable importance plot
+      vi_wide <- vi_summary %>%
+        dplyr::select(PC, Variable, R2) %>%
+        tidyr::pivot_wider(names_from = PC, values_from = R2, values_fill = 0) %>%
+        dplyr::mutate(total = PC1 + PC2) %>%
+        dplyr::arrange(dplyr::desc(total))
+
+      vi_long <- vi_summary %>%
+        dplyr::mutate(Variable = factor(Variable, levels = vi_wide$Variable))
+
+      p_vi <- ggplot2::ggplot(vi_long,
+                              ggplot2::aes(x = R2 * 100, y = Variable,
+                                           fill = PC)) +
+        ggplot2::geom_col(position = "dodge", alpha = 0.85, width = 0.7) +
+        ggplot2::geom_text(ggplot2::aes(
+          label = sprintf("%.1f%% %s", R2 * 100, sig_label)
+        ), position = ggplot2::position_dodge(width = 0.7),
+        hjust = -0.1, size = 2.8) +
+        ggplot2::scale_fill_manual(
+          values = c("PC1" = "#0072B2", "PC2" = "#D55E00"),
+          name = "Principal Component"
+        ) +
+        ggplot2::scale_x_continuous(
+          limits = c(0, max(vi_long$R2 * 100) * 2),
+          expand = c(0, 0)
+        ) +
+        ggplot2::labs(
+          title = "Clinical Variable Importance for PC Scores",
+          subtitle = sprintf("Individual linear model R\u00B2 | %s metrics | n = %d",
+                             metric_type, nrow(scores)),
+          x = expression("Variance Explained (R"^2*" %)"),
+          y = "Clinical Variable"
+        ) +
+        theme_tcr() +
+        ggplot2::theme(legend.position = "bottom")
+
+      path <- file.path(summary_dir, "pca_clinical_driver_importance.pdf")
+      save_plot(path, p_vi, width = 10,
+                height = max(5, length(unique(vi_long$Variable)) * 0.8))
+      results$figures$clinical_driver_importance <- path
+
+      # Save consolidated driver summary CSV
+      driver_csv <- vi_summary
+      if (length(driver_results) > 0) {
+        perm_summary <- purrr::map_dfr(names(driver_results), function(nm) {
+          r <- driver_results[[nm]]
+          tibble::tibble(Variable = nm, PERMANOVA_R2 = r$R2,
+                         PERMANOVA_p = r$p_value)
+        })
+        driver_csv <- driver_csv %>%
+          dplyr::left_join(perm_summary, by = "Variable")
+      }
+      write.csv(driver_csv,
+                file.path(summary_dir, "pca_clinical_drivers.csv"),
+                row.names = FALSE)
+      log_message("  Saved clinical driver importance analysis")
+    }
+  }, error = function(e) log_warning(sprintf("Clinical driver analysis failed: %s", e$message)))
+
+  # ---------------------------------------------------------------------------
   # 14h. COMPREHENSIVE PCA SUMMARY DASHBOARD — Multi-panel overview
   # ---------------------------------------------------------------------------
   # Combines scree, biplot, PERMANOVA, and loading heatmap into a single
@@ -8461,6 +9831,136 @@ generate_network_clinical_pca <- function(unified_df, cfg, output_dir = NULL,
       log_message("  Saved PCA summary dashboard (4-panel)")
     }
   }, error = function(e) log_warning(sprintf("PCA summary dashboard failed: %s", e$message)))
+
+  # ---------------------------------------------------------------------------
+  # 14i. CLINICAL-BIOLOGY COMPOSITE DASHBOARD
+  # ---------------------------------------------------------------------------
+  # Multi-panel figure demonstrating that PCA variation is driven by biology.
+  tryCatch({
+    if (requireNamespace("patchwork", quietly = TRUE) &&
+        "etiology_category" %in% names(pca_df)) {
+
+      # Panel A: Biplot by outcome (reuse approach)
+      pA_bio <- ggplot2::ggplot(scores,
+                                ggplot2::aes(x = PC1, y = PC2, color = outcome)) +
+        ggplot2::geom_point(size = 2, alpha = 0.7) +
+        ggplot2::stat_ellipse(level = 0.68, linewidth = 0.8, linetype = "dashed") +
+        ggplot2::scale_color_manual(values = outcome_colors, name = "Outcome") +
+        ggplot2::labs(title = "A. Clinical Outcome",
+                      x = sprintf("PC1 (%.1f%%)", var_explained[1]),
+                      y = sprintf("PC2 (%.1f%%)", var_explained[2])) +
+        theme_tcr() +
+        ggplot2::theme(legend.position = "bottom",
+                       plot.title = ggplot2::element_text(size = 12, face = "bold"),
+                       aspect.ratio = 1) +
+        ggplot2::coord_fixed()
+
+      # Panel B: Biplot by etiology
+      etiology_colors <- tryCatch(get_colors("etiology", cfg),
+                                  error = function(e) NULL)
+      scores_etiology <- scores
+      if (!"etiology_category" %in% names(scores_etiology)) {
+        scores_etiology$etiology_category <- pca_df$etiology_category
+      }
+      scores_etiology <- scores_etiology %>%
+        dplyr::filter(!is.na(etiology_category))
+
+      pB_bio <- ggplot2::ggplot(scores_etiology,
+                                ggplot2::aes(x = PC1, y = PC2,
+                                             color = etiology_category)) +
+        ggplot2::geom_point(size = 2, alpha = 0.7) +
+        ggplot2::labs(title = "B. Etiology of Renal Disease",
+                      x = sprintf("PC1 (%.1f%%)", var_explained[1]),
+                      y = sprintf("PC2 (%.1f%%)", var_explained[2]),
+                      color = "Etiology") +
+        theme_tcr() +
+        ggplot2::theme(legend.position = "bottom",
+                       plot.title = ggplot2::element_text(size = 12, face = "bold"),
+                       aspect.ratio = 1) +
+        ggplot2::coord_fixed()
+
+      if (!is.null(etiology_colors)) {
+        pB_bio <- pB_bio + ggplot2::scale_color_manual(values = etiology_colors)
+      }
+
+      # Add ellipses for etiology groups with n >= 5
+      et_ell <- scores_etiology %>%
+        dplyr::count(etiology_category) %>%
+        dplyr::filter(n >= 5) %>%
+        dplyr::pull(etiology_category)
+      if (length(et_ell) >= 2) {
+        pB_bio <- pB_bio +
+          ggplot2::stat_ellipse(
+            data = scores_etiology %>%
+              dplyr::filter(etiology_category %in% et_ell),
+            ggplot2::aes(x = PC1, y = PC2, color = etiology_category),
+            level = 0.68, linewidth = 0.8, linetype = "dashed"
+          )
+      }
+
+      # Panel C: Category-colored loadings (PC1)
+      if (exists("load_pc1") && "category" %in% names(load_pc1)) {
+        pC_bio <- ggplot2::ggplot(load_pc1 %>% head(10),
+                                  ggplot2::aes(x = metric_clean, y = PC1,
+                                               fill = category)) +
+          ggplot2::geom_col(alpha = 0.85) +
+          ggplot2::coord_flip() +
+          ggplot2::scale_fill_manual(values = category_colors,
+                                     name = "Category") +
+          ggplot2::labs(title = "C. PC1 Loadings", x = NULL, y = "Loading") +
+          theme_tcr() +
+          ggplot2::theme(legend.position = "bottom",
+                         legend.text = ggplot2::element_text(size = 7),
+                         plot.title = ggplot2::element_text(size = 12, face = "bold"))
+      } else {
+        pC_bio <- ggplot2::ggplot() + ggplot2::theme_void()
+      }
+
+      # Panel D: PERMANOVA clinical drivers (if available)
+      if (exists("driver_df") && nrow(driver_df) > 0) {
+        pD_bio <- ggplot2::ggplot(driver_df,
+                                  ggplot2::aes(x = R2 * 100, y = Variable)) +
+          ggplot2::geom_col(ggplot2::aes(fill = p_value < 0.05),
+                            alpha = 0.85, width = 0.6) +
+          ggplot2::geom_text(ggplot2::aes(label = sprintf("%.1f%% %s",
+                                                          R2 * 100, sig_label)),
+                             hjust = -0.1, size = 3) +
+          ggplot2::scale_fill_manual(
+            values = c("TRUE" = "#0072B2", "FALSE" = "#999999"),
+            guide = "none"
+          ) +
+          ggplot2::scale_x_continuous(
+            limits = c(0, max(driver_df$R2 * 100) * 2.5),
+            expand = c(0, 0)
+          ) +
+          ggplot2::labs(title = "D. Clinical Drivers (PERMANOVA)",
+                        x = expression("R"^2*" (%)"),
+                        y = NULL) +
+          theme_tcr() +
+          ggplot2::theme(
+            plot.title = ggplot2::element_text(size = 12, face = "bold"))
+      } else {
+        pD_bio <- ggplot2::ggplot() + ggplot2::theme_void()
+      }
+
+      p_bio_dashboard <- (pA_bio | pB_bio) / (pC_bio | pD_bio) +
+        patchwork::plot_annotation(
+          title = "Network Topology Variation Reflects Clinical Biology",
+          subtitle = sprintf("%s metrics | n = %d samples | PCA on size-corrected network metrics",
+                             metric_type, nrow(scores)),
+          theme = ggplot2::theme(
+            plot.title = ggplot2::element_text(size = 16, face = "bold", hjust = 0.5),
+            plot.subtitle = ggplot2::element_text(size = 11, hjust = 0.5,
+                                                  color = "grey40")
+          )
+        )
+
+      path <- file.path(summary_dir, "pca_clinical_biology_dashboard.pdf")
+      save_plot(path, p_bio_dashboard, width = 16, height = 14)
+      results$figures$clinical_biology_dashboard <- path
+      log_message("  Saved clinical-biology composite dashboard")
+    }
+  }, error = function(e) log_warning(sprintf("Clinical-biology dashboard failed: %s", e$message)))
 
   # ---------------------------------------------------------------------------
   # 15. BASELINE PBMC-ONLY PCA (separate PCA on timepoint-0 PBMC samples)
@@ -8697,8 +10197,120 @@ generate_network_clinical_pca <- function(unified_df, cfg, output_dir = NULL,
         save_plot(path, p_bl_loadings, width = 10, height = 6)
         results$figures$baseline_loadings <- path
 
+        # 15f. Baseline biplots colored by clinical variables
+        bl_clinical_vars <- list(
+          list(col = "etiology_category", label = "Etiology", color_key = "etiology",
+               type = "categorical"),
+          list(col = "donor_type", label = "Donor Type", color_key = "donor_type",
+               type = "categorical"),
+          list(col = "prior_transplant", label = "Prior Transplant",
+               color_key = "prior_transplant", type = "categorical"),
+          list(col = "pre_tx_dsa", label = "Pre-Tx DSA", color_key = "pre_tx_dsa",
+               type = "categorical"),
+          list(col = "age", label = "Age", type = "continuous")
+        )
+
+        for (bcv in bl_clinical_vars) {
+          if (!bcv$col %in% names(baseline_df)) next
+          bl_scores[[bcv$col]] <- baseline_df[[bcv$col]]
+          valid_bl <- !is.na(bl_scores[[bcv$col]])
+          if (sum(valid_bl) < 5) next
+
+          bl_valid <- bl_scores[valid_bl, ]
+
+          if (bcv$type == "categorical") {
+            n_grp <- length(unique(bl_valid[[bcv$col]]))
+            if (n_grp < 2) next
+            bl_colors <- tryCatch(get_colors(bcv$color_key, cfg),
+                                  error = function(e) NULL)
+
+            p_bl_clin <- ggplot2::ggplot(bl_valid,
+                                         ggplot2::aes(x = PC1, y = PC2,
+                                                      color = .data[[bcv$col]])) +
+              ggplot2::geom_point(size = 3.5, alpha = 0.8) +
+              ggplot2::geom_segment(
+                data = bl_loadings,
+                ggplot2::aes(x = 0, y = 0, xend = PC1_scaled, yend = PC2_scaled),
+                arrow = ggplot2::arrow(length = ggplot2::unit(0.2, "cm"),
+                                       type = "closed"),
+                color = "gray30", linewidth = 0.7, alpha = 0.7, inherit.aes = FALSE
+              ) +
+              ggplot2::geom_text(
+                data = bl_loadings,
+                ggplot2::aes(x = PC1_scaled * 1.12, y = PC2_scaled * 1.12,
+                             label = metric_clean),
+                size = 2.8, color = "gray20", fontface = "bold", inherit.aes = FALSE
+              ) +
+              ggplot2::labs(
+                title = sprintf("Baseline PBMC: %s", bcv$label),
+                subtitle = sprintf("Pre-transplant PCA | n = %d", nrow(bl_valid)),
+                x = sprintf("PC1 (%.1f%%)", bl_var[1]),
+                y = sprintf("PC2 (%.1f%%)", bl_var[2]),
+                color = bcv$label
+              ) +
+              theme_tcr() +
+              ggplot2::theme(legend.position = "right", aspect.ratio = 1) +
+              ggplot2::coord_fixed()
+
+            if (!is.null(bl_colors)) {
+              p_bl_clin <- p_bl_clin +
+                ggplot2::scale_color_manual(values = bl_colors)
+            }
+
+            # Add ellipses for groups with n >= 5
+            ell_grp <- bl_valid %>%
+              dplyr::count(.data[[bcv$col]]) %>%
+              dplyr::filter(n >= 5) %>%
+              dplyr::pull(.data[[bcv$col]])
+            if (length(ell_grp) >= 2) {
+              ell_bl <- bl_valid %>%
+                dplyr::filter(.data[[bcv$col]] %in% ell_grp)
+              p_bl_clin <- p_bl_clin +
+                ggplot2::stat_ellipse(
+                  data = ell_bl,
+                  ggplot2::aes(x = PC1, y = PC2, color = .data[[bcv$col]]),
+                  level = 0.68, linewidth = 0.8, linetype = "dashed"
+                )
+            }
+          } else {
+            p_bl_clin <- ggplot2::ggplot(bl_valid,
+                                         ggplot2::aes(x = PC1, y = PC2,
+                                                      color = .data[[bcv$col]])) +
+              ggplot2::geom_point(size = 3.5, alpha = 0.8) +
+              ggplot2::geom_segment(
+                data = bl_loadings,
+                ggplot2::aes(x = 0, y = 0, xend = PC1_scaled, yend = PC2_scaled),
+                arrow = ggplot2::arrow(length = ggplot2::unit(0.2, "cm"),
+                                       type = "closed"),
+                color = "gray30", linewidth = 0.7, alpha = 0.7, inherit.aes = FALSE
+              ) +
+              ggplot2::geom_text(
+                data = bl_loadings,
+                ggplot2::aes(x = PC1_scaled * 1.12, y = PC2_scaled * 1.12,
+                             label = metric_clean),
+                size = 2.8, color = "gray20", fontface = "bold", inherit.aes = FALSE
+              ) +
+              ggplot2::scale_color_viridis_c(option = "D", name = bcv$label) +
+              ggplot2::labs(
+                title = sprintf("Baseline PBMC: %s", bcv$label),
+                subtitle = sprintf("Pre-transplant PCA | n = %d", nrow(bl_valid)),
+                x = sprintf("PC1 (%.1f%%)", bl_var[1]),
+                y = sprintf("PC2 (%.1f%%)", bl_var[2])
+              ) +
+              theme_tcr() +
+              ggplot2::theme(legend.position = "right", aspect.ratio = 1) +
+              ggplot2::coord_fixed()
+          }
+
+          path <- file.path(baseline_dir, sprintf("baseline_pbmc_pca_%s.pdf", bcv$col))
+          save_plot(path, p_bl_clin, width = 10, height = 8)
+          results$figures[[paste0("baseline_", bcv$col)]] <- path
+        }
+
         # Save baseline PCA results
-        write.csv(bl_scores %>% dplyr::select(-dplyr::any_of("induction")),
+        write.csv(bl_scores %>% dplyr::select(-dplyr::any_of(c("induction",
+                    "etiology_category", "donor_type", "prior_transplant",
+                    "pre_tx_dsa", "age"))),
                   file.path(baseline_dir, "baseline_pbmc_pca_scores.csv"),
                   row.names = FALSE)
 
