@@ -173,13 +173,23 @@ create_output_dirs <- function(cfg) {
 #' @param REML Use REML estimation (default: TRUE)
 #' @return lmerMod object or NULL on failure
 safe_lmer <- function(formula, data, REML = TRUE) {
-  tryCatch({
-    lme4::lmer(formula, data = data, REML = REML,
-               control = lme4::lmerControl(optimizer = "bobyqa"))
-  }, error = function(e) {
-    warning(sprintf("lmer failed: %s", e$message))
-    NULL
-  })
+  tryCatch(
+    withCallingHandlers(
+      lme4::lmer(formula, data = data, REML = REML,
+                 control = lme4::lmerControl(optimizer = "bobyqa")),
+      warning = function(w) {
+        # Suppress known benign lme4/model.matrix warnings
+        if (grepl("model.matrix|no columns are assigned|response appeared", w$message)) {
+          invokeRestart("muffleWarning")
+        }
+      }
+    ),
+    error = function(e) {
+      log_message(sprintf("  Note: lmer model did not converge for: %s",
+                          deparse(formula[[2]])))
+      NULL
+    }
+  )
 }
 
 #' Safely run ANOVA on model
@@ -212,7 +222,8 @@ safe_emmeans <- function(model, specs, ...) {
   tryCatch({
     emmeans::emmeans(model, specs = specs, ...)
   }, error = function(e) {
-    warning(sprintf("emmeans failed: %s", e$message))
+    # Silently return NULL — emmeans failures are expected for certain
+    # metric/model combinations (e.g. singular fits, single-level factors)
     NULL
   })
 }

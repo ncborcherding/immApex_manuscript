@@ -1425,7 +1425,8 @@ generate_drtc_figures_single <- function(plot_df, stat_results, output_dir) {
 
         # CD4/CD8 ratio
         ratio_df <- plot_df %>%
-          dplyr::filter(!is.na(.data[[cd4_frac]]), !is.na(.data[[cd8_frac]]), .data[[cd8_frac]] > 0) %>%
+          dplyr::filter(!is.na(.data[[cd4_frac]]), !is.na(.data[[cd8_frac]]),
+                        .data[[cd8_frac]] > 0, .data[[cd4_frac]] > 0) %>%
           dplyr::mutate(cd4_cd8_ratio = .data[[cd4_frac]] / .data[[cd8_frac]])
 
         if (nrow(ratio_df) > 20) {
@@ -4856,12 +4857,15 @@ generate_clinical_parameter_figures <- function(plot_df, output_dir, cfg) {
          color_key = "pra", min_groups = 2)
   )
 
-  # Key metrics to visualize (subset for readability)
-  key_metrics <- c("density", "modularity", "mean_degree", "giant_comp_frac",
-                   "global_clust_coef", "degree_entropy", "n_communities",
-                   "CD8_DRTC_fraction", "CD4_DRTC_fraction",
-                   "density_resid", "modularity_resid", "mean_degree_resid")
-  available_metrics <- intersect(key_metrics, names(plot_df))
+  # Use ALL available residual-corrected metrics plus DRTC fractions
+  resid_cols <- grep("_resid$", names(plot_df), value = TRUE)
+  drtc_cols <- intersect(c("CD8_DRTC_fraction", "CD4_DRTC_fraction",
+                           "CD8_DRTC_connectivity", "CD4_DRTC_connectivity",
+                           "mix_drtc_drtc", "mix_drtc_nond", "DRTC_assortativity"),
+                         names(plot_df))
+  available_metrics <- c(resid_cols, drtc_cols)
+  available_metrics <- available_metrics[sapply(available_metrics, function(m)
+    sum(!is.na(plot_df[[m]])) >= 10)]
 
   if (length(available_metrics) == 0) {
     log_message("  No network metrics available for clinical parameter analysis")
@@ -4973,9 +4977,7 @@ generate_clinical_parameter_figures <- function(plot_df, output_dir, cfg) {
     # =========================================================================
     # Summary heatmap for this clinical variable (like induction heatmap)
     # =========================================================================
-    summary_metrics <- c("density", "modularity", "mean_degree", "giant_comp_frac",
-                         "global_clust_coef", "CD8_DRTC_fraction", "CD4_DRTC_fraction")
-    avail_summary <- intersect(summary_metrics, names(var_df))
+    avail_summary <- available_metrics[available_metrics %in% names(var_df)]
 
     if (length(avail_summary) >= 3 && n_groups >= 2) {
       tryCatch({
@@ -5164,6 +5166,159 @@ generate_clinical_parameter_figures <- function(plot_df, output_dir, cfg) {
       figures[[paste0("age_", metric)]] <- path
     }
   }
+
+  # ===========================================================================
+  # OVERALL SUMMARY: Cross-clinical-variable significance heatmap
+  # ===========================================================================
+  # Single figure summarizing which clinical variables significantly associate
+  # with which network metrics (KW/Wilcoxon p-values across all combinations).
+  tryCatch({
+    summary_records <- list()
+
+    for (cvar in clinical_vars) {
+      if (!cvar$col %in% names(plot_df)) next
+      var_df <- plot_df %>%
+        dplyr::filter(!is.na(.data[[cvar$col]]), .data[[cvar$col]] != "")
+      n_groups <- length(unique(var_df[[cvar$col]]))
+      if (nrow(var_df) < 10 || n_groups < 2) next
+
+      for (metric in available_metrics) {
+        metric_vals <- var_df[[metric]]
+        if (all(is.na(metric_vals)) || sum(!is.na(metric_vals)) < 10) next
+
+        p_val <- tryCatch({
+          if (n_groups == 2) {
+            grps <- unique(var_df[[cvar$col]])
+            x <- metric_vals[var_df[[cvar$col]] == grps[1]]
+            y <- metric_vals[var_df[[cvar$col]] == grps[2]]
+            wilcox.test(x, y)$p.value
+          } else {
+            kruskal.test(metric_vals ~ factor(var_df[[cvar$col]]))$p.value
+          }
+        }, error = function(e) NA_real_)
+
+        # Effect size: eta-squared approximation from KW H-statistic
+        eta2 <- tryCatch({
+          kw <- kruskal.test(metric_vals ~ factor(var_df[[cvar$col]]))
+          (kw$statistic - n_groups + 1) / (sum(!is.na(metric_vals)) - n_groups)
+        }, error = function(e) NA_real_)
+
+        summary_records[[length(summary_records) + 1]] <- data.frame(
+          clinical_var = cvar$label,
+          metric = metric,
+          p_value = p_val,
+          eta2 = max(0, eta2, na.rm = TRUE),
+          stringsAsFactors = FALSE
+        )
+      }
+    }
+
+    # Add age (continuous) correlations
+    if ("age" %in% names(plot_df)) {
+      age_df <- plot_df %>% dplyr::filter(!is.na(age))
+      for (metric in available_metrics) {
+        if (sum(!is.na(age_df[[metric]])) < 10) next
+        cor_res <- tryCatch(
+          cor.test(age_df$age, age_df[[metric]], method = "spearman"),
+          error = function(e) NULL
+        )
+        if (!is.null(cor_res)) {
+          summary_records[[length(summary_records) + 1]] <- data.frame(
+            clinical_var = "Age",
+            metric = metric,
+            p_value = cor_res$p.value,
+            eta2 = abs(cor_res$estimate)^2,
+            stringsAsFactors = FALSE
+          )
+        }
+      }
+    }
+
+    if (length(summary_records) > 0) {
+      summary_df <- dplyr::bind_rows(summary_records) %>%
+        dplyr::mutate(
+          p_adj = p.adjust(p_value, method = "BH"),
+          neg_log10_p = -log10(pmax(p_adj, 1e-20)),
+          metric_clean = gsub("_resid$", "", metric),
+          metric_clean = gsub("_", " ", tools::toTitleCase(metric_clean)),
+          sig_star = dplyr::case_when(
+            p_adj < 0.001 ~ "***",
+            p_adj < 0.01  ~ "**",
+            p_adj < 0.05  ~ "*",
+            TRUE ~ ""
+          )
+        )
+
+      # Significance heatmap: -log10(BH-adjusted p) with stars
+      p_summary <- ggplot2::ggplot(summary_df,
+                                   ggplot2::aes(x = metric_clean,
+                                                y = clinical_var,
+                                                fill = neg_log10_p)) +
+        ggplot2::geom_tile(color = "white", linewidth = 0.5) +
+        ggplot2::geom_text(ggplot2::aes(label = sig_star),
+                           size = 4, color = "black", vjust = 0.8) +
+        ggplot2::scale_fill_viridis_c(
+          option = "D", name = expression("-log"[10]*"(p"[adj]*")"),
+          limits = c(0, NA)
+        ) +
+        ggplot2::labs(
+          title = "Clinical Variable Associations with Network Metrics",
+          subtitle = sprintf("BH-adjusted p-values | KW/Wilcoxon/Spearman | %d metrics",
+                             length(available_metrics)),
+          x = "Network Metric", y = "Clinical Variable"
+        ) +
+        theme_tcr() +
+        ggplot2::theme(
+          axis.text.x = ggplot2::element_text(angle = 45, hjust = 1, size = 7),
+          axis.text.y = ggplot2::element_text(size = 9)
+        )
+
+      path <- file.path(output_dir, "clinical_params_summary_heatmap.pdf")
+      save_plot(path, p_summary,
+                width = max(10, length(available_metrics) * 0.7),
+                height = max(5, length(unique(summary_df$clinical_var)) * 0.8))
+      figures$summary_heatmap <- path
+
+      # Effect-size heatmap (eta-squared or rho-squared)
+      p_effect <- ggplot2::ggplot(summary_df,
+                                  ggplot2::aes(x = metric_clean,
+                                               y = clinical_var,
+                                               fill = eta2)) +
+        ggplot2::geom_tile(color = "white", linewidth = 0.5) +
+        ggplot2::geom_text(ggplot2::aes(label = sig_star),
+                           size = 4, color = "black", vjust = 0.8) +
+        ggplot2::scale_fill_viridis_c(
+          option = "C", name = expression(eta^2 * " / " * rho^2),
+          limits = c(0, NA)
+        ) +
+        ggplot2::labs(
+          title = "Effect Sizes: Clinical Variables vs Network Metrics",
+          subtitle = sprintf("eta-squared (categorical) / rho-squared (age) | %d metrics",
+                             length(available_metrics)),
+          x = "Network Metric", y = "Clinical Variable"
+        ) +
+        theme_tcr() +
+        ggplot2::theme(
+          axis.text.x = ggplot2::element_text(angle = 45, hjust = 1, size = 7),
+          axis.text.y = ggplot2::element_text(size = 9)
+        )
+
+      path <- file.path(output_dir, "clinical_params_effect_size_heatmap.pdf")
+      save_plot(path, p_effect,
+                width = max(10, length(available_metrics) * 0.7),
+                height = max(5, length(unique(summary_df$clinical_var)) * 0.8))
+      figures$effect_size_heatmap <- path
+
+      # Save CSV summary
+      write.csv(summary_df %>% dplyr::select(clinical_var, metric, p_value,
+                                              p_adj, eta2, sig_star),
+                file.path(output_dir, "clinical_params_summary.csv"),
+                row.names = FALSE)
+      figures$summary_csv <- file.path(output_dir, "clinical_params_summary.csv")
+
+      log_message("  Saved clinical parameter summary heatmaps and CSV")
+    }
+  }, error = function(e) log_warning(sprintf("Summary heatmap failed: %s", e$message)))
 
   log_message(sprintf("  Generated %d clinical parameter figures", length(figures)))
 
@@ -8786,17 +8941,22 @@ generate_network_clinical_pca <- function(unified_df, cfg, output_dir = NULL,
         theme_tcr() +
         ggplot2::theme(legend.position = "none", aspect.ratio = 1)
 
-      # Add BH-corrected pairwise comparisons (applied globally; facets
-      # inherit them automatically via ggsignif)
+      # Add BH-corrected pairwise comparisons PER PC facet
       if (requireNamespace("ggsignif", quietly = TRUE)) {
-        tryCatch({
-          signif_layers <- add_bh_corrected_comparisons(
-            tiss_data, "score", "outcome"
-          )
-          if (!is.null(signif_layers)) {
-            for (layer in signif_layers) p_violin <- p_violin + layer
-          }
-        }, error = function(e) NULL)
+        for (pc_facet in levels(tiss_data$PC)) {
+          pc_subset <- tiss_data %>% dplyr::filter(PC == pc_facet)
+          tryCatch({
+            signif_layers <- add_bh_corrected_comparisons(
+              pc_subset, "score", "outcome"
+            )
+            if (!is.null(signif_layers)) {
+              for (layer in signif_layers) {
+                layer$data <- pc_subset
+                p_violin <- p_violin + layer
+              }
+            }
+          }, error = function(e) NULL)
+        }
       }
 
       path <- file.path(summary_dir,
@@ -8885,14 +9045,20 @@ generate_network_clinical_pca <- function(unified_df, cfg, output_dir = NULL,
         ggplot2::theme(legend.position = "none", aspect.ratio = 1)
 
       if (requireNamespace("ggsignif", quietly = TRUE)) {
-        tryCatch({
-          signif_layers <- add_bh_corrected_comparisons(
-            tissue_long, "score", "tissue"
-          )
-          if (!is.null(signif_layers)) {
-            for (layer in signif_layers) p_tissue_violin <- p_tissue_violin + layer
-          }
-        }, error = function(e) NULL)
+        for (pc_facet in levels(tissue_long$PC)) {
+          pc_subset <- tissue_long %>% dplyr::filter(PC == pc_facet)
+          tryCatch({
+            signif_layers <- add_bh_corrected_comparisons(
+              pc_subset, "score", "tissue"
+            )
+            if (!is.null(signif_layers)) {
+              for (layer in signif_layers) {
+                layer$data <- pc_subset
+                p_tissue_violin <- p_tissue_violin + layer
+              }
+            }
+          }, error = function(e) NULL)
+        }
       }
 
       path <- file.path(summary_dir, "pca_pc_violins_by_tissue.pdf")
@@ -8998,14 +9164,20 @@ generate_network_clinical_pca <- function(unified_df, cfg, output_dir = NULL,
           ggplot2::theme(legend.position = "none", aspect.ratio = 1)
 
         if (requireNamespace("ggsignif", quietly = TRUE)) {
-          tryCatch({
-            signif_layers <- add_bh_corrected_comparisons(
-              ind_long, "score", "induction_label"
-            )
-            if (!is.null(signif_layers)) {
-              for (layer in signif_layers) p_ind_violin <- p_ind_violin + layer
-            }
-          }, error = function(e) NULL)
+          for (pc_facet in levels(ind_long$PC)) {
+            pc_subset <- ind_long %>% dplyr::filter(PC == pc_facet)
+            tryCatch({
+              signif_layers <- add_bh_corrected_comparisons(
+                pc_subset, "score", "induction_label"
+              )
+              if (!is.null(signif_layers)) {
+                for (layer in signif_layers) {
+                  layer$data <- pc_subset
+                  p_ind_violin <- p_ind_violin + layer
+                }
+              }
+            }, error = function(e) NULL)
+          }
         }
 
         path <- file.path(summary_dir, "pca_pc_violins_by_induction.pdf")
@@ -9603,7 +9775,8 @@ generate_network_clinical_pca <- function(unified_df, cfg, output_dir = NULL,
     # b) Variable importance for PC scores using linear models
     # (more accessible than RF, no extra dependencies)
     importance_results <- list()
-    pc_cols_vi <- intersect(c("PC1", "PC2"), names(scores))
+    pc_cols_vi <- intersect(paste0("PC", 1:min(5, ncol(pca_result$rotation))),
+                            names(scores))
 
     for (pc in pc_cols_vi) {
       vi_df <- data.frame(score = scores[[pc]])
@@ -9666,12 +9839,16 @@ generate_network_clinical_pca <- function(unified_df, cfg, output_dir = NULL,
       # Variable importance plot
       vi_wide <- vi_summary %>%
         dplyr::select(PC, Variable, R2) %>%
-        tidyr::pivot_wider(names_from = PC, values_from = R2, values_fill = 0) %>%
-        dplyr::mutate(total = PC1 + PC2) %>%
-        dplyr::arrange(dplyr::desc(total))
+        tidyr::pivot_wider(names_from = PC, values_from = R2, values_fill = 0)
+      pc_num_cols <- grep("^PC[0-9]+$", names(vi_wide), value = TRUE)
+      vi_wide$total <- rowSums(vi_wide[, pc_num_cols, drop = FALSE])
+      vi_wide <- vi_wide %>% dplyr::arrange(dplyr::desc(total))
 
       vi_long <- vi_summary %>%
         dplyr::mutate(Variable = factor(Variable, levels = vi_wide$Variable))
+
+      pc_colors <- c("PC1" = "#0072B2", "PC2" = "#D55E00", "PC3" = "#009E73",
+                     "PC4" = "#CC79A7", "PC5" = "#E69F00")
 
       p_vi <- ggplot2::ggplot(vi_long,
                               ggplot2::aes(x = R2 * 100, y = Variable,
@@ -9682,7 +9859,7 @@ generate_network_clinical_pca <- function(unified_df, cfg, output_dir = NULL,
         ), position = ggplot2::position_dodge(width = 0.7),
         hjust = -0.1, size = 2.8) +
         ggplot2::scale_fill_manual(
-          values = c("PC1" = "#0072B2", "PC2" = "#D55E00"),
+          values = pc_colors[pc_cols_vi],
           name = "Principal Component"
         ) +
         ggplot2::scale_x_continuous(
@@ -9721,6 +9898,294 @@ generate_network_clinical_pca <- function(unified_df, cfg, output_dir = NULL,
       log_message("  Saved clinical driver importance analysis")
     }
   }, error = function(e) log_warning(sprintf("Clinical driver analysis failed: %s", e$message)))
+
+  # ---------------------------------------------------------------------------
+  # 14g-v. PER-PC PERMANOVA AND GRANULAR DRIVER DECOMPOSITION
+  # ---------------------------------------------------------------------------
+  # Tests which clinical variables drive variation along each individual PC,
+  # using per-PC univariate distance PERMANOVA + KW tests + effect sizes.
+  # This provides the granularity to say "Tissue drives PC1 but not PC2;
+  # Etiology drives PC3" etc.
+  tryCatch({
+    if (requireNamespace("vegan", quietly = TRUE)) {
+      n_pcs_decomp <- min(5, ncol(pca_result$rotation))
+      pc_decomp_vars <- list(
+        list(col = "outcome", label = "Outcome", type = "categorical"),
+        list(col = "tissue", label = "Tissue", type = "categorical"),
+        list(col = "etiology_category", label = "Etiology", type = "categorical"),
+        list(col = "donor_type", label = "Donor Type", type = "categorical"),
+        list(col = "prior_transplant", label = "Prior Transplant", type = "categorical"),
+        list(col = "pre_tx_dsa", label = "Pre-Tx DSA", type = "categorical"),
+        list(col = "pra_class_i_cat", label = "PRA Class I", type = "categorical"),
+        list(col = "age", label = "Age", type = "continuous"),
+        list(col = "induction", label = "Induction", type = "categorical")
+      )
+
+      decomp_records <- list()
+
+      for (pc_i in seq_len(n_pcs_decomp)) {
+        pc_name <- paste0("PC", pc_i)
+        if (!pc_name %in% names(scores)) next
+        pc_scores <- scores[[pc_name]]
+
+        for (dv in pc_decomp_vars) {
+          if (!dv$col %in% names(pca_df)) next
+          vals <- pca_df[[dv$col]]
+          valid <- !is.na(vals) & !is.na(pc_scores) & vals != ""
+          if (sum(valid) < 10) next
+          n_groups <- length(unique(vals[valid]))
+          if (dv$type == "categorical" && n_groups < 2) next
+
+          # Per-PC PERMANOVA (Euclidean distance on 1D PC scores)
+          perm_r2 <- NA_real_; perm_p <- NA_real_
+          tryCatch({
+            pc_dist <- dist(matrix(pc_scores[valid], ncol = 1))
+            pred_df <- data.frame(var = vals[valid])
+            if (dv$type == "continuous") {
+              perm_res <- vegan::adonis2(pc_dist ~ var, data = pred_df,
+                                          permutations = 999)
+            } else {
+              perm_res <- vegan::adonis2(pc_dist ~ var, data = pred_df,
+                                          permutations = 999)
+            }
+            perm_r2 <- perm_res$R2[1]
+            perm_p <- perm_res$`Pr(>F)`[1]
+          }, error = function(e) NULL)
+
+          # KW test (categorical) or Spearman (continuous)
+          stat_p <- NA_real_; effect_size <- NA_real_; test_used <- "none"
+          tryCatch({
+            if (dv$type == "categorical") {
+              kw <- kruskal.test(pc_scores[valid] ~ factor(vals[valid]))
+              stat_p <- kw$p.value
+              # Epsilon-squared effect size
+              n <- sum(valid)
+              effect_size <- (kw$statistic - n_groups + 1) / (n - n_groups)
+              effect_size <- max(0, effect_size)
+              test_used <- ifelse(n_groups == 2, "Wilcoxon", "Kruskal-Wallis")
+            } else {
+              cor_res <- cor.test(pc_scores[valid], as.numeric(vals[valid]),
+                                 method = "spearman")
+              stat_p <- cor_res$p.value
+              effect_size <- abs(cor_res$estimate)^2
+              test_used <- "Spearman"
+            }
+          }, error = function(e) NULL)
+
+          decomp_records[[length(decomp_records) + 1]] <- data.frame(
+            PC = pc_name,
+            Variable = dv$label,
+            var_explained_pct = var_explained[pc_i],
+            PERMANOVA_R2 = perm_r2,
+            PERMANOVA_p = perm_p,
+            test = test_used,
+            test_p = stat_p,
+            effect_size = effect_size,
+            n = sum(valid),
+            stringsAsFactors = FALSE
+          )
+        }
+      }
+
+      if (length(decomp_records) > 0) {
+        decomp_df <- dplyr::bind_rows(decomp_records) %>%
+          dplyr::mutate(
+            PERMANOVA_p_adj = p.adjust(PERMANOVA_p, method = "BH"),
+            test_p_adj = p.adjust(test_p, method = "BH"),
+            sig_label = dplyr::case_when(
+              PERMANOVA_p_adj < 0.001 ~ "***",
+              PERMANOVA_p_adj < 0.01  ~ "**",
+              PERMANOVA_p_adj < 0.05  ~ "*",
+              TRUE ~ ""
+            ),
+            PC_label = sprintf("%s (%.1f%%)", PC, var_explained_pct)
+          )
+
+        # Per-PC driver heatmap: R2 values with significance stars
+        decomp_df$PC_label <- factor(decomp_df$PC_label,
+          levels = unique(decomp_df$PC_label[order(
+            as.integer(gsub("PC", "", decomp_df$PC)))]))
+
+        p_decomp <- ggplot2::ggplot(decomp_df,
+                                    ggplot2::aes(x = PC_label,
+                                                 y = Variable,
+                                                 fill = PERMANOVA_R2 * 100)) +
+          ggplot2::geom_tile(color = "white", linewidth = 0.8) +
+          ggplot2::geom_text(ggplot2::aes(
+            label = sprintf("%.1f%%\n%s", PERMANOVA_R2 * 100, sig_label)
+          ), size = 3, color = "black") +
+          ggplot2::scale_fill_viridis_c(
+            option = "D", name = expression("R"^2 * " (%)"),
+            limits = c(0, NA)
+          ) +
+          ggplot2::labs(
+            title = "Per-PC Clinical Driver Decomposition",
+            subtitle = sprintf("PERMANOVA R\u00B2 per variable per PC | %s metrics | n = %d | BH-adjusted",
+                               metric_type, nrow(scores)),
+            x = "Principal Component (% variance)",
+            y = "Clinical Variable"
+          ) +
+          theme_tcr() +
+          ggplot2::theme(
+            axis.text.x = ggplot2::element_text(size = 10),
+            axis.text.y = ggplot2::element_text(size = 10)
+          )
+
+        path <- file.path(summary_dir, "pca_per_pc_driver_decomposition.pdf")
+        save_plot(path, p_decomp,
+                  width = max(7, n_pcs_decomp * 1.8),
+                  height = max(5, length(unique(decomp_df$Variable)) * 0.7))
+        results$figures$per_pc_decomposition <- path
+
+        # Weighted importance: sum(R2 * variance_explained) per variable
+        weighted_imp <- decomp_df %>%
+          dplyr::group_by(Variable) %>%
+          dplyr::summarise(
+            weighted_R2 = sum(PERMANOVA_R2 * var_explained_pct / 100, na.rm = TRUE),
+            max_single_PC_R2 = max(PERMANOVA_R2, na.rm = TRUE),
+            best_PC = PC[which.max(PERMANOVA_R2)],
+            n_sig_PCs = sum(PERMANOVA_p_adj < 0.05, na.rm = TRUE),
+            .groups = "drop"
+          ) %>%
+          dplyr::arrange(dplyr::desc(weighted_R2))
+
+        p_weighted <- ggplot2::ggplot(weighted_imp,
+                                      ggplot2::aes(x = weighted_R2 * 100,
+                                                   y = reorder(Variable, weighted_R2))) +
+          ggplot2::geom_col(ggplot2::aes(fill = n_sig_PCs > 0),
+                            alpha = 0.85, width = 0.6) +
+          ggplot2::geom_text(ggplot2::aes(
+            label = sprintf("%.1f%% (top: %s)", weighted_R2 * 100, best_PC)
+          ), hjust = -0.05, size = 3.2) +
+          ggplot2::scale_fill_manual(
+            values = c("TRUE" = "#0072B2", "FALSE" = "#999999"),
+            labels = c("TRUE" = "Sig. in \u22651 PC", "FALSE" = "Not sig."),
+            name = "Significance"
+          ) +
+          ggplot2::scale_x_continuous(
+            limits = c(0, max(weighted_imp$weighted_R2 * 100) * 2.5),
+            expand = c(0, 0)
+          ) +
+          ggplot2::labs(
+            title = "Variance-Weighted Clinical Variable Importance",
+            subtitle = sprintf("Sum(R\u00B2 x PC%% variance) | %s metrics | PCs 1-%d",
+                               metric_type, n_pcs_decomp),
+            x = expression("Weighted Variance Explained (%)"),
+            y = "Clinical Variable"
+          ) +
+          theme_tcr()
+
+        path <- file.path(summary_dir, "pca_weighted_clinical_importance.pdf")
+        save_plot(path, p_weighted, width = 10,
+                  height = max(4, nrow(weighted_imp) * 0.7))
+        results$figures$weighted_importance <- path
+
+        # Save decomposition CSV
+        write.csv(decomp_df %>% dplyr::select(PC, Variable, var_explained_pct,
+                                               PERMANOVA_R2, PERMANOVA_p,
+                                               PERMANOVA_p_adj, test, test_p,
+                                               test_p_adj, effect_size, n),
+                  file.path(summary_dir, "pca_per_pc_decomposition.csv"),
+                  row.names = FALSE)
+
+        # Per-PC loading × clinical variable correlation
+        # Which loadings (metrics) correlate with which clinical variables?
+        loading_clinical_records <- list()
+        loadings_mat <- pca_result$rotation[, seq_len(n_pcs_decomp), drop = FALSE]
+
+        for (pc_i in seq_len(n_pcs_decomp)) {
+          pc_name <- paste0("PC", pc_i)
+          pc_loadings <- loadings_mat[, pc_i]
+          top_loaders <- names(sort(abs(pc_loadings), decreasing = TRUE))[1:min(5, length(pc_loadings))]
+
+          for (metric_name in top_loaders) {
+            if (!metric_name %in% names(pca_df)) next
+            metric_vals <- pca_df[[metric_name]]
+
+            for (dv in pc_decomp_vars) {
+              if (!dv$col %in% names(pca_df)) next
+              clin_vals <- pca_df[[dv$col]]
+              valid <- !is.na(metric_vals) & !is.na(clin_vals) & clin_vals != ""
+              if (sum(valid) < 10) next
+
+              tryCatch({
+                if (dv$type == "categorical") {
+                  n_grp <- length(unique(clin_vals[valid]))
+                  if (n_grp < 2) next
+                  kw <- kruskal.test(metric_vals[valid] ~ factor(clin_vals[valid]))
+                  loading_clinical_records[[length(loading_clinical_records) + 1]] <-
+                    data.frame(PC = pc_name, metric = metric_name,
+                               loading = pc_loadings[metric_name],
+                               clinical_var = dv$label, p_value = kw$p.value,
+                               test = "KW", stringsAsFactors = FALSE)
+                } else {
+                  cor_res <- cor.test(metric_vals[valid], as.numeric(clin_vals[valid]),
+                                     method = "spearman")
+                  loading_clinical_records[[length(loading_clinical_records) + 1]] <-
+                    data.frame(PC = pc_name, metric = metric_name,
+                               loading = pc_loadings[metric_name],
+                               clinical_var = dv$label, p_value = cor_res$p.value,
+                               test = "Spearman", stringsAsFactors = FALSE)
+                }
+              }, error = function(e) NULL)
+            }
+          }
+        }
+
+        if (length(loading_clinical_records) > 0) {
+          lcr_df <- dplyr::bind_rows(loading_clinical_records) %>%
+            dplyr::mutate(
+              p_adj = p.adjust(p_value, method = "BH"),
+              neg_log10_p = -log10(pmax(p_adj, 1e-20)),
+              metric_clean = gsub("_resid$", "", metric),
+              metric_clean = gsub("_", " ", tools::toTitleCase(metric_clean)),
+              sig_star = dplyr::case_when(
+                p_adj < 0.001 ~ "***",
+                p_adj < 0.01  ~ "**",
+                p_adj < 0.05  ~ "*",
+                TRUE ~ ""
+              )
+            )
+
+          # Top-loading metrics vs clinical variables heatmap (faceted by PC)
+          p_lc <- ggplot2::ggplot(lcr_df,
+                                  ggplot2::aes(x = clinical_var, y = metric_clean,
+                                               fill = neg_log10_p)) +
+            ggplot2::geom_tile(color = "white", linewidth = 0.5) +
+            ggplot2::geom_text(ggplot2::aes(label = sig_star),
+                               size = 3.5, color = "black") +
+            ggplot2::facet_wrap(~PC, nrow = 1) +
+            ggplot2::scale_fill_viridis_c(
+              option = "D", name = expression("-log"[10]*"(p"[adj]*")")
+            ) +
+            ggplot2::labs(
+              title = "Top Loading Metrics vs Clinical Variables (per PC)",
+              subtitle = "BH-adjusted | Top 5 loadings per PC vs all clinical variables",
+              x = "Clinical Variable", y = "Network Metric"
+            ) +
+            theme_tcr() +
+            ggplot2::theme(
+              axis.text.x = ggplot2::element_text(angle = 45, hjust = 1, size = 7),
+              strip.text = ggplot2::element_text(face = "bold")
+            )
+
+          path <- file.path(summary_dir, "pca_loading_clinical_associations.pdf")
+          save_plot(path, p_lc,
+                    width = max(12, n_pcs_decomp * 3),
+                    height = max(6, length(unique(lcr_df$metric_clean)) * 0.5))
+          results$figures$loading_clinical_assoc <- path
+
+          write.csv(lcr_df %>% dplyr::select(PC, metric, loading, clinical_var,
+                                              p_value, p_adj, test, sig_star),
+                    file.path(summary_dir, "pca_loading_clinical_associations.csv"),
+                    row.names = FALSE)
+        }
+
+        log_message(sprintf("  Saved per-PC driver decomposition (%d PCs x %d variables)",
+                            n_pcs_decomp, length(unique(decomp_df$Variable))))
+      }
+    }
+  }, error = function(e) log_warning(sprintf("Per-PC decomposition failed: %s", e$message)))
 
   # ---------------------------------------------------------------------------
   # 14h. COMPREHENSIVE PCA SUMMARY DASHBOARD — Multi-panel overview
