@@ -309,6 +309,65 @@ cohens_d <- function(x, y) {
   (mx - my) / sp
 }
 
+#' Calculate Cohen's d with confidence interval
+#'
+#' Returns Cohen's d point estimate and confidence interval using the
+#' non-central t-distribution approach. Uses pooled standard deviation
+#' consistent with cohens_d().
+#'
+#' @param x Numeric vector for group 1
+#' @param y Numeric vector for group 2
+#' @param conf.level Confidence level (default: 0.95)
+#' @return Named list with d, ci_lower, ci_upper, n1, n2
+cohens_d_ci <- function(x, y, conf.level = 0.95) {
+  x <- x[!is.na(x)]
+  y <- y[!is.na(y)]
+
+  n1 <- length(x)
+  n2 <- length(y)
+
+  if (n1 < 2 || n2 < 2) {
+    return(list(d = NA_real_, ci_lower = NA_real_, ci_upper = NA_real_,
+                n1 = n1, n2 = n2))
+  }
+
+  m1 <- mean(x)
+  m2 <- mean(y)
+  s1 <- sd(x)
+  s2 <- sd(y)
+
+  # Pooled standard deviation (same as cohens_d)
+  sp <- sqrt(((n1 - 1) * s1^2 + (n2 - 1) * s2^2) / (n1 + n2 - 2))
+
+  if (sp == 0) {
+    return(list(d = NA_real_, ci_lower = NA_real_, ci_upper = NA_real_,
+                n1 = n1, n2 = n2))
+  }
+
+  d <- (m1 - m2) / sp
+
+  # Non-central t-distribution approach for CI
+  # t-statistic corresponding to d
+  se_d <- sqrt(1/n1 + 1/n2)
+  t_stat <- d / se_d
+  df <- n1 + n2 - 2
+
+  # Find non-centrality parameter CI using qt
+  alpha <- 1 - conf.level
+  ncp_lower <- tryCatch({
+    suppressWarnings(qt(1 - alpha/2, df = df, ncp = t_stat, lower.tail = FALSE))
+  }, error = function(e) NA_real_)
+  ncp_upper <- tryCatch({
+    suppressWarnings(qt(alpha/2, df = df, ncp = t_stat, lower.tail = FALSE))
+  }, error = function(e) NA_real_)
+
+  # Convert ncp back to d scale
+  ci_lower <- ncp_lower * se_d
+  ci_upper <- ncp_upper * se_d
+
+  list(d = d, ci_lower = ci_lower, ci_upper = ci_upper, n1 = n1, n2 = n2)
+}
+
 #' Calculate Cliff's delta effect size
 #' @param x First numeric vector
 #' @param y Second numeric vector

@@ -119,7 +119,7 @@ run_predictions <- function(cfg, unified_df) {
 
   # Evaluate and save
   log_message("[5/5] Evaluating model performance...")
-  evaluation <- evaluate_model(model_results, model_data, output_dir)
+  evaluation <- evaluate_model(model_results, model_data, output_dir, cfg)
 
   # Correct stored CV predictions direction if needed
   # evaluate_model() ensures higher = NonStable; propagate to stored predictions
@@ -132,7 +132,7 @@ run_predictions <- function(cfg, unified_df) {
   }
 
   # Generate comparison visualizations
-  generate_model_comparison_plots(model_comparison, all_model_results, output_dir)
+  generate_model_comparison_plots(model_comparison, all_model_results, output_dir, cfg)
 
   # Save results
   save_prediction_results(model_results, evaluation, output_dir)
@@ -140,10 +140,27 @@ run_predictions <- function(cfg, unified_df) {
   log_message(sprintf("  CV-AUC: %.3f, Brier Score: %.3f",
                       evaluation$cv_auc, evaluation$brier_score))
 
+  # Construct patient_predictions for downstream bimodal investigation
+  patient_predictions <- tryCatch({
+    valid <- !is.na(model_results$cv_predictions)
+    tibble::tibble(
+      sample_id = model_results$sample_ids[valid],
+      predicted_prob = model_results$cv_predictions[valid],
+      actual_outcome = model_results$y_true[valid],
+      status_3mo = factor(ifelse(model_results$y_true[valid] == 1, "Non-Stable", "Stable"),
+                          levels = c("Stable", "Non-Stable"))
+    )
+  }, error = function(e) {
+    log_warning(sprintf("Could not construct patient_predictions: %s", e$message))
+    NULL
+  })
+
   list(
     model = model_results,
     evaluation = evaluation,
-    features = model_results$features
+    features = model_results$features,
+    patient_predictions = patient_predictions,
+    optimal_threshold = evaluation$optimal_threshold
   )
 }
 
@@ -1017,7 +1034,7 @@ compare_nested_cv_models <- function(all_model_results, model_data) {
 #' @param model_comparison Comparison results
 #' @param all_model_results List of all model results
 #' @param output_dir Output directory
-generate_model_comparison_plots <- function(model_comparison, all_model_results, output_dir) {
+generate_model_comparison_plots <- function(model_comparison, all_model_results, output_dir, cfg = NULL) {
 
   comparison_df <- model_comparison$comparison %>%
     dplyr::filter(status == "success")
@@ -1043,7 +1060,8 @@ generate_model_comparison_plots <- function(model_comparison, all_model_results,
                               width = 0.2) +
       ggplot2::geom_text(ggplot2::aes(label = sprintf("%.3f", auc)),
                          hjust = -0.1, size = 4) +
-      ggplot2::scale_fill_manual(values = get_colors("boolean", cfg),
+      ggplot2::scale_fill_manual(values = tryCatch(get_colors("boolean", cfg),
+                                                    error = function(e) c("TRUE" = "#2166ac", "FALSE" = "#b2182b")),
                                   guide = "none") +
       ggplot2::coord_flip() +
       ggplot2::labs(
@@ -1251,7 +1269,7 @@ max_na <- cfg$modeling$max_na_fraction %||% 0.30
 #' @param model_df Original modeling data
 #' @param output_dir Output directory
 #' @return List with evaluation metrics
-evaluate_model <- function(model_results, model_df, output_dir) {
+evaluate_model <- function(model_results, model_df, output_dir, cfg = NULL) {
   predictions <- model_results$cv_predictions
   y_true <- model_results$y_true
 
@@ -1333,7 +1351,7 @@ evaluate_model <- function(model_results, model_df, output_dir) {
 
   # Generate plots (including combined ROC comparison)
   generate_prediction_plots(roc_obj, predictions, y_true, output_dir,
-                            individual_rocs = individual_rocs, cv_auc = cv_auc)
+                            individual_rocs = individual_rocs, cv_auc = cv_auc, cfg = cfg)
 
   list(
     cv_auc = cv_auc,
@@ -1361,7 +1379,7 @@ evaluate_model <- function(model_results, model_df, output_dir) {
 #' @param individual_rocs List of individual feature ROCs (optional)
 #' @param cv_auc Combined model CV-AUC
 generate_prediction_plots <- function(roc_obj, predictions, y_true, output_dir,
-                                       individual_rocs = NULL, cv_auc = NULL) {
+                                       individual_rocs = NULL, cv_auc = NULL, cfg = NULL) {
 
   # ROC curve
   roc_plot <- plot_roc_curve(roc_obj, "Cross-Validated ROC Curve", ci = TRUE)
@@ -1381,8 +1399,12 @@ generate_prediction_plots <- function(roc_obj, predictions, y_true, output_dir,
 
       # Add individual feature ROCs
       # Use config colors for model comparison
-      model_cols <- get_colors("model", cfg)
-      feat_cols <- get_colors("feature", cfg)
+      model_cols <- tryCatch(get_colors("model", cfg),
+                             error = function(e) c(Combined = "#2166ac", "Network-Only" = "#4393c3",
+                                                   "Induction-Adjusted" = "#d6604d", "LOIO-CV" = "#1a9850"))
+      feat_cols <- tryCatch(get_colors("feature", cfg),
+                            error = function(e) c(Features = "#e41a1c", Network = "#377eb8",
+                                                  Clinical = "#4daf4a", HLA = "#984ea3", Interaction = "#ff7f00"))
       colors <- c("Combined Model" = model_cols["Combined"])
       feature_colors <- unname(feat_cols[c("Features", "Network", "Clinical", "HLA", "Interaction")])
 
@@ -1467,7 +1489,8 @@ generate_prediction_plots <- function(roc_obj, predictions, y_true, output_dir,
     geom_errorbar(aes(ymin = pmax(0, mean_observed - 1.96 * se),
                       ymax = pmin(1, mean_observed + 1.96 * se)),
                   width = 0.02) +
-    geom_smooth(method = "loess", se = FALSE, color = get_gradient("sequential", cfg)["high"]) +
+    geom_smooth(method = "loess", se = FALSE, color = tryCatch(get_gradient("sequential", cfg)["high"],
+                                                               error = function(e) "#08306b")) +
     labs(
       title = "Calibration Plot (LOOCV Predictions)",
       x = "Mean Predicted Probability",
@@ -1491,8 +1514,10 @@ generate_prediction_plots <- function(roc_obj, predictions, y_true, output_dir,
   dist_plot <- ggplot(pred_dist, aes(x = prediction, fill = outcome)) +
     geom_density(alpha = 0.6) +
     geom_rug(aes(color = outcome), alpha = 0.5) +
-    scale_fill_manual(values = get_colors("binary_outcome", cfg)) +
-    scale_color_manual(values = get_colors("binary_outcome", cfg)) +
+    scale_fill_manual(values = tryCatch(get_colors("binary_outcome", cfg),
+                                        error = function(e) c(Stable = "#4575b4", "Non-Stable" = "#d73027"))) +
+    scale_color_manual(values = tryCatch(get_colors("binary_outcome", cfg),
+                                         error = function(e) c(Stable = "#4575b4", "Non-Stable" = "#d73027"))) +
     labs(
       title = "Predicted Probability Distribution",
       subtitle = "Non-Stable = Borderline + Reject combined",
@@ -1689,7 +1714,7 @@ run_robustness_analysis <- function(cfg, unified_df) {
   # Generate comparison report and plots
   # ============================================================================
   generate_robustness_report_updated(results, output_dir)
-  generate_robustness_plots_updated(results, output_dir)
+  generate_robustness_plots_updated(results, output_dir, cfg)
   generate_independence_plots(results, output_dir, cfg)
 
   log_message("")
@@ -2140,14 +2165,15 @@ generate_robustness_report_updated <- function(results, output_dir) {
 #' Generate updated robustness plots
 #' @param results Robustness analysis results
 #' @param output_dir Output directory
-generate_robustness_plots_updated <- function(results, output_dir) {
+generate_robustness_plots_updated <- function(results, output_dir, cfg = NULL) {
 
   # Plot 1: Bootstrap AUC distribution
   if (!is.null(results$bootstrap) && sum(!is.na(results$bootstrap$aucs)) > 10) {
     tryCatch({
       boot_df <- data.frame(auc = results$bootstrap$aucs[!is.na(results$bootstrap$aucs)])
 
-      perf_grad <- get_gradient("performance", cfg)
+      perf_grad <- tryCatch(get_gradient("performance", cfg),
+                            error = function(e) c(low = "#d73027", mid = "#fee08b", high = "#1a9850"))
       p_boot <- ggplot2::ggplot(boot_df, ggplot2::aes(x = auc)) +
         ggplot2::geom_histogram(bins = 30, fill = perf_grad["high"], color = "white", alpha = 0.8) +
         ggplot2::geom_vline(xintercept = results$bootstrap$mean_auc,
@@ -2183,8 +2209,10 @@ generate_robustness_plots_updated <- function(results, output_dir) {
       p_feat <- ggplot2::ggplot(freq_df, ggplot2::aes(x = frequency, y = feature, fill = frequency)) +
         ggplot2::geom_col() +
         ggplot2::geom_vline(xintercept = 0.5, linetype = "dashed", color = "red") +
-        ggplot2::scale_fill_gradient(low = get_gradient("heatmap", cfg)["low"],
-                                       high = get_gradient("heatmap", cfg)["high"]) +
+        ggplot2::scale_fill_gradient(
+          low = tryCatch(get_gradient("heatmap", cfg)["low"], error = function(e) "#f7fbff"),
+          high = tryCatch(get_gradient("heatmap", cfg)["high"], error = function(e) "#08306b")
+        ) +
         ggplot2::labs(
           title = "Feature Selection Stability",
           subtitle = "Frequency of selection across LOOCV folds (red line = 50%)",
@@ -2207,7 +2235,7 @@ generate_robustness_plots_updated <- function(results, output_dir) {
   }
 
   # Plot 3: LOIO-CV comparison (keep existing logic)
-  generate_robustness_plots(results, output_dir)
+  generate_robustness_plots(results, output_dir, cfg)
 }
 
 #' Run network-only model (no induction features)
@@ -3136,7 +3164,7 @@ generate_robustness_report <- function(results, output_dir) {
 #' Generate robustness comparison plots
 #' @param results Robustness analysis results
 #' @param output_dir Output directory
-generate_robustness_plots <- function(results, output_dir) {
+generate_robustness_plots <- function(results, output_dir, cfg = NULL) {
   # ============================================================================
   # Plot 1: AUC Comparison Forest Plot
   # ============================================================================
@@ -3199,7 +3227,8 @@ generate_robustness_plots <- function(results, output_dir) {
         geom_vline(xintercept = 0.5, linetype = "dashed", color = "gray50") +
         geom_vline(xintercept = 0.7, linetype = "dotted", color = "gray70") +
         geom_errorbarh(aes(xmin = CI_Lower, xmax = CI_Upper), height = 0.2, linewidth = 0.8) +
-        geom_point(size = 4, color = get_colors("model", cfg)["Combined"]) +
+        geom_point(size = 4, color = tryCatch(get_colors("model", cfg)["Combined"],
+                                              error = function(e) "#2166ac")) +
         geom_text(aes(label = sprintf("%.3f", AUC)), hjust = -0.3, size = 3.5) +
         scale_x_continuous(limits = c(0.3, 1), breaks = seq(0.3, 1, 0.1)) +
         labs(
@@ -3236,7 +3265,8 @@ generate_robustness_plots <- function(results, output_dir) {
         tpr = results$network_only$roc_obj$sensitivities,
         model = "Network-Only"
       ))
-      colors["Network-Only"] <- get_colors("model", cfg)["Network-Only"]
+      colors["Network-Only"] <- tryCatch(get_colors("model", cfg)["Network-Only"],
+                                         error = function(e) "#4393c3")
       auc_labels <- c(auc_labels, sprintf("Network-Only (AUC = %.3f)", results$network_only$auc))
     }
 
@@ -3247,7 +3277,8 @@ generate_robustness_plots <- function(results, output_dir) {
         tpr = results$induction_adjusted$roc_obj$sensitivities,
         model = "Induction-Adjusted"
       ))
-      colors["Induction-Adjusted"] <- get_colors("model", cfg)["Induction-Adjusted"]
+      colors["Induction-Adjusted"] <- tryCatch(get_colors("model", cfg)["Induction-Adjusted"],
+                                               error = function(e) "#d6604d")
       auc_labels <- c(auc_labels, sprintf("Induction-Adjusted (AUC = %.3f)", results$induction_adjusted$auc))
     }
 
@@ -3258,7 +3289,8 @@ generate_robustness_plots <- function(results, output_dir) {
         tpr = results$loio$overall$roc_obj$sensitivities,
         model = "LOIO-CV"
       ))
-      colors["LOIO-CV"] <- get_colors("model", cfg)["LOIO-CV"]
+      colors["LOIO-CV"] <- tryCatch(get_colors("model", cfg)["LOIO-CV"],
+                                    error = function(e) "#1a9850")
       auc_labels <- c(auc_labels, sprintf("LOIO-CV (AUC = %.3f)", results$loio$overall$auc))
     }
 
@@ -3296,7 +3328,8 @@ generate_robustness_plots <- function(results, output_dir) {
   tryCatch({
     loio_rocs <- data.frame()
     # Use induction colors from config (map display names to config names)
-    ind_cols <- get_colors("induction", cfg)
+    ind_cols <- tryCatch(get_colors("induction", cfg),
+                         error = function(e) c(campath = "#1b9e77", simulect = "#d95f02", solumedrol = "#7570b3"))
     loio_colors <- c("Campath" = ind_cols["campath"], "Simulect" = ind_cols["simulect"],
                      "Solumedrol" = ind_cols["solumedrol"])
     loio_labels <- c()
@@ -3355,11 +3388,25 @@ save_prediction_results <- function(model_results, evaluation, output_dir) {
   # Save model object
   saveRDS(model_results$model, file.path(output_dir, "elastic_net_model.rds"))
 
+  # Construct patient_predictions for cached results
+  patient_preds_cached <- tryCatch({
+    valid <- !is.na(model_results$cv_predictions)
+    tibble::tibble(
+      sample_id = model_results$sample_ids[valid],
+      predicted_prob = model_results$cv_predictions[valid],
+      actual_outcome = model_results$y_true[valid],
+      status_3mo = factor(ifelse(model_results$y_true[valid] == 1, "Non-Stable", "Stable"),
+                          levels = c("Stable", "Non-Stable"))
+    )
+  }, error = function(e) NULL)
+
   # Save complete prediction results for visualization pipeline
   complete_results <- list(
     model = model_results,
     evaluation = evaluation,
-    features = model_results$features
+    features = model_results$features,
+    patient_predictions = patient_preds_cached,
+    optimal_threshold = evaluation$optimal_threshold
   )
   saveRDS(complete_results, file.path(output_dir, "prediction_results.rds"))
 
@@ -3538,7 +3585,8 @@ run_predictive_benchmarking <- function(cfg, unified_df, hla_results = NULL) {
     features = model_data$features,
     model_specs = model_specs,
     cv_folds = cv_folds,
-    output_dir = output_dir
+    output_dir = output_dir,
+    cfg = cfg
   )
 
   results$comparisons <- comparison_results
@@ -3575,7 +3623,8 @@ run_predictive_benchmarking <- function(cfg, unified_df, hla_results = NULL) {
     outcome = model_data$outcome,
     features = model_data$features,
     cv_folds = cv_folds,
-    output_dir = output_dir
+    output_dir = output_dir,
+    cfg = cfg
   )
 
   results$evaluation <- evaluation
@@ -4131,7 +4180,7 @@ create_lopo_folds <- function(data, group_var, outcome_var = "outcome") {
 #' @param cv_folds Cross-validation folds
 #' @param output_dir Output directory
 #' @return List with comparison results
-compare_benchmark_models <- function(data, outcome, features, model_specs, cv_folds, output_dir) {
+compare_benchmark_models <- function(data, outcome, features, model_specs, cv_folds, output_dir, cfg = NULL) {
 
   # Prepare data subset for modeling
   model_data <- data %>% dplyr::select(dplyr::all_of(c(outcome, features)))
@@ -4289,7 +4338,8 @@ compare_benchmark_models <- function(data, outcome, features, model_specs, cv_fo
       ggplot2::geom_col(width = 0.7) +
       ggplot2::geom_text(ggplot2::aes(label = sprintf("%.3f", auc)),
                          hjust = -0.1, size = 4) +
-      ggplot2::scale_fill_manual(values = get_colors("boolean", cfg),
+      ggplot2::scale_fill_manual(values = tryCatch(get_colors("boolean", cfg),
+                                                    error = function(e) c("TRUE" = "#2166ac", "FALSE" = "#b2182b")),
                                   guide = "none") +
       ggplot2::coord_flip() +
       ggplot2::labs(
@@ -4395,9 +4445,9 @@ compare_benchmark_models <- function(data, outcome, features, model_specs, cv_fo
       ggplot2::geom_tile(color = "white", linewidth = 0.5) +
       ggplot2::geom_text(ggplot2::aes(label = sprintf("%.3f", value)), size = 4) +
       ggplot2::scale_fill_gradient2(
-        low = get_gradient("performance", cfg)["low"],
-        mid = get_gradient("performance", cfg)["mid"],
-        high = get_gradient("performance", cfg)["high"],
+        low = tryCatch(get_gradient("performance", cfg)["low"], error = function(e) "#d73027"),
+        mid = tryCatch(get_gradient("performance", cfg)["mid"], error = function(e) "#fee08b"),
+        high = tryCatch(get_gradient("performance", cfg)["high"], error = function(e) "#1a9850"),
         midpoint = 0.6, limits = c(0.4, 1), na.value = "gray80"
       ) +
       ggplot2::labs(
@@ -4440,10 +4490,13 @@ compare_benchmark_models <- function(data, outcome, features, model_specs, cv_fo
 
             p_tune <- ggplot2::ggplot(tune_metrics,
                                        ggplot2::aes(x = .data[[first_param]], y = mean)) +
-              ggplot2::geom_point(size = 3, color = get_colors("model", cfg)["Induction-Adjusted"]) +
+              ggplot2::geom_point(size = 3, color = tryCatch(get_colors("model", cfg)["Induction-Adjusted"],
+                                                               error = function(e) "#d6604d")) +
               ggplot2::geom_errorbar(ggplot2::aes(ymin = mean - std_err, ymax = mean + std_err),
-                                      width = 0.1, color = get_colors("model", cfg)["Induction-Adjusted"]) +
-              ggplot2::geom_smooth(method = "loess", se = FALSE, color = get_colors("model", cfg)["Network-Only"],
+                                      width = 0.1, color = tryCatch(get_colors("model", cfg)["Induction-Adjusted"],
+                                                                     error = function(e) "#d6604d")) +
+              ggplot2::geom_smooth(method = "loess", se = FALSE, color = tryCatch(get_colors("model", cfg)["Network-Only"],
+                                                                                   error = function(e) "#4393c3"),
                                     linetype = "dashed", formula = y ~ x) +
               ggplot2::labs(
                 title = sprintf("Hyperparameter Tuning: %s", res$name),
@@ -4617,7 +4670,7 @@ tune_best_model <- function(data, outcome, features, best_model_name, cv_folds, 
 #' @param cv_folds Cross-validation folds
 #' @param output_dir Output directory
 #' @return List with evaluation results and figures
-evaluate_benchmarked_model <- function(tuned_model, data, outcome, features, cv_folds, output_dir) {
+evaluate_benchmarked_model <- function(tuned_model, data, outcome, features, cv_folds, output_dir, cfg = NULL) {
 
   results <- list(metrics = list(), figures = list())
 
@@ -4722,7 +4775,8 @@ evaluate_benchmarked_model <- function(tuned_model, data, outcome, features, cv_
   )
 
   p_roc <- ggplot2::ggplot(roc_df, ggplot2::aes(x = 1 - specificity, y = sensitivity)) +
-    ggplot2::geom_line(color = get_colors("model", cfg)["Combined"], linewidth = 1.2) +
+    ggplot2::geom_line(color = tryCatch(get_colors("model", cfg)["Combined"],
+                                        error = function(e) "#2166ac"), linewidth = 1.2) +
     ggplot2::geom_abline(intercept = 0, slope = 1, linetype = "dashed", color = "gray50") +
     ggplot2::annotate("text", x = 0.7, y = 0.2,
                       label = sprintf("AUC = %.3f\n(95%% CI: %.3f - %.3f)",
@@ -4752,7 +4806,8 @@ evaluate_benchmarked_model <- function(tuned_model, data, outcome, features, cv_
     )
 
   p_pr <- ggplot2::ggplot(pr_df, ggplot2::aes(x = recall, y = precision)) +
-    ggplot2::geom_line(color = get_colors("model", cfg)["Network-Only"], linewidth = 1.2) +
+    ggplot2::geom_line(color = tryCatch(get_colors("model", cfg)["Network-Only"],
+                                        error = function(e) "#4393c3"), linewidth = 1.2) +
     ggplot2::annotate("text", x = 0.7, y = 0.2,
                       label = sprintf("PR-AUC = %.3f", pr_auc),
                       size = 5) +
@@ -4828,8 +4883,10 @@ evaluate_benchmarked_model <- function(tuned_model, data, outcome, features, cv_
                         label = sprintf("Threshold\n%.3f", optimal_threshold),
                         vjust = 1.5, size = 3.5) +
       ggplot2::scale_fill_manual(
-        values = c("Stable" = get_colors("binary_outcome", cfg)["Stable"],
-                   "NonStable" = get_colors("binary_outcome", cfg)["Non-Stable"]),
+        values = c("Stable" = tryCatch(get_colors("binary_outcome", cfg)["Stable"],
+                                       error = function(e) "#4575b4"),
+                   "NonStable" = tryCatch(get_colors("binary_outcome", cfg)["Non-Stable"],
+                                          error = function(e) "#d73027")),
         labels = c("Stable", "Non-Stable")
       ) +
       ggplot2::labs(

@@ -302,6 +302,24 @@ log_message("══════════════════════�
   log_message("[1/16] Generating clinical outcome figures...")
   figures$clinical <- generate_clinical_outcome_figures(plot_df, stat_results, dirs$clinical_outcome)
 
+  # 1b. Outcome forest plot (Cohen's d with CIs, Non-Stable vs Stable)
+  log_message("[1b/16] Generating outcome forest plot...")
+  figures$outcome_forest <- tryCatch({
+    generate_outcome_forest_plot(plot_df, dirs$clinical_outcome, cfg)
+  }, error = function(e) {
+    log_warning(sprintf("Outcome forest plot failed: %s", e$message))
+    list()
+  })
+
+  # 1c. Tissue-stratified outcome panels (top metrics by tissue)
+  log_message("[1c/16] Generating tissue-stratified outcome panels...")
+  figures$outcome_tissue <- tryCatch({
+    generate_outcome_tissue_panel(plot_df, dirs$clinical_outcome, cfg)
+  }, error = function(e) {
+    log_warning(sprintf("Outcome tissue panel failed: %s", e$message))
+    list()
+  })
+
   # 2. Temporal trajectory figures
   log_message("[2/16] Generating temporal figures...")
   figures$temporal <- generate_temporal_figures_single(plot_df, stat_results, dirs$temporal)
@@ -312,7 +330,7 @@ log_message("══════════════════════�
 
   # 4. DRTC analysis figures
   log_message("[4/16] Generating DRTC figures...")
-  figures$drtc <- generate_drtc_figures_single(plot_df, stat_results, dirs$drtc)
+  figures$drtc <- generate_drtc_figures_single(plot_df, stat_results, dirs$drtc, cfg)
 
   # 5. HLA mismatch figures
   log_message("[5/16] Generating HLA figures...")
@@ -574,17 +592,17 @@ generate_clinical_outcome_figures <- function(plot_df, stat_results, output_dir)
         theme_tcr() +
         ggplot2::theme(legend.position = "none")
 
-      # Add BH-corrected pairwise comparisons
+      # Add ALL BH-corrected pairwise comparisons (show all 3 regardless of significance)
       if (!is.null(pairwise_results) && nrow(pairwise_results) > 0 && requireNamespace("ggsignif", quietly = TRUE)) {
         y_max <- max(patient_summary$patient_mean, na.rm = TRUE)
         y_range <- diff(range(patient_summary$patient_mean, na.rm = TRUE))
 
-        # Add significant comparisons
-        sig_pairs <- pairwise_results %>% dplyr::filter(p_adj < 0.1)
-        for (i in seq_len(min(nrow(sig_pairs), 3))) {
+        # Show ALL pairwise comparisons, not just significant ones
+        for (i in seq_len(nrow(pairwise_results))) {
           p_patient <- p_patient + ggsignif::geom_signif(
-            comparisons = list(c(as.character(sig_pairs$group1[i]), as.character(sig_pairs$group2[i]))),
-            annotations = sprintf("p=%.3f%s", sig_pairs$p_adj[i], sig_pairs$label[i]),
+            comparisons = list(c(as.character(pairwise_results$group1[i]),
+                                 as.character(pairwise_results$group2[i]))),
+            annotations = sprintf("p=%.3f %s", pairwise_results$p_adj[i], pairwise_results$label[i]),
             y_position = y_max + (i * 0.12 * y_range),
             textsize = 3.2, tip_length = 0.02
           )
@@ -669,6 +687,325 @@ generate_clinical_outcome_figures <- function(plot_df, stat_results, output_dir)
     })
   }
 
+  figures
+}
+
+
+# ==============================================================================
+# 1B. OUTCOME FOREST PLOT (Cohen's d with CIs)
+# ==============================================================================
+
+#' Generate forest plot of effect sizes for outcome analysis
+#'
+#' Computes Cohen's d (Non-Stable vs Stable) with 95% CIs for all
+#' residualized network metrics and displays as a ranked forest plot.
+#'
+#' @param plot_df Plotting dataframe with status_3mo and _resid metrics
+#' @param output_dir Output directory
+#' @param cfg Configuration list
+#' @return List of figure paths
+generate_outcome_forest_plot <- function(plot_df, output_dir, cfg) {
+
+  set.seed(VISUALIZATION_SEED)
+  figures <- list()
+
+  log_message("  Generating outcome forest plot (Non-Stable vs Stable)...")
+
+  # Identify all residualized metrics available
+  resid_cols <- grep("_resid$", names(plot_df), value = TRUE)
+  resid_cols <- setdiff(resid_cols, c("log_n_nodes", "log_n_edges"))
+
+  if (length(resid_cols) == 0) {
+    log_warning("No residualized metrics found for forest plot")
+    return(figures)
+  }
+
+  # Create binary outcome: Non-Stable vs Stable
+  plot_df_binary <- plot_df %>%
+    dplyr::mutate(
+      outcome_binary = ifelse(status_3mo == "Stable", "Stable", "Non-Stable")
+    )
+
+  # Patient-level summaries for each metric
+  forest_rows <- list()
+
+  for (metric in resid_cols) {
+    tryCatch({
+      patient_summary <- plot_df_binary %>%
+        dplyr::group_by(sample_id, outcome_binary) %>%
+        dplyr::summarise(
+          patient_mean = mean(.data[[metric]], na.rm = TRUE),
+          .groups = "drop"
+        ) %>%
+        dplyr::filter(!is.na(patient_mean))
+
+      stable_vals <- patient_summary$patient_mean[patient_summary$outcome_binary == "Stable"]
+      non_stable_vals <- patient_summary$patient_mean[patient_summary$outcome_binary == "Non-Stable"]
+
+      if (length(stable_vals) < 3 || length(non_stable_vals) < 3) next
+
+      # Cohen's d with CI (Non-Stable minus Stable)
+      d_result <- cohens_d_ci(non_stable_vals, stable_vals)
+
+      # KW test on 3-group comparison for significance
+      patient_3grp <- plot_df %>%
+        dplyr::group_by(sample_id, status_3mo) %>%
+        dplyr::summarise(
+          patient_mean = mean(.data[[metric]], na.rm = TRUE),
+          .groups = "drop"
+        ) %>%
+        dplyr::filter(!is.na(patient_mean))
+
+      kw_p <- tryCatch({
+        kruskal.test(patient_mean ~ status_3mo, data = patient_3grp)$p.value
+      }, error = function(e) NA)
+
+      # Clean metric name
+      metric_clean <- gsub("_resid$", "", metric)
+      metric_clean <- gsub("_", " ", metric_clean)
+
+      forest_rows[[length(forest_rows) + 1]] <- data.frame(
+        metric = metric,
+        metric_clean = metric_clean,
+        d = d_result$d,
+        ci_lower = d_result$ci_lower,
+        ci_upper = d_result$ci_upper,
+        n_stable = d_result$n2,
+        n_non_stable = d_result$n1,
+        kw_p = kw_p,
+        stringsAsFactors = FALSE
+      )
+    }, error = function(e) {
+      log_warning(sprintf("Forest plot: skipping %s: %s", metric, e$message))
+    })
+  }
+
+  if (length(forest_rows) == 0) {
+    log_warning("No metrics with valid effect sizes for forest plot")
+    return(figures)
+  }
+
+  forest_df <- dplyr::bind_rows(forest_rows) %>%
+    dplyr::mutate(
+      abs_d = abs(d),
+      effect_size = interpret_cohens_d(d),
+      direction = ifelse(d > 0, "Non-Stable > Stable", "Stable > Non-Stable"),
+      sig_star = dplyr::case_when(
+        is.na(kw_p) ~ "",
+        kw_p < 0.001 ~ "***",
+        kw_p < 0.01 ~ "**",
+        kw_p < 0.05 ~ "*",
+        kw_p < 0.1 ~ ".",
+        TRUE ~ ""
+      ),
+      metric_label = paste0(metric_clean, " ", sig_star)
+    ) %>%
+    dplyr::arrange(d)
+
+  # Order factor by effect size
+  forest_df$metric_label <- factor(forest_df$metric_label,
+                                    levels = forest_df$metric_label)
+
+  # Direction colors
+  dir_colors <- c("Non-Stable > Stable" = "#D55E00", "Stable > Non-Stable" = "#0072B2")
+
+  p_forest <- ggplot2::ggplot(forest_df,
+                               ggplot2::aes(x = metric_label, y = d,
+                                            ymin = ci_lower, ymax = ci_upper,
+                                            color = direction)) +
+    ggplot2::geom_hline(yintercept = 0, linetype = "solid", color = "gray40", linewidth = 0.5) +
+    ggplot2::geom_hline(yintercept = c(-0.2, 0.2), linetype = "dotted",
+                         color = "gray60", linewidth = 0.3) +
+    ggplot2::geom_hline(yintercept = c(-0.5, 0.5), linetype = "dashed",
+                         color = "gray60", linewidth = 0.3) +
+    ggplot2::geom_hline(yintercept = c(-0.8, 0.8), linetype = "dashed",
+                         color = "gray40", linewidth = 0.4) +
+    ggplot2::geom_pointrange(size = 0.6, fatten = 2.5) +
+    ggplot2::coord_flip() +
+    ggplot2::scale_color_manual(values = dir_colors, name = "Direction") +
+    ggplot2::labs(
+      title = "Effect Sizes: Non-Stable vs Stable (Residualized Metrics)",
+      subtitle = "Cohen's d with 95% CI | Dashed lines at |d| = 0.2, 0.5, 0.8 | Stars = KW p-value",
+      x = NULL,
+      y = "Cohen's d (Non-Stable - Stable)"
+    ) +
+    theme_tcr() +
+    ggplot2::theme(
+      axis.text.y = ggplot2::element_text(size = 9),
+      legend.position = "bottom"
+    )
+
+  path_forest <- file.path(output_dir, "outcome_forest_plot_effect_sizes.pdf")
+  save_plot(path_forest, p_forest, width = 10, height = max(6, nrow(forest_df) * 0.35))
+  figures$outcome_forest <- path_forest
+
+  # Also save the effect size data
+  write.csv(forest_df, file.path(output_dir, "outcome_forest_effect_sizes.csv"), row.names = FALSE)
+  log_message(sprintf("  Forest plot saved with %d metrics", nrow(forest_df)))
+
+  figures
+}
+
+
+# ==============================================================================
+# 1C. OUTCOME TISSUE-STRATIFIED PANEL
+# ==============================================================================
+
+#' Generate tissue-stratified outcome panels for top metrics
+#'
+#' Creates violin + boxplot + jitter panels for the top 2-3 metrics by
+#' effect size, faceted by tissue (PBMC vs Kidney), with all pairwise
+#' BH-corrected comparisons per tissue.
+#'
+#' @param plot_df Plotting dataframe
+#' @param output_dir Output directory
+#' @param cfg Configuration list
+#' @return List of figure paths
+generate_outcome_tissue_panel <- function(plot_df, output_dir, cfg) {
+
+  set.seed(VISUALIZATION_SEED)
+  figures <- list()
+
+  log_message("  Generating tissue-stratified outcome panels...")
+
+  # Load pre-computed summary to identify top metrics
+  summary_path <- file.path(dirname(output_dir), "metric_summaries",
+                             "resid_metrics_summary_clinical_outcome.csv")
+  if (!file.exists(summary_path)) {
+    # Fall back to computing top metrics on the fly
+    log_message("  Summary CSV not found, computing top metrics...")
+    resid_cols <- grep("_resid$", names(plot_df), value = TRUE)
+    resid_cols <- setdiff(resid_cols, c("log_n_nodes", "log_n_edges"))
+
+    effect_sizes <- sapply(resid_cols, function(m) {
+      tryCatch({
+        ps <- plot_df %>%
+          dplyr::group_by(sample_id, status_3mo) %>%
+          dplyr::summarise(pm = mean(.data[[m]], na.rm = TRUE), .groups = "drop") %>%
+          dplyr::filter(!is.na(pm))
+        r <- ps$pm[ps$status_3mo == "Reject"]
+        s <- ps$pm[ps$status_3mo == "Stable"]
+        abs(cohens_d(r, s))
+      }, error = function(e) 0)
+    })
+
+    top_metrics <- names(sort(effect_sizes, decreasing = TRUE))[1:3]
+  } else {
+    summary_df <- utils::read.csv(summary_path, stringsAsFactors = FALSE)
+    top_metrics <- summary_df %>%
+      dplyr::arrange(kw_p) %>%
+      dplyr::slice_head(n = 3) %>%
+      dplyr::pull(metric)
+  }
+
+  # Filter to metrics that exist in data
+  top_metrics <- intersect(top_metrics, names(plot_df))
+  if (length(top_metrics) == 0) {
+    log_warning("No top metrics available for tissue-stratified panel")
+    return(figures)
+  }
+
+  log_message(sprintf("  Top metrics for tissue panel: %s", paste(top_metrics, collapse = ", ")))
+
+  # Create individual panels
+  panel_plots <- list()
+
+  for (metric in top_metrics) {
+    tryCatch({
+      # Patient-tissue level summary
+      patient_tissue <- plot_df %>%
+        dplyr::group_by(sample_id, status_3mo, tissue) %>%
+        dplyr::summarise(
+          patient_mean = mean(.data[[metric]], na.rm = TRUE),
+          .groups = "drop"
+        ) %>%
+        dplyr::filter(!is.na(patient_mean))
+
+      # Clean metric name for labels
+      metric_clean <- gsub("_resid$", "", metric)
+      metric_label <- gsub("_", " ", tools::toTitleCase(metric_clean))
+
+      # Build faceted violin plot
+      p <- ggplot2::ggplot(patient_tissue,
+                            ggplot2::aes(x = status_3mo, y = patient_mean, fill = status_3mo)) +
+        ggplot2::geom_violin(alpha = 0.7, trim = FALSE, scale = "width") +
+        ggplot2::geom_boxplot(width = 0.15, fill = "white", alpha = 0.8, outlier.shape = NA) +
+        ggplot2::geom_jitter(width = 0.15, alpha = 0.5, size = 1.5) +
+        ggplot2::scale_fill_manual(values = OUTCOME_COLORS) +
+        ggplot2::facet_wrap(~tissue, scales = "free_y") +
+        ggplot2::labs(
+          title = metric_label,
+          x = "Outcome",
+          y = metric_label
+        ) +
+        theme_tcr() +
+        ggplot2::theme(legend.position = "none",
+                        plot.title = ggplot2::element_text(size = 11, face = "bold"))
+
+      # Add BH-corrected pairwise comparisons per tissue
+      if (requireNamespace("ggsignif", quietly = TRUE)) {
+        for (tis in c("PBMC", "Kidney")) {
+          tis_df <- patient_tissue %>% dplyr::filter(tissue == tis)
+          if (nrow(tis_df) >= 10) {
+            pvals_tis <- tryCatch({
+              get_bh_corrected_pvalues(tis_df, "patient_mean", "status_3mo")
+            }, error = function(e) NULL)
+
+            if (!is.null(pvals_tis) && nrow(pvals_tis) > 0) {
+              y_max_tis <- max(tis_df$patient_mean, na.rm = TRUE)
+              y_range_tis <- diff(range(tis_df$patient_mean, na.rm = TRUE))
+
+              for (j in seq_len(nrow(pvals_tis))) {
+                p <- p + ggsignif::geom_signif(
+                  data = patient_tissue %>% dplyr::filter(tissue == tis),
+                  comparisons = list(c(pvals_tis$group1[j], pvals_tis$group2[j])),
+                  annotations = sprintf("p=%.3f %s", pvals_tis$p_adj[j], pvals_tis$label[j]),
+                  y_position = y_max_tis + (j * 0.12 * y_range_tis),
+                  textsize = 2.8, tip_length = 0.02
+                )
+              }
+            }
+          }
+        }
+      }
+
+      panel_plots[[metric]] <- p
+
+    }, error = function(e) {
+      log_warning(sprintf("Tissue panel: skipping %s: %s", metric, e$message))
+    })
+  }
+
+  if (length(panel_plots) == 0) {
+    log_warning("No panels generated for tissue-stratified view")
+    return(figures)
+  }
+
+  # Compose panels with patchwork
+  if (requireNamespace("patchwork", quietly = TRUE)) {
+    composed <- patchwork::wrap_plots(panel_plots, ncol = length(panel_plots)) +
+      patchwork::plot_annotation(
+        title = "Top Outcome-Associated Metrics by Tissue",
+        subtitle = "Size-corrected metrics | BH-corrected pairwise Wilcoxon tests",
+        theme = ggplot2::theme(
+          plot.title = ggplot2::element_text(size = 14, face = "bold"),
+          plot.subtitle = ggplot2::element_text(size = 10, color = "gray40")
+        )
+      )
+
+    path_composed <- file.path(output_dir, "outcome_tissue_stratified_top_metrics.pdf")
+    save_plot(path_composed, composed, width = 6 * length(panel_plots), height = 7)
+    figures$tissue_panel_composed <- path_composed
+  }
+
+  # Also save individual panels
+  for (metric in names(panel_plots)) {
+    path_ind <- file.path(output_dir, sprintf("outcome_tissue_%s.pdf", metric))
+    save_plot(path_ind, panel_plots[[metric]], width = 12, height = 7)
+    figures[[paste0("tissue_", metric)]] <- path_ind
+  }
+
+  log_message(sprintf("  Tissue-stratified panels saved for %d metrics", length(panel_plots)))
   figures
 }
 
@@ -1304,7 +1641,7 @@ generate_tissue_figures_single <- function(plot_df, stat_results, output_dir) {
 #' @param stat_results Stats
 #' @param output_dir Output directory
 #' @return List of figure paths
-generate_drtc_figures_single <- function(plot_df, stat_results, output_dir) {
+generate_drtc_figures_single <- function(plot_df, stat_results, output_dir, cfg = NULL) {
 
   set.seed(VISUALIZATION_SEED)
 
@@ -1408,7 +1745,8 @@ generate_drtc_figures_single <- function(plot_df, stat_results, output_dir) {
           ggplot2::geom_violin(alpha = 0.7) +
           ggplot2::geom_boxplot(width = 0.15, fill = "white", outlier.shape = NA) +
           ggplot2::geom_jitter(width = 0.1, alpha = 0.3, size = 1) +
-          ggplot2::scale_fill_manual(values = get_colors("drtc", cfg)) +
+          ggplot2::scale_fill_manual(values = tryCatch(get_colors("drtc", cfg),
+                                                       error = function(e) c(CD4 = "#e41a1c", CD8 = "#377eb8"))) +
           ggplot2::facet_grid(tissue ~ status_3mo) +
           ggplot2::labs(
             title = "CD4 vs CD8 DRTC Fractions",
@@ -4841,8 +5179,59 @@ generate_clinical_parameter_figures <- function(plot_df, output_dir, cfg) {
   set.seed(VISUALIZATION_SEED)
   figures <- list()
 
+  # Run analysis for Combined, PBMC, and Kidney
+  tissue_splits <- list(
+    list(label = "Combined", filter_fn = function(df) df),
+    list(label = "PBMC",     filter_fn = function(df) dplyr::filter(df, tissue == "PBMC")),
+    list(label = "Kidney",   filter_fn = function(df) dplyr::filter(df, tissue == "Kidney"))
+  )
+
+  for (split in tissue_splits) {
+    split_df <- split$filter_fn(plot_df)
+    if (nrow(split_df) < 10) {
+      log_message(sprintf("  Skipping %s: insufficient data (%d rows)", split$label, nrow(split_df)))
+      next
+    }
+
+    split_dir <- if (split$label == "Combined") output_dir else file.path(output_dir, split$label)
+    dir.create(split_dir, recursive = TRUE, showWarnings = FALSE)
+
+    log_message(sprintf("  === Clinical parameter analysis: %s (n=%d) ===", split$label, nrow(split_df)))
+
+    split_figs <- .run_clinical_params_analysis(split_df, split_dir, cfg, split$label)
+
+    # Prefix figure keys with tissue label for non-combined
+    if (split$label != "Combined") {
+      names(split_figs) <- paste0(tolower(split$label), "_", names(split_figs))
+    }
+    figures <- c(figures, split_figs)
+  }
+
+  log_message(sprintf("  Generated %d total clinical parameter figures", length(figures)))
+  figures
+}
+
+
+#' Core clinical parameter analysis helper
+#'
+#' Runs per-variable violin plots, pheatmap summaries with dendrograms,
+#' outcome interaction plots, age scatter plots, and cross-variable
+#' effect size / significance heatmaps.
+#'
+#' @param plot_df Data frame (already filtered to tissue if applicable)
+#' @param output_dir Output directory for this analysis pass
+#' @param cfg Configuration list
+#' @param tissue_label Label for titles ("Combined", "PBMC", or "Kidney")
+#' @return List of figure paths
+#' @keywords internal
+.run_clinical_params_analysis <- function(plot_df, output_dir, cfg, tissue_label) {
+
+  figures <- list()
+
   # Define clinical variables to analyze with their display labels and color keys
   clinical_vars <- list(
+    list(col = "induction", label = "Induction Therapy",
+         color_key = "induction", min_groups = 2),
     list(col = "etiology_category", label = "Etiology of Renal Disease",
          color_key = "etiology", min_groups = 2),
     list(col = "donor_type", label = "Donor Type (Living vs Deceased)",
@@ -4854,13 +5243,14 @@ generate_clinical_parameter_figures <- function(plot_df, output_dir, cfg) {
     list(col = "pra_class_i_cat", label = "PRA Class I",
          color_key = "pra", min_groups = 2),
     list(col = "pra_class_ii_cat", label = "PRA Class II",
-         color_key = "pra", min_groups = 2)
+         color_key = "pra", min_groups = 2),
+    list(col = "status_3mo", label = "Clinical Outcome (3mo)",
+         color_key = "outcome", min_groups = 2)
   )
 
   # Use ALL available residual-corrected metrics plus DRTC fractions
   resid_cols <- grep("_resid$", names(plot_df), value = TRUE)
-  drtc_cols <- intersect(c("CD8_DRTC_fraction", "CD4_DRTC_fraction",
-                           "CD8_DRTC_connectivity", "CD4_DRTC_connectivity",
+  drtc_cols <- intersect(c(
                            "mix_drtc_drtc", "mix_drtc_nond", "DRTC_assortativity"),
                          names(plot_df))
   available_metrics <- c(resid_cols, drtc_cols)
@@ -4939,7 +5329,7 @@ generate_clinical_parameter_figures <- function(plot_df, output_dir, cfg) {
                               outlier.shape = NA) +
         ggplot2::geom_jitter(width = 0.15, alpha = 0.3, size = 1.5) +
         ggplot2::labs(
-          title = sprintf("%s by %s", metric_label, cvar$label),
+          title = sprintf("%s by %s (%s)", metric_label, cvar$label, tissue_label),
           subtitle = test_label,
           x = cvar$label,
           y = metric_label
@@ -4975,7 +5365,7 @@ generate_clinical_parameter_figures <- function(plot_df, output_dir, cfg) {
     }
 
     # =========================================================================
-    # Summary heatmap for this clinical variable (like induction heatmap)
+    # Summary heatmap with dendrogram (pheatmap) for this clinical variable
     # =========================================================================
     avail_summary <- available_metrics[available_metrics %in% names(var_df)]
 
@@ -4991,7 +5381,7 @@ generate_clinical_parameter_figures <- function(plot_df, output_dir, cfg) {
             .groups = "drop"
           )
 
-        # KW p-values
+        # KW p-values for annotation
         kw_pvals <- sapply(avail_summary, function(m) {
           tryCatch({
             if (n_groups == 2) {
@@ -5007,46 +5397,53 @@ generate_clinical_parameter_figures <- function(plot_df, output_dir, cfg) {
         rownames(heatmap_data) <- group_means[[cvar$col]]
 
         heatmap_scaled <- scale(heatmap_data)
-        colnames(heatmap_scaled) <- gsub("_mean", "", colnames(heatmap_scaled))
+        clean_names <- gsub("_mean$", "", colnames(heatmap_scaled))
+        clean_names <- gsub("_resid$", "", clean_names)
+        clean_names <- gsub("_", " ", tools::toTitleCase(clean_names))
+        colnames(heatmap_scaled) <- clean_names
 
-        heatmap_long <- as.data.frame(heatmap_scaled) %>%
-          tibble::rownames_to_column("group") %>%
-          tidyr::pivot_longer(-group, names_to = "metric", values_to = "z_score") %>%
-          dplyr::left_join(
-            tibble::tibble(metric = names(kw_pvals), pval = kw_pvals),
-            by = "metric"
-          ) %>%
-          dplyr::mutate(
-            sig_label = dplyr::case_when(
-              pval < 0.01 ~ "**",
-              pval < 0.05 ~ "*",
-              pval < 0.1 ~ "\u2020",
-              TRUE ~ ""
-            ),
-            metric = factor(gsub("_", " ", tools::toTitleCase(metric)),
-                           levels = gsub("_", " ", tools::toTitleCase(avail_summary)))
-          )
+        # Build significance annotation for columns
+        sig_labels <- dplyr::case_when(
+          kw_pvals < 0.001 ~ "***",
+          kw_pvals < 0.01  ~ "**",
+          kw_pvals < 0.05  ~ "*",
+          kw_pvals < 0.1   ~ "\u2020",
+          TRUE ~ "n.s."
+        )
+        sig_levels <- c("***", "**", "*", "\u2020", "n.s.")
+        col_annot <- data.frame(
+          Significance = factor(sig_labels, levels = sig_levels),
+          row.names = clean_names
+        )
+        annot_colors <- list(
+          Significance = c("***" = "#440154", "**" = "#31688E",
+                           "*" = "#35B779", "\u2020" = "#B8DE29", "n.s." = "grey90")
+        )
 
-        p_heat <- ggplot2::ggplot(heatmap_long,
-                                  ggplot2::aes(x = group, y = metric, fill = z_score)) +
-          ggplot2::geom_tile(color = "white", linewidth = 0.5) +
-          ggplot2::geom_text(ggplot2::aes(label = sprintf("%.2f", z_score)),
-                             color = "white", size = 3.5) +
-          ggplot2::scale_fill_viridis_c(option = "D", name = "Z-score") +
-          ggplot2::labs(
-            title = sprintf("Network Metric Profiles by %s", cvar$label),
-            subtitle = "Z-scores (standardized within each metric)",
-            x = cvar$label,
-            y = "Network Metric"
-          ) +
-          theme_tcr() +
-          ggplot2::theme(axis.text.x = ggplot2::element_text(
-            angle = if (n_groups > 3) 30 else 0,
-            hjust = if (n_groups > 3) 1 else 0.5
-          ))
-
+        # Render pheatmap with dendrograms
         path <- file.path(var_dir, sprintf("%s_summary_heatmap.pdf", cvar$col))
-        save_plot(path, p_heat, width = max(8, n_groups * 2), height = 8)
+        grDevices::pdf(path, width = max(10, ncol(heatmap_scaled) * 0.5),
+                       height = max(6, nrow(heatmap_scaled) * 1.5))
+        tryCatch({
+          pheatmap::pheatmap(
+            t(heatmap_scaled),
+            color = viridis::viridis(100, option = "D"),
+            cluster_rows = TRUE,
+            cluster_cols = if (n_groups > 2) TRUE else FALSE,
+            display_numbers = TRUE,
+            number_format = "%.2f",
+            fontsize_number = 8,
+            fontsize_row = 8,
+            fontsize_col = 10,
+            annotation_row = col_annot,
+            annotation_colors = annot_colors,
+            main = sprintf("Network Metric Profiles by %s (%s)", cvar$label, tissue_label),
+            angle_col = if (n_groups > 3) 45 else 0
+          )
+        }, error = function(e) {
+          log_warning(sprintf("    pheatmap for %s failed: %s", cvar$col, e$message))
+        })
+        grDevices::dev.off()
         figures[[paste0(cvar$col, "_heatmap")]] <- path
       }, error = function(e) {
         log_warning(sprintf("    Heatmap for %s failed: %s", cvar$col, e$message))
@@ -5055,13 +5452,21 @@ generate_clinical_parameter_figures <- function(plot_df, output_dir, cfg) {
 
     # =========================================================================
     # Clinical variable x Outcome interaction (stacked bar)
+    # Skip when variable IS outcome (self-interaction is meaningless)
     # =========================================================================
-    if ("status_3mo" %in% names(var_df)) {
+    if ("status_3mo" %in% names(var_df) && cvar$col != "status_3mo") {
       tryCatch({
-        # Patient-level (one per patient)
-        patient_df <- var_df %>%
-          dplyr::filter(timepoint == 0, tissue == "PBMC") %>%
-          dplyr::distinct(sample_id, .keep_all = TRUE)
+        # Patient-level (one per patient) — use baseline timepoint
+        # When data is already tissue-filtered, skip the tissue filter
+        patient_df <- if ("tissue" %in% names(var_df) && length(unique(var_df$tissue)) > 1) {
+          var_df %>%
+            dplyr::filter(timepoint == 0, tissue == "PBMC") %>%
+            dplyr::distinct(sample_id, .keep_all = TRUE)
+        } else {
+          var_df %>%
+            dplyr::filter(timepoint == 0) %>%
+            dplyr::distinct(sample_id, .keep_all = TRUE)
+        }
 
         if (nrow(patient_df) >= 10) {
           outcome_props <- patient_df %>%
@@ -5153,7 +5558,7 @@ generate_clinical_parameter_figures <- function(plot_df, output_dir, cfg) {
 
       p <- p +
         ggplot2::labs(
-          title = sprintf("%s vs Age", metric_label),
+          title = sprintf("%s vs Age (%s)", metric_label, tissue_label),
           subtitle = cor_label,
           x = "Age (years)",
           y = metric_label,
@@ -5168,7 +5573,7 @@ generate_clinical_parameter_figures <- function(plot_df, output_dir, cfg) {
   }
 
   # ===========================================================================
-  # OVERALL SUMMARY: Cross-clinical-variable significance heatmap
+  # OVERALL SUMMARY: Cross-clinical-variable significance & effect size heatmaps
   # ===========================================================================
   # Single figure summarizing which clinical variables significantly associate
   # with which network metrics (KW/Wilcoxon p-values across all combinations).
@@ -5249,65 +5654,142 @@ generate_clinical_parameter_figures <- function(plot_df, output_dir, cfg) {
           )
         )
 
-      # Significance heatmap: -log10(BH-adjusted p) with stars
-      p_summary <- ggplot2::ggplot(summary_df,
-                                   ggplot2::aes(x = metric_clean,
-                                                y = clinical_var,
-                                                fill = neg_log10_p)) +
-        ggplot2::geom_tile(color = "white", linewidth = 0.5) +
-        ggplot2::geom_text(ggplot2::aes(label = sig_star),
-                           size = 4, color = "black", vjust = 0.8) +
-        ggplot2::scale_fill_viridis_c(
-          option = "D", name = expression("-log"[10]*"(p"[adj]*")"),
-          limits = c(0, NA)
-        ) +
-        ggplot2::labs(
-          title = "Clinical Variable Associations with Network Metrics",
-          subtitle = sprintf("BH-adjusted p-values | KW/Wilcoxon/Spearman | %d metrics",
-                             length(available_metrics)),
-          x = "Network Metric", y = "Clinical Variable"
-        ) +
-        theme_tcr() +
-        ggplot2::theme(
-          axis.text.x = ggplot2::element_text(angle = 45, hjust = 1, size = 7),
-          axis.text.y = ggplot2::element_text(size = 9)
+      # Rank axes by mean effect size
+      var_order <- summary_df %>%
+        dplyr::group_by(clinical_var) %>%
+        dplyr::summarise(mean_eta2 = mean(eta2, na.rm = TRUE), .groups = "drop") %>%
+        dplyr::arrange(mean_eta2) %>%
+        dplyr::pull(clinical_var)
+
+      metric_order <- summary_df %>%
+        dplyr::group_by(metric_clean) %>%
+        dplyr::summarise(mean_eta2 = mean(eta2, na.rm = TRUE), .groups = "drop") %>%
+        dplyr::arrange(dplyr::desc(mean_eta2)) %>%
+        dplyr::pull(metric_clean)
+
+      summary_df <- summary_df %>%
+        dplyr::mutate(
+          clinical_var = factor(clinical_var, levels = var_order),
+          metric_clean = factor(metric_clean, levels = metric_order)
         )
 
-      path <- file.path(output_dir, "clinical_params_summary_heatmap.pdf")
-      save_plot(path, p_summary,
-                width = max(10, length(available_metrics) * 0.7),
-                height = max(5, length(unique(summary_df$clinical_var)) * 0.8))
-      figures$summary_heatmap <- path
+      # =====================================================================
+      # Build matrices for pheatmap: metrics (rows) x clinical_vars (columns)
+      # =====================================================================
 
-      # Effect-size heatmap (eta-squared or rho-squared)
-      p_effect <- ggplot2::ggplot(summary_df,
-                                  ggplot2::aes(x = metric_clean,
-                                               y = clinical_var,
-                                               fill = eta2)) +
-        ggplot2::geom_tile(color = "white", linewidth = 0.5) +
-        ggplot2::geom_text(ggplot2::aes(label = sig_star),
-                           size = 4, color = "black", vjust = 0.8) +
-        ggplot2::scale_fill_viridis_c(
-          option = "C", name = expression(eta^2 * " / " * rho^2),
-          limits = c(0, NA)
-        ) +
-        ggplot2::labs(
-          title = "Effect Sizes: Clinical Variables vs Network Metrics",
-          subtitle = sprintf("eta-squared (categorical) / rho-squared (age) | %d metrics",
-                             length(available_metrics)),
-          x = "Network Metric", y = "Clinical Variable"
-        ) +
-        theme_tcr() +
-        ggplot2::theme(
-          axis.text.x = ggplot2::element_text(angle = 45, hjust = 1, size = 7),
-          axis.text.y = ggplot2::element_text(size = 9)
+      # Effect size matrix (eta-squared / rho-squared)
+      eta2_mat <- summary_df %>%
+        dplyr::select(metric_clean, clinical_var, eta2) %>%
+        tidyr::pivot_wider(names_from = clinical_var, values_from = eta2) %>%
+        tibble::column_to_rownames("metric_clean") %>%
+        as.matrix()
+      eta2_mat[is.na(eta2_mat)] <- 0
+
+      # Significance star matrix (same dimensions, for cell overlay)
+      sig_mat <- summary_df %>%
+        dplyr::select(metric_clean, clinical_var, sig_star) %>%
+        tidyr::pivot_wider(names_from = clinical_var, values_from = sig_star) %>%
+        tibble::column_to_rownames("metric_clean") %>%
+        as.matrix()
+      sig_mat[is.na(sig_mat)] <- ""
+
+      # -log10(p_adj) matrix
+      neglogp_mat <- summary_df %>%
+        dplyr::select(metric_clean, clinical_var, neg_log10_p) %>%
+        tidyr::pivot_wider(names_from = clinical_var, values_from = neg_log10_p) %>%
+        tibble::column_to_rownames("metric_clean") %>%
+        as.matrix()
+      neglogp_mat[is.na(neglogp_mat)] <- 0
+
+      n_metrics <- nrow(eta2_mat)
+      n_vars <- ncol(eta2_mat)
+
+      # =====================================================================
+      # Significance heatmap: -log10(BH-adjusted p) with star overlays
+      # =====================================================================
+      path_sig <- file.path(output_dir, "clinical_params_summary_heatmap.pdf")
+      grDevices::pdf(path_sig,
+                     width = max(8, n_vars * 1.2 + 3),
+                     height = max(6, n_metrics * 0.4 + 2))
+      tryCatch({
+        pheatmap::pheatmap(
+          neglogp_mat,
+          color = viridis::viridis(100, option = "D"),
+          scale = "row",
+          cluster_rows = TRUE,
+          cluster_cols = TRUE,
+          display_numbers = sig_mat,
+          number_color = "black",
+          fontsize_number = 10,
+          fontsize_row = 8,
+          fontsize_col = 9,
+          main = sprintf("Clinical Variable Associations with Network Metrics (%s)\n[-log10(p_adj), Z-scored by metric, stars = BH significance]",
+                         tissue_label),
+          angle_col = 45
         )
+      }, error = function(e) {
+        log_warning(sprintf("Significance pheatmap failed: %s", e$message))
+      })
+      grDevices::dev.off()
+      figures$summary_heatmap <- path_sig
 
-      path <- file.path(output_dir, "clinical_params_effect_size_heatmap.pdf")
-      save_plot(path, p_effect,
-                width = max(10, length(available_metrics) * 0.7),
-                height = max(5, length(unique(summary_df$clinical_var)) * 0.8))
-      figures$effect_size_heatmap <- path
+      # =====================================================================
+      # Effect-size heatmap: RAW eta-squared with star overlays
+      # =====================================================================
+      path_raw <- file.path(output_dir, "clinical_params_effect_size_heatmap_raw.pdf")
+      grDevices::pdf(path_raw,
+                     width = max(8, n_vars * 1.2 + 3),
+                     height = max(6, n_metrics * 0.4 + 2))
+      tryCatch({
+        pheatmap::pheatmap(
+          eta2_mat,
+          color = viridis::viridis(100, option = "D"),
+          scale = "none",
+          cluster_rows = TRUE,
+          cluster_cols = TRUE,
+          display_numbers = sig_mat,
+          number_color = "black",
+          fontsize_number = 10,
+          fontsize_row = 8,
+          fontsize_col = 9,
+          main = sprintf("Effect Sizes: All Clinical Variables vs Network Metrics (%s)\n[Raw eta-sq / rho-sq, stars = BH significance]",
+                         tissue_label),
+          angle_col = 45
+        )
+      }, error = function(e) {
+        log_warning(sprintf("Raw effect size pheatmap failed: %s", e$message))
+      })
+      grDevices::dev.off()
+      figures$effect_size_heatmap_raw <- path_raw
+
+      # =====================================================================
+      # Effect-size heatmap: Z-scored by metric (row) with star overlays
+      # =====================================================================
+      path_zscore <- file.path(output_dir, "clinical_params_effect_size_heatmap.pdf")
+      grDevices::pdf(path_zscore,
+                     width = max(8, n_vars * 1.2 + 3),
+                     height = max(6, n_metrics * 0.4 + 2))
+      tryCatch({
+        pheatmap::pheatmap(
+          eta2_mat,
+          color = viridis::viridis(100, option = "D"),
+          scale = "row",
+          cluster_rows = TRUE,
+          cluster_cols = TRUE,
+          display_numbers = sig_mat,
+          number_color = "black",
+          fontsize_number = 10,
+          fontsize_row = 8,
+          fontsize_col = 9,
+          main = sprintf("Effect Sizes: All Clinical Variables vs Network Metrics (%s)\n[Z-scored by metric, stars = BH significance]",
+                         tissue_label),
+          angle_col = 45
+        )
+      }, error = function(e) {
+        log_warning(sprintf("Z-scored effect size pheatmap failed: %s", e$message))
+      })
+      grDevices::dev.off()
+      figures$effect_size_heatmap <- path_zscore
 
       # Save CSV summary
       write.csv(summary_df %>% dplyr::select(clinical_var, metric, p_value,
@@ -5316,11 +5798,11 @@ generate_clinical_parameter_figures <- function(plot_df, output_dir, cfg) {
                 row.names = FALSE)
       figures$summary_csv <- file.path(output_dir, "clinical_params_summary.csv")
 
-      log_message("  Saved clinical parameter summary heatmaps and CSV")
+      log_message(sprintf("  Saved clinical parameter summary heatmaps and CSV (%s)", tissue_label))
     }
   }, error = function(e) log_warning(sprintf("Summary heatmap failed: %s", e$message)))
 
-  log_message(sprintf("  Generated %d clinical parameter figures", length(figures)))
+  log_message(sprintf("  Generated %d clinical parameter figures (%s)", length(figures), tissue_label))
 
   figures
 }
@@ -5484,7 +5966,7 @@ generate_bimodal_investigation <- function(plot_df, prediction_results, output_d
 
       # Non-Stable only histogram
       ns_df <- var_df %>%
-        dplyr::filter(actual_outcome == "Non-Stable")
+        dplyr::filter(status_3mo == "Non-Stable")
 
       if (nrow(ns_df) >= 5) {
         p_ns <- ggplot2::ggplot(ns_df,
@@ -5569,7 +6051,7 @@ generate_bimodal_investigation <- function(plot_df, prediction_results, output_d
     pred_analysis <- pred_df %>%
       dplyr::select(-dplyr::any_of("status_3mo")) %>%
       dplyr::left_join(patient_clinical, by = "sample_id") %>%
-      dplyr::filter(actual_outcome == "Non-Stable")
+      dplyr::filter(status_3mo %in% c("Borderline", "Reject"))
 
     if (nrow(pred_analysis) >= 5) {
       results <- list()
