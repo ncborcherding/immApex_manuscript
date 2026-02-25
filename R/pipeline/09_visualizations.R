@@ -100,7 +100,8 @@ get_all_network_metrics <- function() {
 #' @return Path to saved summary CSV
 #' @keywords internal
 generate_resid_metric_summary <- function(plot_df, output_dir, analysis_type,
-                                           grouping_var = "status_3mo", cfg = NULL) {
+                                           grouping_var = "status_3mo", cfg = NULL,
+                                           stat_results = NULL) {
 
   resid_cols <- grep("_resid$", names(plot_df), value = TRUE)
   if (length(resid_cols) == 0) {
@@ -116,10 +117,26 @@ generate_resid_metric_summary <- function(plot_df, output_dir, analysis_type,
 
       groups <- unique(valid[[grouping_var]])
 
-      # KW test
-      kw_p <- tryCatch({
-        kruskal.test(as.formula(paste0("`", metric, "` ~ `", grouping_var, "`")), valid)$p.value
-      }, error = function(e) NA_real_)
+      # Extract mixed-effects p-value from pre-computed statistics
+      # For clinical grouping, use stat_results$clinical; for tissue, use stat_results$tissue
+      mixed_p <- NA_real_
+      mixed_p_bh <- NA_real_
+      if (grouping_var == "status_3mo") {
+        # Try the base metric name (strip _resid suffix for lookup)
+        base_metric <- gsub("_resid$", "", metric)
+        mixed_p <- extract_stat_p(stat_results, metric, "clinical", p_field = "mixed_p_value")
+        if (is.na(mixed_p)) mixed_p <- extract_stat_p(stat_results, base_metric, "clinical", p_field = "mixed_p_value")
+        mixed_p_bh <- extract_stat_p(stat_results, metric, "clinical", p_field = "mixed_p_bh_across_metrics")
+        if (is.na(mixed_p_bh)) mixed_p_bh <- extract_stat_p(stat_results, base_metric, "clinical", p_field = "mixed_p_bh_across_metrics")
+        # Fallback: compute inline if stat_results unavailable
+        if (is.na(mixed_p)) {
+          mixed_p <- compute_mixed_p(valid, metric, grouping_var)
+        }
+      } else if (grouping_var == "tissue") {
+        base_metric <- gsub("_resid$", "", metric)
+        mixed_p <- extract_stat_p(stat_results, metric, "tissue", p_field = "p_value")
+        if (is.na(mixed_p)) mixed_p <- extract_stat_p(stat_results, base_metric, "tissue", p_field = "p_value")
+      }
 
       # Group means
       group_means <- valid %>%
@@ -146,26 +163,13 @@ generate_resid_metric_summary <- function(plot_df, output_dir, analysis_type,
                             "PBMC > Kidney", "Kidney > PBMC")
       }
 
-      # Mixed-effects p-value for clinical comparisons
-      mixed_p <- NA_real_
-      if (grouping_var == "status_3mo" && "sample_id" %in% names(valid)) {
-        mixed_p <- tryCatch({
-          formula_str <- paste0("`", metric, "` ~ status_3mo + tissue + timepoint + (1|sample_id)")
-          model <- lme4::lmer(as.formula(formula_str), data = valid, REML = FALSE)
-          anova_result <- car::Anova(model, type = "III")
-          if ("status_3mo" %in% rownames(anova_result)) {
-            anova_result["status_3mo", "Pr(>Chisq)"]
-          } else NA_real_
-        }, error = function(e) NA_real_)
-      }
-
       row <- data.frame(
         metric = metric,
         metric_clean = gsub("_resid$", "", metric),
         analysis = analysis_type,
         n = nrow(valid),
-        kw_p = kw_p,
         mixed_effects_p = mixed_p,
+        mixed_effects_p_bh = mixed_p_bh,
         cohens_d = d_val,
         effect_size = dplyr::case_when(
           abs(d_val) >= 0.8 ~ "Large",
@@ -442,13 +446,15 @@ log_message("══════════════════════�
   # Clinical outcome summary
   tryCatch({
     generate_resid_metric_summary(plot_df, summary_dir, "clinical_outcome",
-                                   grouping_var = "status_3mo", cfg = cfg)
+                                   grouping_var = "status_3mo", cfg = cfg,
+                                   stat_results = stat_results)
   }, error = function(e) log_warning(sprintf("Clinical outcome summary failed: %s", e$message)))
 
   # Tissue comparison summary
   tryCatch({
     generate_resid_metric_summary(plot_df, summary_dir, "tissue_comparison",
-                                   grouping_var = "tissue", cfg = cfg)
+                                   grouping_var = "tissue", cfg = cfg,
+                                   stat_results = stat_results)
   }, error = function(e) log_warning(sprintf("Tissue comparison summary failed: %s", e$message)))
 
   # Per-timepoint clinical summaries
@@ -457,7 +463,8 @@ log_message("══════════════════════�
       tp_data <- plot_df %>% dplyr::filter(timepoint == tp)
       generate_resid_metric_summary(tp_data, summary_dir,
                                      sprintf("clinical_T%d", tp),
-                                     grouping_var = "status_3mo", cfg = cfg)
+                                     grouping_var = "status_3mo", cfg = cfg,
+                                     stat_results = stat_results)
     }, error = function(e) NULL)
   }
 
@@ -467,7 +474,8 @@ log_message("══════════════════════�
       tiss_data <- plot_df %>% dplyr::filter(tissue == tiss)
       generate_resid_metric_summary(tiss_data, summary_dir,
                                      sprintf("clinical_%s", tolower(tiss)),
-                                     grouping_var = "status_3mo", cfg = cfg)
+                                     grouping_var = "status_3mo", cfg = cfg,
+                                     stat_results = stat_results)
     }, error = function(e) NULL)
   }
 
@@ -519,15 +527,9 @@ generate_clinical_outcome_figures <- function(plot_df, stat_results, output_dir)
         ) %>%
         dplyr::filter(!is.na(patient_mean))
 
-      # Mixed-effects model for proper repeated measures p-value
-      mixed_p <- tryCatch({
-        formula_str <- paste0(metric, " ~ status_3mo + tissue + timepoint + log_n_nodes + (1|sample_id)")
-        model <- lme4::lmer(as.formula(formula_str), data = plot_df, REML = FALSE)
-        anova_result <- car::Anova(model, type = "III")
-        if ("status_3mo" %in% rownames(anova_result)) {
-          anova_result["status_3mo", "Pr(>Chisq)"]
-        } else NA
-      }, error = function(e) NA)
+      # Extract mixed-effects p-value from pre-computed statistics
+      mixed_p <- extract_stat_p(stat_results, metric, "clinical", p_field = "mixed_p_value")
+      mixed_p_bh <- extract_stat_p(stat_results, metric, "clinical", p_field = "mixed_p_bh_across_metrics")
 
       # Pairwise comparisons with BH correction on patient means
       pairwise_results <- tryCatch({
@@ -566,8 +568,8 @@ generate_clinical_outcome_figures <- function(plot_df, stat_results, output_dir)
         ggplot2::scale_fill_manual(values = OUTCOME_COLORS) +
         ggplot2::labs(
           title = sprintf("%s by Clinical Outcome", gsub("_", " ", tools::toTitleCase(metric))),
-          subtitle = sprintf("Mixed-model p = %.3f | Cohen's d = %.2f (%s)",
-                             mixed_p %||% NA, d, d_interp),
+          subtitle = sprintf("Mixed-model p = %.3f (BH-adj = %.3f) | Cohen's d = %.2f (%s)",
+                             mixed_p %||% NA, mixed_p_bh %||% NA, d, d_interp),
           x = "Clinical Outcome (3 months)",
           y = gsub("_", " ", tools::toTitleCase(metric))
         ) +
@@ -1171,17 +1173,24 @@ generate_tissue_figures_single <- function(plot_df, stat_results, output_dir) {
       pbmc_means <- patient_tissue$patient_mean[patient_tissue$tissue == "PBMC"]
       kidney_means <- patient_tissue$patient_mean[patient_tissue$tissue == "Kidney"]
 
-      # Paired test for patients with both tissues
+      # Use pre-computed paired p-value from statistics module
+      paired_p <- extract_stat_p(stat_results, metric, "tissue", p_field = "paired_p_value")
+
+      # Paired data for visualization lines
       paired_df <- patient_tissue %>%
         tidyr::pivot_wider(id_cols = sample_id, names_from = tissue, values_from = patient_mean) %>%
         dplyr::filter(!is.na(PBMC), !is.na(Kidney))
 
-      paired_p <- if (nrow(paired_df) >= 5) {
-        tryCatch(wilcox.test(paired_df$PBMC, paired_df$Kidney, paired = TRUE)$p.value, error = function(e) NA)
-      } else NA
+      # Fallback: compute paired test if stat_results unavailable
+      if (is.na(paired_p) && nrow(paired_df) >= 5) {
+        paired_p <- tryCatch(wilcox.test(paired_df$PBMC, paired_df$Kidney, paired = TRUE)$p.value, error = function(e) NA)
+      }
 
-      # Unpaired test on all patient means
-      unpaired_p <- tryCatch(wilcox.test(pbmc_means, kidney_means)$p.value, error = function(e) NA)
+      # Also get unpaired reference from stat_results
+      unpaired_p <- extract_stat_p(stat_results, metric, "tissue", p_field = "unpaired_p_value")
+      if (is.na(unpaired_p)) {
+        unpaired_p <- tryCatch(wilcox.test(pbmc_means, kidney_means)$p.value, error = function(e) NA)
+      }
       d <- cohens_d(pbmc_means, kidney_means)
       d_interp <- interpret_cohens_d(d)
 
@@ -1256,7 +1265,14 @@ generate_tissue_figures_single <- function(plot_df, stat_results, output_dir) {
 
     for (metric in available[1:min(4, length(available))]) {
       tryCatch({
-        kw_p <- kruskal.test(as.formula(paste(metric, "~ status_3mo")), tissue_df)$p.value
+        # Use pre-computed tissue-stratified mixed-model p-value
+        mixed_p <- extract_stat_p(stat_results, metric, "clinical",
+                                   tissue = tiss, p_field = "p_value")
+        # Fallback: compute mixed model inline
+        if (is.na(mixed_p)) {
+          mixed_p <- compute_mixed_p(tissue_df, metric, "status_3mo",
+                                      covariates = c("timepoint", "log_n_nodes"))
+        }
 
         p <- ggplot2::ggplot(tissue_df, ggplot2::aes(x = status_3mo, y = .data[[metric]], fill = status_3mo)) +
           ggplot2::geom_violin(alpha = 0.7) +
@@ -1265,7 +1281,7 @@ generate_tissue_figures_single <- function(plot_df, stat_results, output_dir) {
           ggplot2::scale_fill_manual(values = OUTCOME_COLORS) +
           ggplot2::labs(
             title = sprintf("%s: %s Only", tiss, gsub("_", " ", tools::toTitleCase(metric))),
-            subtitle = sprintf("Kruskal-Wallis p = %.4f", kw_p),
+            subtitle = sprintf("Mixed-model p = %.4f", mixed_p %||% NA),
             x = "Clinical Outcome",
             y = gsub("_", " ", metric)
           ) +
@@ -1326,7 +1342,7 @@ generate_drtc_figures_single <- function(plot_df, stat_results, output_dir) {
       valid_data <- plot_df %>% dplyr::filter(!is.na(.data[[drtc_col]]), !is.na(status_3mo))
       if (nrow(valid_data) < 20) next
 
-      kw_test <- kruskal.test(as.formula(paste(drtc_col, "~ status_3mo")), valid_data)
+      mixed_p <- compute_mixed_p(valid_data, drtc_col, "status_3mo")
 
       reject_vals <- valid_data[[drtc_col]][valid_data$status_3mo == "Reject"]
       stable_vals <- valid_data[[drtc_col]][valid_data$status_3mo == "Stable"]
@@ -1340,7 +1356,7 @@ generate_drtc_figures_single <- function(plot_df, stat_results, output_dir) {
         ggplot2::scale_fill_manual(values = OUTCOME_COLORS) +
         ggplot2::labs(
           title = sprintf("%s by Clinical Outcome", gsub("_", " ", drtc_col)),
-          subtitle = sprintf("KW p = %.4f | Cohen's d = %.2f (%s)", kw_test$p.value, d, d_interp),
+          subtitle = sprintf("Mixed-model p = %.4f | Cohen's d = %.2f (%s)", mixed_p, d, d_interp),
           x = "Clinical Outcome",
           y = "Fraction"
         ) +
@@ -1371,7 +1387,7 @@ generate_drtc_figures_single <- function(plot_df, stat_results, output_dir) {
         ggplot2::facet_wrap(~tissue) +
         ggplot2::labs(
           title = sprintf("%s by Clinical Outcome", gsub("_", " ", drtc_col)),
-          subtitle = sprintf("KW p = %.4f | Cohen's d = %.2f (%s)", kw_test$p.value, d, d_interp),
+          subtitle = sprintf("Mixed-model p = %.4f | Cohen's d = %.2f (%s)", mixed_p, d, d_interp),
           x = "Clinical Outcome",
           y = "Fraction"
         ) +
@@ -1430,7 +1446,7 @@ generate_drtc_figures_single <- function(plot_df, stat_results, output_dir) {
           dplyr::mutate(cd4_cd8_ratio = .data[[cd4_frac]] / .data[[cd8_frac]])
 
         if (nrow(ratio_df) > 20) {
-          kw_ratio <- kruskal.test(cd4_cd8_ratio ~ status_3mo, ratio_df)
+          mixed_p_ratio <- compute_mixed_p(ratio_df, "cd4_cd8_ratio", "status_3mo")
 
           p <- ggplot2::ggplot(ratio_df, ggplot2::aes(x = status_3mo, y = cd4_cd8_ratio, fill = status_3mo)) +
             ggplot2::geom_violin(alpha = 0.7) +
@@ -1441,7 +1457,7 @@ generate_drtc_figures_single <- function(plot_df, stat_results, output_dir) {
             ggplot2::facet_wrap(~tissue) +
             ggplot2::labs(
               title = "CD4/CD8 DRTC Ratio by Clinical Outcome",
-              subtitle = sprintf("Kruskal-Wallis p = %.4f", kw_ratio$p.value),
+              subtitle = sprintf("Mixed-model p = %.4f", mixed_p_ratio),
               x = "Clinical Outcome",
               y = "CD4/CD8 DRTC Ratio (log scale)"
             ) +
@@ -1546,7 +1562,7 @@ generate_drtc_figures_single <- function(plot_df, stat_results, output_dir) {
       valid_data <- plot_df %>% dplyr::filter(!is.na(.data[[drtc_col]]), !is.na(status_3mo))
       if (nrow(valid_data) < 20) next
 
-      kw_test <- kruskal.test(as.formula(paste(drtc_col, "~ status_3mo")), valid_data)
+      mixed_p <- compute_mixed_p(valid_data, drtc_col, "status_3mo")
 
       reject_vals <- valid_data[[drtc_col]][valid_data$status_3mo == "Reject"]
       stable_vals <- valid_data[[drtc_col]][valid_data$status_3mo == "Stable"]
@@ -1564,7 +1580,7 @@ generate_drtc_figures_single <- function(plot_df, stat_results, output_dir) {
         ggplot2::labs(
           title = sprintf("%s by Clinical Outcome%s", gsub("_", " ", drtc_col),
                           if (is_resid) " (Size-Corrected)" else ""),
-          subtitle = sprintf("KW p = %.4f | Cohen's d = %.2f (%s)", kw_test$p.value, d, d_interp),
+          subtitle = sprintf("Mixed-model p = %.4f | Cohen's d = %.2f (%s)", mixed_p, d, d_interp),
           x = "Clinical Outcome",
           y = y_label
         ) +
@@ -1596,7 +1612,7 @@ generate_drtc_figures_single <- function(plot_df, stat_results, output_dir) {
         ggplot2::labs(
           title = sprintf("%s by Clinical Outcome%s", gsub("_", " ", drtc_col),
                           if (is_resid) " (Size-Corrected)" else ""),
-          subtitle = sprintf("KW p = %.4f | Cohen's d = %.2f (%s)", kw_test$p.value, d, d_interp),
+          subtitle = sprintf("Mixed-model p = %.4f | Cohen's d = %.2f (%s)", mixed_p, d, d_interp),
           x = "Clinical Outcome",
           y = y_label
         ) +
@@ -1618,8 +1634,7 @@ generate_drtc_figures_single <- function(plot_df, stat_results, output_dir) {
       valid_data <- plot_df %>% dplyr::filter(!is.na(.data[[drtc_col]]), !is.na(status_3mo))
       if (nrow(valid_data) < 10) next
 
-      kw_p <- tryCatch(kruskal.test(as.formula(paste(drtc_col, "~ status_3mo")), valid_data)$p.value,
-                         error = function(e) NA)
+      mixed_p <- compute_mixed_p(valid_data, drtc_col, "status_3mo")
 
       reject_vals <- valid_data[[drtc_col]][valid_data$status_3mo == "Reject"]
       stable_vals <- valid_data[[drtc_col]][valid_data$status_3mo == "Stable"]
@@ -1636,7 +1651,7 @@ generate_drtc_figures_single <- function(plot_df, stat_results, output_dir) {
         borderline_mean = mean(border_vals, na.rm = TRUE),
         reject_mean = mean(reject_vals, na.rm = TRUE),
         reject_sd = sd(reject_vals, na.rm = TRUE),
-        kw_p = kw_p,
+        mixed_p = mixed_p,
         cohens_d = d_val,
         direction = ifelse(mean(reject_vals, na.rm = TRUE) > mean(stable_vals, na.rm = TRUE),
                            "Reject > Stable", "Stable > Reject"),
@@ -1646,7 +1661,7 @@ generate_drtc_figures_single <- function(plot_df, stat_results, output_dir) {
 
     if (length(summary_rows) > 0) {
       summary_df <- dplyr::bind_rows(summary_rows) %>%
-        dplyr::arrange(kw_p)
+        dplyr::arrange(mixed_p)
 
       # Save CSV
       write.csv(summary_df, file.path(output_dir, "drtc_comprehensive_summary.csv"), row.names = FALSE)
@@ -1655,7 +1670,7 @@ generate_drtc_figures_single <- function(plot_df, stat_results, output_dir) {
       plot_summary <- summary_df %>%
         dplyr::mutate(
           metric_label = gsub("_", " ", metric),
-          sig = ifelse(kw_p < 0.05, "p < 0.05", "NS"),
+          sig = ifelse(mixed_p < 0.05, "p < 0.05", "NS"),
           metric_type = ifelse(is_residualized, "Residual-Corrected", "Raw")
         )
 
@@ -1770,7 +1785,7 @@ generate_hla_figures_single <- function(plot_df, stat_results, output_dir) {
       hla_df <- plot_df %>% dplyr::filter(!is.na(hla_mismatch_cat))
       if (nrow(hla_df) < 20) next
 
-      kw_p <- kruskal.test(as.formula(paste(metric, "~ hla_mismatch_cat")), hla_df)$p.value
+      kw_p <- compute_mixed_p(hla_df, metric, "hla_mismatch_cat")
 
       p <- ggplot2::ggplot(hla_df, ggplot2::aes(x = hla_mismatch_cat, y = .data[[metric]],
                                                   fill = hla_mismatch_cat)) +
@@ -1780,7 +1795,7 @@ generate_hla_figures_single <- function(plot_df, stat_results, output_dir) {
         ggplot2::scale_fill_viridis_d(option = "D", end = 0.9) +
         ggplot2::labs(
           title = sprintf("%s by HLA Mismatch Level", gsub("_", " ", tools::toTitleCase(metric))),
-          subtitle = sprintf("Kruskal-Wallis p = %.4f", kw_p),
+          subtitle = sprintf("Mixed-model p = %.4f", kw_p),
           x = "HLA Mismatch Category",
           y = gsub("_", " ", metric)
         ) +
@@ -4091,18 +4106,28 @@ generate_supplementary_figures_single <- function(plot_df, stat_results, output_
     tryCatch({
       pval_matrix <- data.frame(metric = available)
 
-      pval_matrix$outcome_kw <- sapply(available, function(m) {
-        tryCatch(kruskal.test(as.formula(paste(m, "~ status_3mo")), plot_df)$p.value,
-                 error = function(e) NA)
+      pval_matrix$outcome_mixed <- sapply(available, function(m) {
+        p <- extract_stat_p(stat_results, m, "clinical", p_field = "mixed_p_value")
+        if (is.na(p)) p <- compute_mixed_p(plot_df, m, "status_3mo")
+        p
       })
 
-      pval_matrix$tissue_wilcox <- sapply(available, function(m) {
-        tryCatch(wilcox.test(plot_df[[m]] ~ plot_df$tissue)$p.value, error = function(e) NA)
+      pval_matrix$tissue_mixed <- sapply(available, function(m) {
+        p <- extract_stat_p(stat_results, m, "tissue", p_field = "p_value")
+        if (is.na(p)) p <- compute_mixed_p(plot_df, m, "tissue",
+                                            covariates = c("timepoint", "log_n_nodes"))
+        p
       })
 
-      pval_matrix$timepoint_kw <- sapply(available, function(m) {
-        tryCatch(kruskal.test(as.formula(paste(m, "~ factor(timepoint)")), plot_df)$p.value,
-                 error = function(e) NA)
+      pval_matrix$timepoint_mixed <- sapply(available, function(m) {
+        p <- if (!is.null(stat_results$temporal[[m]])) {
+          tryCatch(stat_results$temporal[[m]]$p_value, error = function(e) NA_real_)
+        } else {
+          NA_real_
+        }
+        if (is.na(p)) p <- compute_mixed_p(plot_df, m, "timepoint_factor",
+                                            covariates = c("tissue", "log_n_nodes"))
+        p
       })
 
       pval_long <- pval_matrix %>%
@@ -4117,7 +4142,7 @@ generate_supplementary_figures_single <- function(plot_df, stat_results, output_
             TRUE ~ ""
           ),
           comparison = factor(comparison,
-                              levels = c("outcome_kw", "tissue_wilcox", "timepoint_kw"),
+                              levels = c("outcome_mixed", "tissue_mixed", "timepoint_mixed"),
                               labels = c("Clinical Outcome", "Tissue", "Timepoint"))
         )
 
@@ -4305,12 +4330,12 @@ generate_induction_figures <- function(plot_df, output_dir) {
   log_message(sprintf("  Plotting %d metrics for induction analysis", length(available_metrics)))
 
   for (metric in available_metrics) {
-    # Kruskal-Wallis test across induction types
-    kw_test <- tryCatch({
-      kruskal.test(as.formula(paste(metric, "~ induction")), data = induction_df)
-    }, error = function(e) NULL)
+    # Mixed-effects test across induction types (accounts for repeated measures)
+    mixed_p_val <- tryCatch({
+      compute_mixed_p(induction_df, metric, "induction")
+    }, error = function(e) NA_real_)
 
-    if (is.null(kw_test)) next
+    if (is.na(mixed_p_val)) next
 
     # Pairwise comparisons
     pairwise <- tryCatch({
@@ -4330,7 +4355,7 @@ generate_induction_figures <- function(plot_df, output_dir) {
       )) +
       ggplot2::labs(
         title = sprintf("%s by Induction Therapy", gsub("_", " ", tools::toTitleCase(metric))),
-        subtitle = sprintf("Kruskal-Wallis p = %.4f", kw_test$p.value),
+        subtitle = sprintf("Mixed-model p = %.4f", mixed_p_val),
         x = "Induction Therapy",
         y = gsub("_", " ", tools::toTitleCase(metric)),
         caption = "Different immunosuppression strategies affect TCR network structure"
@@ -4693,9 +4718,9 @@ generate_induction_figures <- function(plot_df, output_dir) {
 
     if (nrow(valid_data) < 10) next
 
-    kw_test <- tryCatch({
-      kruskal.test(as.formula(paste(drtc_col, "~ induction")), data = valid_data)
-    }, error = function(e) NULL)
+    mixed_p_drtc <- tryCatch({
+      compute_mixed_p(valid_data, drtc_col, "induction")
+    }, error = function(e) NA_real_)
 
     p <- ggplot2::ggplot(valid_data, ggplot2::aes(x = induction, y = .data[[drtc_col]], fill = induction)) +
       ggplot2::geom_violin(alpha = 0.7, trim = FALSE) +
@@ -4709,7 +4734,7 @@ generate_induction_figures <- function(plot_df, output_dir) {
       )) +
       ggplot2::labs(
         title = sprintf("%s by Induction Therapy", gsub("_", " ", drtc_col)),
-        subtitle = sprintf("Kruskal-Wallis p = %.4f", if (!is.null(kw_test)) kw_test$p.value else NA),
+        subtitle = sprintf("Mixed-model p = %.4f", mixed_p_drtc),
         x = "Induction Therapy",
         y = gsub("_", " ", drtc_col),
         caption = "Donor-reactive T cells may be differently affected by induction type"
@@ -4751,10 +4776,10 @@ generate_induction_figures <- function(plot_df, output_dir) {
         .groups = "drop"
       )
 
-    # Calculate Kruskal-Wallis p-values for each metric
+    # Calculate mixed-model p-values for each metric
     kw_pvals <- sapply(available_summary, function(m) {
       tryCatch({
-        kruskal.test(induction_df[[m]] ~ induction_df$induction)$p.value
+        compute_mixed_p(induction_df, m, "induction")
       }, error = function(e) NA)
     })
 
@@ -4912,18 +4937,13 @@ generate_clinical_parameter_figures <- function(plot_df, output_dir, cfg) {
       metric_df <- var_df %>% dplyr::filter(!is.na(.data[[metric]]))
       if (nrow(metric_df) < 10) next
 
-      # Statistical test: Kruskal-Wallis for >2 groups, Wilcoxon for 2
-      stat_test <- tryCatch({
-        if (n_groups == 2) {
-          wilcox.test(as.formula(paste(metric, "~", cvar$col)), data = metric_df)
-        } else {
-          kruskal.test(as.formula(paste(metric, "~", cvar$col)), data = metric_df)
-        }
-      }, error = function(e) NULL)
+      # Mixed-effects test (accounts for repeated measures per patient)
+      mixed_p_cvar <- tryCatch({
+        compute_mixed_p(metric_df, metric, cvar$col)
+      }, error = function(e) NA_real_)
 
-      test_label <- if (!is.null(stat_test)) {
-        test_name <- if (n_groups == 2) "Wilcoxon" else "Kruskal-Wallis"
-        sprintf("%s p = %.4f", test_name, stat_test$p.value)
+      test_label <- if (!is.na(mixed_p_cvar)) {
+        sprintf("Mixed-model p = %.4f", mixed_p_cvar)
       } else {
         ""
       }
@@ -4991,14 +5011,10 @@ generate_clinical_parameter_figures <- function(plot_df, output_dir, cfg) {
             .groups = "drop"
           )
 
-        # KW p-values
+        # Mixed-model p-values
         kw_pvals <- sapply(avail_summary, function(m) {
           tryCatch({
-            if (n_groups == 2) {
-              wilcox.test(var_df[[m]] ~ var_df[[cvar$col]])$p.value
-            } else {
-              kruskal.test(var_df[[m]] ~ var_df[[cvar$col]])$p.value
-            }
+            compute_mixed_p(var_df, m, cvar$col)
           }, error = function(e) NA)
         })
 
@@ -5187,17 +5203,11 @@ generate_clinical_parameter_figures <- function(plot_df, output_dir, cfg) {
         if (all(is.na(metric_vals)) || sum(!is.na(metric_vals)) < 10) next
 
         p_val <- tryCatch({
-          if (n_groups == 2) {
-            grps <- unique(var_df[[cvar$col]])
-            x <- metric_vals[var_df[[cvar$col]] == grps[1]]
-            y <- metric_vals[var_df[[cvar$col]] == grps[2]]
-            wilcox.test(x, y)$p.value
-          } else {
-            kruskal.test(metric_vals ~ factor(var_df[[cvar$col]]))$p.value
-          }
+          compute_mixed_p(var_df, metric, cvar$col)
         }, error = function(e) NA_real_)
 
         # Effect size: eta-squared approximation from KW H-statistic
+        # (kept as descriptive measure; p-value above uses mixed model)
         eta2 <- tryCatch({
           kw <- kruskal.test(metric_vals ~ factor(var_df[[cvar$col]]))
           (kw$statistic - n_groups + 1) / (sum(!is.na(metric_vals)) - n_groups)
@@ -7296,12 +7306,15 @@ generate_size_normalization_comparison <- function(unified_df, cfg, output_dir =
 
           if (!col %in% colnames(unified_df)) next
 
-          # Kruskal-Wallis test
+          # Mixed-effects model test
+          mixed_p_eff <- tryCatch({
+            compute_mixed_p(unified_df, col, "status_3mo")
+          }, error = function(e) NA_real_)
+
+          # Effect size (eta-squared approximation from KW, descriptive only)
           kw <- tryCatch({
             kruskal.test(unified_df[[col]] ~ unified_df$status_3mo)
           }, error = function(e) NULL)
-
-          # Effect size (eta-squared approximation)
           eta_sq <- if (!is.null(kw)) {
             kw$statistic / (nrow(unified_df) - 1)
           } else NA_real_
@@ -7310,7 +7323,7 @@ generate_size_normalization_comparison <- function(unified_df, cfg, output_dir =
             metric = metric,
             version = version,
             kw_chi_sq = if (!is.null(kw)) kw$statistic else NA_real_,
-            kw_p = if (!is.null(kw)) kw$p.value else NA_real_,
+            kw_p = mixed_p_eff,
             effect_size = eta_sq
           )
         }
@@ -7873,15 +7886,15 @@ generate_network_clinical_pca <- function(unified_df, cfg, output_dir = NULL,
   # 7. PC1 vs OUTCOME BOX PLOT
   # ---------------------------------------------------------------------------
 
-  # Test if PC1 separates outcomes
+  # Test if PC1 separates outcomes (mixed-effects model for repeated measures)
   if (length(unique(scores$outcome)) >= 2) {
-    kw_pc1 <- tryCatch({
-      kruskal.test(PC1 ~ outcome, data = scores)
-    }, error = function(e) NULL)
+    mixed_p_pc1 <- tryCatch({
+      compute_mixed_p(scores, "PC1", "outcome")
+    }, error = function(e) NA_real_)
 
-    kw_pc2 <- tryCatch({
-      kruskal.test(PC2 ~ outcome, data = scores)
-    }, error = function(e) NULL)
+    mixed_p_pc2 <- tryCatch({
+      compute_mixed_p(scores, "PC2", "outcome")
+    }, error = function(e) NA_real_)
 
     # Create box plots for PC scores by outcome
     pc_long <- scores %>%
@@ -7894,9 +7907,8 @@ generate_network_clinical_pca <- function(unified_df, cfg, output_dir = NULL,
       ggplot2::scale_fill_manual(values = outcome_colors) +
       ggplot2::labs(
         title = "Principal Component Scores by Outcome",
-        subtitle = sprintf("Kruskal-Wallis: PC1 p=%.3f, PC2 p=%.3f",
-                           ifelse(!is.null(kw_pc1), kw_pc1$p.value, NA),
-                           ifelse(!is.null(kw_pc2), kw_pc2$p.value, NA)),
+        subtitle = sprintf("Mixed-model: PC1 p=%.3f, PC2 p=%.3f",
+                           mixed_p_pc1, mixed_p_pc2),
         x = "Outcome",
         y = "PC Score"
       ) +
@@ -7907,8 +7919,8 @@ generate_network_clinical_pca <- function(unified_df, cfg, output_dir = NULL,
     save_plot(path, p_pc_box, width = 10, height = 5)
     results$figures$pc_boxplots <- path
 
-    results$pca_results$kw_pc1 <- kw_pc1
-    results$pca_results$kw_pc2 <- kw_pc2
+    results$pca_results$mixed_p_pc1 <- mixed_p_pc1
+    results$pca_results$mixed_p_pc2 <- mixed_p_pc2
   }
 
   # ---------------------------------------------------------------------------
@@ -8970,10 +8982,10 @@ generate_network_clinical_pca <- function(unified_df, cfg, output_dir = NULL,
         pc_data <- tiss_data %>% dplyr::filter(PC == pc_name)
         if (nrow(pc_data) < 10) next
 
-        # Kruskal-Wallis test for this PC
-        kw_single <- tryCatch(
-          kruskal.test(score ~ outcome, data = pc_data),
-          error = function(e) list(p.value = NA_real_)
+        # Mixed-effects test for this PC
+        mixed_p_single <- tryCatch(
+          compute_mixed_p(pc_data, "score", "outcome"),
+          error = function(e) NA_real_
         )
 
         p_single <- ggplot2::ggplot(pc_data,
@@ -8986,9 +8998,9 @@ generate_network_clinical_pca <- function(unified_df, cfg, output_dir = NULL,
           ggplot2::scale_fill_manual(values = outcome_colors) +
           ggplot2::labs(
             title = sprintf("%s Score by Outcome: %s", pc_name, tiss),
-            subtitle = sprintf("%s metrics | %.1f%% variance explained | KW p = %.3f | n = %d",
+            subtitle = sprintf("%s metrics | %.1f%% variance explained | Mixed p = %.3f | n = %d",
                                metric_type, var_explained[pc_i],
-                               kw_single$p.value, nrow(pc_data)),
+                               mixed_p_single, nrow(pc_data)),
             x = "Clinical Outcome",
             y = sprintf("%s Score", pc_name)
           ) +
@@ -9071,9 +9083,10 @@ generate_network_clinical_pca <- function(unified_df, cfg, output_dir = NULL,
         pc_tissue_data <- tissue_long %>% dplyr::filter(PC == pc_name)
         if (nrow(pc_tissue_data) < 10) next
 
-        wt_single <- tryCatch(
-          wilcox.test(score ~ tissue, data = pc_tissue_data),
-          error = function(e) list(p.value = NA_real_)
+        mixed_p_tissue_single <- tryCatch(
+          compute_mixed_p(pc_tissue_data, "score", "tissue",
+                          covariates = c("timepoint", "log_n_nodes")),
+          error = function(e) NA_real_
         )
 
         p_tissue_single <- ggplot2::ggplot(pc_tissue_data,
@@ -9086,9 +9099,9 @@ generate_network_clinical_pca <- function(unified_df, cfg, output_dir = NULL,
           ggplot2::scale_fill_manual(values = tissue_colors) +
           ggplot2::labs(
             title = sprintf("%s Score by Tissue", pc_name),
-            subtitle = sprintf("%s metrics | %.1f%% variance explained | Wilcoxon p = %.3f | n = %d",
+            subtitle = sprintf("%s metrics | %.1f%% variance explained | Mixed p = %.3f | n = %d",
                                metric_type, var_explained[pc_i],
-                               wt_single$p.value, nrow(pc_tissue_data)),
+                               mixed_p_tissue_single, nrow(pc_tissue_data)),
             x = "Tissue",
             y = sprintf("%s Score", pc_name)
           ) +
@@ -9191,9 +9204,9 @@ generate_network_clinical_pca <- function(unified_df, cfg, output_dir = NULL,
           pc_ind_data <- ind_long %>% dplyr::filter(PC == pc_name)
           if (nrow(pc_ind_data) < 10) next
 
-          kw_ind <- tryCatch(
-            kruskal.test(score ~ induction_label, data = pc_ind_data),
-            error = function(e) list(p.value = NA_real_)
+          mixed_p_ind <- tryCatch(
+            compute_mixed_p(pc_ind_data, "score", "induction_label"),
+            error = function(e) NA_real_
           )
 
           p_ind_single <- ggplot2::ggplot(pc_ind_data,
@@ -9207,9 +9220,9 @@ generate_network_clinical_pca <- function(unified_df, cfg, output_dir = NULL,
             ggplot2::scale_fill_manual(values = ind_color_map) +
             ggplot2::labs(
               title = sprintf("%s Score by Induction Therapy", pc_name),
-              subtitle = sprintf("%s metrics | %.1f%% variance | KW p = %.3f | n = %d",
+              subtitle = sprintf("%s metrics | %.1f%% variance | Mixed p = %.3f | n = %d",
                                  metric_type, var_explained[pc_i],
-                                 kw_ind$p.value, nrow(pc_ind_data)),
+                                 mixed_p_ind, nrow(pc_ind_data)),
               x = "Induction Therapy",
               y = sprintf("%s Score", pc_name)
             ) +
@@ -9286,9 +9299,9 @@ generate_network_clinical_pca <- function(unified_df, cfg, output_dir = NULL,
             if (nrow(pc_ti_data) < 10 ||
                 length(unique(pc_ti_data$induction_label)) < 2) next
 
-            kw_ti <- tryCatch(
-              kruskal.test(score ~ induction_label, data = pc_ti_data),
-              error = function(e) list(p.value = NA_real_)
+            mixed_p_ti <- tryCatch(
+              compute_mixed_p(pc_ti_data, "score", "induction_label"),
+              error = function(e) NA_real_
             )
 
             p_ti_single <- ggplot2::ggplot(pc_ti_data,
@@ -9302,9 +9315,9 @@ generate_network_clinical_pca <- function(unified_df, cfg, output_dir = NULL,
               ggplot2::scale_fill_manual(values = ind_color_map) +
               ggplot2::labs(
                 title = sprintf("%s Score by Induction: %s", pc_name, tiss),
-                subtitle = sprintf("%s metrics | %.1f%% var | KW p = %.3f | n = %d",
+                subtitle = sprintf("%s metrics | %.1f%% var | Mixed p = %.3f | n = %d",
                                    metric_type, var_explained[pc_i],
-                                   kw_ti$p.value, nrow(pc_ti_data)),
+                                   mixed_p_ti, nrow(pc_ti_data)),
                 x = "Induction Therapy",
                 y = sprintf("%s Score", pc_name)
               ) +
@@ -9504,18 +9517,12 @@ generate_network_clinical_pca <- function(unified_df, cfg, output_dir = NULL,
           tidyr::pivot_longer(cols = dplyr::all_of(pc_cols),
                               names_to = "PC", values_to = "score")
 
-        # Statistical tests per PC
+        # Mixed-effects tests per PC
         stat_labels <- sapply(pc_cols, function(pc) {
-          vals <- scores_valid[[pc]]
-          grps <- scores_valid[[cov$col]]
-          test <- tryCatch({
-            if (n_groups == 2) {
-              wilcox.test(vals ~ grps)
-            } else {
-              kruskal.test(vals ~ grps)
-            }
-          }, error = function(e) NULL)
-          if (!is.null(test)) sprintf("p = %.4f", test$p.value) else ""
+          mixed_p_pc <- tryCatch({
+            compute_mixed_p(scores_valid, pc, cov$col)
+          }, error = function(e) NA_real_)
+          if (!is.na(mixed_p_pc)) sprintf("p = %.4f", mixed_p_pc) else ""
         })
 
         # Create facet labels with p-values
@@ -9952,17 +9959,21 @@ generate_network_clinical_pca <- function(unified_df, cfg, output_dir = NULL,
             perm_p <- perm_res$`Pr(>F)`[1]
           }, error = function(e) NULL)
 
-          # KW test (categorical) or Spearman (continuous)
+          # Mixed-effects test (categorical) or Spearman (continuous)
           stat_p <- NA_real_; effect_size <- NA_real_; test_used <- "none"
           tryCatch({
             if (dv$type == "categorical") {
-              kw <- kruskal.test(pc_scores[valid] ~ factor(vals[valid]))
-              stat_p <- kw$p.value
-              # Epsilon-squared effect size
+              # Build temp df with PC score and clinical var for mixed model
+              temp_df <- scores[valid, , drop = FALSE]
+              temp_df$pc_score <- pc_scores[valid]
+              temp_df[[dv$col]] <- vals[valid]
+              stat_p <- compute_mixed_p(temp_df, "pc_score", dv$col)
+              # Epsilon-squared effect size (descriptive, from KW)
               n <- sum(valid)
+              kw <- kruskal.test(pc_scores[valid] ~ factor(vals[valid]))
               effect_size <- (kw$statistic - n_groups + 1) / (n - n_groups)
               effect_size <- max(0, effect_size)
-              test_used <- ifelse(n_groups == 2, "Wilcoxon", "Kruskal-Wallis")
+              test_used <- ifelse(n_groups == 2, "Mixed (2-group)", "Mixed (>2-group)")
             } else {
               cor_res <- cor.test(pc_scores[valid], as.numeric(vals[valid]),
                                  method = "spearman")
@@ -10112,12 +10123,13 @@ generate_network_clinical_pca <- function(unified_df, cfg, output_dir = NULL,
                 if (dv$type == "categorical") {
                   n_grp <- length(unique(clin_vals[valid]))
                   if (n_grp < 2) next
-                  kw <- kruskal.test(metric_vals[valid] ~ factor(clin_vals[valid]))
+                  mixed_p_lc <- compute_mixed_p(pca_df[valid, , drop = FALSE],
+                                                metric_name, dv$col)
                   loading_clinical_records[[length(loading_clinical_records) + 1]] <-
                     data.frame(PC = pc_name, metric = metric_name,
                                loading = pc_loadings[metric_name],
-                               clinical_var = dv$label, p_value = kw$p.value,
-                               test = "KW", stringsAsFactors = FALSE)
+                               clinical_var = dv$label, p_value = mixed_p_lc,
+                               test = "Mixed", stringsAsFactors = FALSE)
                 } else {
                   cor_res <- cor.test(metric_vals[valid], as.numeric(clin_vals[valid]),
                                      method = "spearman")
@@ -10844,7 +10856,7 @@ generate_viral_figures_single <- function(plot_df, cfg, stat_results = NULL, out
     tryCatch({
       valid_data <- plot_df %>% dplyr::filter(!is.na(EBV_viral_fraction), !is.na(status_3mo))
       if (nrow(valid_data) >= 20) {
-        kw_test <- kruskal.test(EBV_viral_fraction ~ status_3mo, valid_data)
+        mixed_p_ebv <- compute_mixed_p(valid_data, "EBV_viral_fraction", "status_3mo")
 
         reject_vals <- valid_data$EBV_viral_fraction[valid_data$status_3mo == "Reject"]
         stable_vals <- valid_data$EBV_viral_fraction[valid_data$status_3mo == "Stable"]
@@ -10860,7 +10872,7 @@ generate_viral_figures_single <- function(plot_df, cfg, stat_results = NULL, out
           ggplot2::facet_wrap(~tissue) +
           ggplot2::labs(
             title = "EBV Viral TCR Fraction by Clinical Outcome",
-            subtitle = sprintf("KW p = %.4f | Cohen's d = %.2f (%s)", kw_test$p.value, d, d_interp),
+            subtitle = sprintf("Mixed-model p = %.4f | Cohen's d = %.2f (%s)", mixed_p_ebv, d, d_interp),
             x = "Clinical Outcome",
             y = "EBV Viral Fraction"
           ) +
@@ -10883,7 +10895,7 @@ generate_viral_figures_single <- function(plot_df, cfg, stat_results = NULL, out
     tryCatch({
       valid_data <- plot_df %>% dplyr::filter(!is.na(CMV_viral_fraction), !is.na(status_3mo))
       if (nrow(valid_data) >= 20) {
-        kw_test <- kruskal.test(CMV_viral_fraction ~ status_3mo, valid_data)
+        mixed_p_cmv <- compute_mixed_p(valid_data, "CMV_viral_fraction", "status_3mo")
 
         reject_vals <- valid_data$CMV_viral_fraction[valid_data$status_3mo == "Reject"]
         stable_vals <- valid_data$CMV_viral_fraction[valid_data$status_3mo == "Stable"]
@@ -10899,7 +10911,7 @@ generate_viral_figures_single <- function(plot_df, cfg, stat_results = NULL, out
           ggplot2::facet_wrap(~tissue) +
           ggplot2::labs(
             title = "CMV Viral TCR Fraction by Clinical Outcome",
-            subtitle = sprintf("KW p = %.4f | Cohen's d = %.2f (%s)", kw_test$p.value, d, d_interp),
+            subtitle = sprintf("Mixed-model p = %.4f | Cohen's d = %.2f (%s)", mixed_p_cmv, d, d_interp),
             x = "Clinical Outcome",
             y = "CMV Viral Fraction"
           ) +
@@ -11095,8 +11107,9 @@ generate_viral_figures_single <- function(plot_df, cfg, stat_results = NULL, out
         dplyr::filter(!is.na(.data[[viral_col]]), !is.na(tissue), !is.na(status_3mo))
       if (nrow(valid_data) < 20) next
 
-      wt <- tryCatch(wilcox.test(as.formula(paste(viral_col, "~ tissue")), data = valid_data),
-                      error = function(e) NULL)
+      mixed_p_vt <- tryCatch(compute_mixed_p(valid_data, viral_col, "tissue",
+                                             covariates = c("timepoint", "log_n_nodes")),
+                              error = function(e) NA_real_)
 
       virus_label <- gsub("_viral_fraction", "", viral_col)
 
@@ -11108,7 +11121,7 @@ generate_viral_figures_single <- function(plot_df, cfg, stat_results = NULL, out
         ggplot2::facet_wrap(~status_3mo) +
         ggplot2::labs(
           title = sprintf("%s Viral Fraction: PBMC vs Kidney", toupper(virus_label)),
-          subtitle = if (!is.null(wt)) sprintf("Wilcoxon p = %.4f", wt$p.value) else "",
+          subtitle = if (!is.na(mixed_p_vt)) sprintf("Mixed-model p = %.4f", mixed_p_vt) else "",
           x = "Tissue",
           y = sprintf("%s Viral Fraction", toupper(virus_label))
         ) +
@@ -11546,16 +11559,16 @@ generate_network_nonrandomness_figures <- function(unified_df, cfg, output_dir =
 
       if (nrow(plot_data) < 10) next
 
-      # Kruskal-Wallis test
-      kw_test <- tryCatch(
-        kruskal.test(z_value ~ status_3mo, data = plot_data),
-        error = function(e) list(p.value = NA_real_)
+      # Mixed-effects model test (accounts for repeated measures)
+      mixed_p_z <- tryCatch(
+        compute_mixed_p(plot_data, "z_value", "status_3mo"),
+        error = function(e) NA_real_
       )
 
-      p_kw <- if (!is.na(kw_test$p.value)) {
-        sprintf("Kruskal-Wallis p = %.4f", kw_test$p.value)
+      p_kw <- if (!is.na(mixed_p_z)) {
+        sprintf("Mixed-model p = %.4f", mixed_p_z)
       } else {
-        "Kruskal-Wallis test: NA"
+        "Mixed-model test: NA"
       }
 
       metric_label <- gsub("_", " ", tools::toTitleCase(metric_base))
