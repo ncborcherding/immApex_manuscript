@@ -667,15 +667,6 @@ analyze_tissue_overlap <- function(cfg, unified_df) {
     NULL
   })
 
-  # Venn diagrams for clonal overlap by time and status
-  log_message("  Generating Venn diagrams for clonal overlap...")
-  venn_figures <- tryCatch({
-    generate_overlap_venn_diagrams(cfg, unified_df)
-  }, error = function(e) {
-    log_warning(sprintf("Venn diagram generation failed: %s", e$message))
-    list()
-  })
-
   log_message(sprintf("  Overlap analysis: %d comparisons", nrow(overlap_results)))
 
   overlap_results
@@ -972,158 +963,6 @@ generate_drtc_overlap_visualizations <- function(drtc_overlap, output_dir) {
   figures
 }
 
-#' Generate Venn diagrams for clonal overlap by time and status
-#'
-#' Creates Venn diagrams showing PBMC/Kidney clone overlap for total clones,
-#' CD4 DRTC, and CD8 DRTC, stratified by timepoint and clinical status.
-#'
-#' @param cfg Configuration
-#' @param unified_df Unified metrics dataframe
-#' @return List of figure paths
-#' @keywords internal
-generate_overlap_venn_diagrams <- function(cfg, unified_df) {
-
-  if (!requireNamespace("ggVennDiagram", quietly = TRUE) &&
-      !requireNamespace("VennDiagram", quietly = TRUE)) {
-    log_warning("Neither ggVennDiagram nor VennDiagram package available - skipping Venn diagrams")
-    return(list())
-  }
-
-  network_dir <- file.path(cfg$paths$processed_dir, "Networks")
-  output_dir <- file.path(cfg$paths$summary_dir, "TissueOverlap", "venn_diagrams")
-  dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
-
-  figures <- list()
-
-  # Get unique patient-timepoint combinations with status
-  patient_data <- unified_df %>%
-    dplyr::filter(!is.na(status_3mo), !is.na(timepoint)) %>%
-    dplyr::distinct(sample_id, timepoint, status_3mo)
-
-  timepoints <- sort(unique(patient_data$timepoint))
-  statuses <- c("Stable", "Borderline", "Reject")
-
-  use_ggvenn <- requireNamespace("ggVennDiagram", quietly = TRUE)
-
-  for (tp in timepoints) {
-    for (status in statuses) {
-      tryCatch({
-        patients <- patient_data %>%
-          dplyr::filter(timepoint == tp, status_3mo == status) %>%
-          dplyr::pull(sample_id)
-
-        if (length(patients) < 1) next
-
-        # Collect clones across patients for this stratum
-        all_pbmc_clones <- character(0)
-        all_kidney_clones <- character(0)
-        cd4_pbmc_clones <- character(0)
-        cd4_kidney_clones <- character(0)
-        cd8_pbmc_clones <- character(0)
-        cd8_kidney_clones <- character(0)
-
-        for (pid in patients) {
-          pbmc_file <- file.path(network_dir,
-                                 sprintf("%s_tp%02d_PBMC_Network.rds", pid, tp))
-          kidney_file <- file.path(network_dir,
-                                   sprintf("%s_tp%02d_Kidney_Network.rds", pid, tp))
-
-          if (!file.exists(pbmc_file) || !file.exists(kidney_file)) next
-
-          pbmc_net <- tryCatch(readRDS(pbmc_file), error = function(e) NULL)
-          kidney_net <- tryCatch(readRDS(kidney_file), error = function(e) NULL)
-
-          if (is.null(pbmc_net) || is.null(kidney_net)) next
-
-          # Total clones
-          pbmc_nodes <- extract_network_nodes(pbmc_net)
-          kidney_nodes <- extract_network_nodes(kidney_net)
-          # Prefix with patient ID to avoid cross-patient false matches
-          all_pbmc_clones <- c(all_pbmc_clones, paste0(pid, ":", pbmc_nodes))
-          all_kidney_clones <- c(all_kidney_clones, paste0(pid, ":", kidney_nodes))
-
-          # CD4 DRTC clones
-          if (!is.null(pbmc_net$drtc_labels$CD4_DRTC)) {
-            cd4_ids <- intersect(pbmc_net$drtc_labels$CD4_DRTC$amino_acid, pbmc_nodes)
-            cd4_pbmc_clones <- c(cd4_pbmc_clones, paste0(pid, ":", cd4_ids))
-          }
-          if (!is.null(kidney_net$drtc_labels$CD4_DRTC)) {
-            cd4_ids <- intersect(kidney_net$drtc_labels$CD4_DRTC$amino_acid, kidney_nodes)
-            cd4_kidney_clones <- c(cd4_kidney_clones, paste0(pid, ":", cd4_ids))
-          }
-
-          # CD8 DRTC clones
-          if (!is.null(pbmc_net$drtc_labels$CD8_DRTC)) {
-            cd8_ids <- intersect(pbmc_net$drtc_labels$CD8_DRTC$amino_acid, pbmc_nodes)
-            cd8_pbmc_clones <- c(cd8_pbmc_clones, paste0(pid, ":", cd8_ids))
-          }
-          if (!is.null(kidney_net$drtc_labels$CD8_DRTC)) {
-            cd8_ids <- intersect(kidney_net$drtc_labels$CD8_DRTC$amino_acid, kidney_nodes)
-            cd8_kidney_clones <- c(cd8_kidney_clones, paste0(pid, ":", cd8_ids))
-          }
-        }
-
-        # Generate Venn diagrams for each clone type
-        venn_sets <- list(
-          "Total Clones" = list(PBMC = all_pbmc_clones, Kidney = all_kidney_clones),
-          "CD4 DRTC" = list(PBMC = cd4_pbmc_clones, Kidney = cd4_kidney_clones),
-          "CD8 DRTC" = list(PBMC = cd8_pbmc_clones, Kidney = cd8_kidney_clones)
-        )
-
-        for (venn_name in names(venn_sets)) {
-          sets <- venn_sets[[venn_name]]
-          if (length(sets$PBMC) == 0 && length(sets$Kidney) == 0) next
-
-          safe_name <- gsub(" ", "_", tolower(venn_name))
-          filename <- sprintf("venn_T%d_%s_%s.pdf", tp, tolower(status), safe_name)
-
-          if (use_ggvenn) {
-            venn_list <- list(PBMC = sets$PBMC, Kidney = sets$Kidney)
-            p_venn <- ggVennDiagram::ggVennDiagram(venn_list, label = "count",
-                                                     label_alpha = 0, edge_size = 1) +
-              ggplot2::scale_fill_viridis_c(option = "D") +
-              ggplot2::labs(
-                title = sprintf("%s: T%d - %s", venn_name, tp, status),
-                subtitle = sprintf("PBMC: %d | Kidney: %d | Shared: %d",
-                                   length(sets$PBMC), length(sets$Kidney),
-                                   length(intersect(sets$PBMC, sets$Kidney)))
-              ) +
-              ggplot2::theme_void() +
-              ggplot2::theme(
-                plot.title = ggplot2::element_text(hjust = 0.5, size = 14, face = "bold"),
-                plot.subtitle = ggplot2::element_text(hjust = 0.5, size = 10)
-              )
-
-            path <- file.path(output_dir, filename)
-            save_plot(path, p_venn, width = 7, height = 6)
-            figures[[paste0(safe_name, "_T", tp, "_", status)]] <- path
-          } else {
-            # Fallback: use VennDiagram
-            path <- file.path(output_dir, filename)
-            grDevices::pdf(path, width = 7, height = 6)
-            grid::grid.newpage()
-            vd <- VennDiagram::draw.pairwise.venn(
-              area1 = length(sets$PBMC), area2 = length(sets$Kidney),
-              cross.area = length(intersect(sets$PBMC, sets$Kidney)),
-              category = c("PBMC", "Kidney"),
-              fill = c("#0072B2", "#CC79A7"), alpha = 0.5,
-              cat.pos = c(-30, 30), cat.dist = c(0.05, 0.05),
-              main = sprintf("%s: T%d - %s", venn_name, tp, status)
-            )
-            grDevices::dev.off()
-            figures[[paste0(safe_name, "_T", tp, "_", status)]] <- path
-          }
-        }
-      }, error = function(e) {
-        log_warning(sprintf("Venn diagram for T%d %s failed: %s", tp, status, e$message))
-      })
-    }
-  }
-
-  log_message(sprintf("  Generated %d Venn diagrams", length(figures)))
-  figures
-}
-
 #' Generate summary statistics for overlap analysis
 #'
 #' Creates comprehensive summaries of PBMC-Kidney clone overlap including:
@@ -1240,16 +1079,20 @@ generate_overlap_summary <- function(overlap_results, output_dir) {
         .groups = "drop"
       )
 
-    # Test for outcome differences
-    kw_jaccard <- kruskal.test(jaccard_similarity ~ status_3mo,
-                                data = overlap_results %>% dplyr::filter(!is.na(status_3mo)))
-    kw_kidney_unique <- kruskal.test(frac_kidney_unique ~ status_3mo,
-                                      data = overlap_results %>% dplyr::filter(!is.na(status_3mo)))
+    # Test for outcome differences using mixed-effects model
+    # (accounts for repeated measures across timepoints per patient)
+    overlap_test_data <- overlap_results %>% dplyr::filter(!is.na(status_3mo))
+    mixed_p_jaccard <- compute_mixed_p(overlap_test_data, "jaccard_similarity", "status_3mo",
+                                        covariates = c("timepoint"),
+                                        random_effect = "sample_id")
+    mixed_p_kidney_unique <- compute_mixed_p(overlap_test_data, "frac_kidney_unique", "status_3mo",
+                                              covariates = c("timepoint"),
+                                              random_effect = "sample_id")
 
     status_summary <- status_summary %>%
       dplyr::mutate(
-        kw_jaccard_p = kw_jaccard$p.value,
-        kw_kidney_unique_p = kw_kidney_unique$p.value
+        mixed_p_jaccard = mixed_p_jaccard,
+        mixed_p_kidney_unique = mixed_p_kidney_unique
       )
 
     results$by_status <- status_summary
@@ -1273,17 +1116,27 @@ generate_overlap_summary <- function(overlap_results, output_dir) {
         .groups = "drop"
       )
 
-    # Test for interaction effect using linear model
+    # Test for interaction effect using mixed-effects model (accounts for repeated measures)
     interaction_test_jaccard <- tryCatch({
-      model <- lm(jaccard_similarity ~ timepoint * status_3mo,
-                  data = overlap_results %>% dplyr::filter(!is.na(status_3mo)))
-      anova(model)["timepoint:status_3mo", "Pr(>F)"]
+      model <- safe_lmer(
+        jaccard_similarity ~ timepoint * status_3mo + (1|sample_id),
+        data = overlap_results %>% dplyr::filter(!is.na(status_3mo))
+      )
+      if (!is.null(model)) {
+        anova_result <- safe_anova(model, type = 3)
+        extract_anova_p(anova_result, "timepoint:status_3mo")
+      } else NA
     }, error = function(e) NA)
 
     interaction_test_kidney_unique <- tryCatch({
-      model <- lm(frac_kidney_unique ~ timepoint * status_3mo,
-                  data = overlap_results %>% dplyr::filter(!is.na(status_3mo)))
-      anova(model)["timepoint:status_3mo", "Pr(>F)"]
+      model <- safe_lmer(
+        frac_kidney_unique ~ timepoint * status_3mo + (1|sample_id),
+        data = overlap_results %>% dplyr::filter(!is.na(status_3mo))
+      )
+      if (!is.null(model)) {
+        anova_result <- safe_anova(model, type = 3)
+        extract_anova_p(anova_result, "timepoint:status_3mo")
+      } else NA
     }, error = function(e) NA)
 
     tp_status_summary <- tp_status_summary %>%
@@ -1419,7 +1272,10 @@ generate_overlap_visualizations <- function(overlap_results, output_dir, summary
   if ("status_3mo" %in% names(overlap_results)) {
     tryCatch({
       outcome_data <- overlap_results %>% dplyr::filter(!is.na(status_3mo))
-      kw_result <- kruskal.test(jaccard_similarity ~ status_3mo, data = outcome_data)
+      # Use mixed-effects model to account for repeated timepoints per patient
+      mixed_p <- compute_mixed_p(outcome_data, "jaccard_similarity", "status_3mo",
+                                  covariates = c("timepoint"),
+                                  random_effect = "sample_id")
 
       p_outcome_jaccard <- ggplot2::ggplot(outcome_data,
                                             ggplot2::aes(x = status_3mo, y = jaccard_similarity,
@@ -1430,8 +1286,8 @@ generate_overlap_visualizations <- function(overlap_results, output_dir, summary
         ggplot2::scale_fill_manual(values = OUTCOME_COLORS) +
         ggplot2::labs(
           title = "PBMC-Kidney Clone Overlap by Clinical Outcome",
-          subtitle = sprintf("Kruskal-Wallis p = %.4f | Higher overlap = more clonal sharing",
-                            kw_result$p.value),
+          subtitle = sprintf("Mixed-model p = %.4f | Higher overlap = more clonal sharing",
+                            mixed_p %||% NA),
           x = "Clinical Outcome (3 months)",
           y = "Jaccard Similarity"
         ) +
@@ -2372,10 +2228,12 @@ generate_size_by_tissue_plot <- function(unified_df, output_dir, tissue_cols, cf
     plot_df <- unified_df %>%
       dplyr::filter(!is.na(tissue), !is.na(n_nodes))
 
-    # Wilcoxon test for 2-group comparison
+    # Mixed-effects model for tissue comparison (accounts for repeated measures)
+    mixed_p <- compute_mixed_p(plot_df, "n_nodes", "tissue",
+                                covariates = c("timepoint"),
+                                random_effect = "sample_id")
     pbmc_vals <- plot_df$n_nodes[plot_df$tissue == "PBMC"]
     kidney_vals <- plot_df$n_nodes[plot_df$tissue == "Kidney"]
-    test_result <- wilcox.test(pbmc_vals, kidney_vals, exact = FALSE)
     effect <- cohens_d(pbmc_vals, kidney_vals)
 
     p <- ggplot2::ggplot(plot_df, ggplot2::aes(x = tissue, y = n_nodes, fill = tissue)) +
@@ -2387,8 +2245,8 @@ generate_size_by_tissue_plot <- function(unified_df, output_dir, tissue_cols, cf
       ggplot2::scale_y_log10(labels = scales::comma) +
       ggplot2::labs(
         title = "Network Size by Tissue Type",
-        subtitle = sprintf("Wilcoxon p=%.3f, Cohen's d=%.2f (n=%d)",
-                          test_result$p.value, effect, nrow(plot_df)),
+        subtitle = sprintf("Mixed-model p=%.3f, Cohen's d=%.2f (n=%d)",
+                          mixed_p %||% NA, effect, nrow(plot_df)),
         x = "Tissue",
         y = "Number of Clonotypes (log scale)"
       ) +
@@ -2398,13 +2256,14 @@ generate_size_by_tissue_plot <- function(unified_df, output_dir, tissue_cols, cf
     # Add significance annotation
     if (requireNamespace("ggsignif", quietly = TRUE)) {
       y_max <- max(plot_df$n_nodes, na.rm = TRUE)
-      sig_label <- ifelse(test_result$p.value < 0.001, "***",
-                   ifelse(test_result$p.value < 0.01, "**",
-                   ifelse(test_result$p.value < 0.05, "*", "ns")))
+      sig_label <- ifelse(is.na(mixed_p), "NA",
+                   ifelse(mixed_p < 0.001, "***",
+                   ifelse(mixed_p < 0.01, "**",
+                   ifelse(mixed_p < 0.05, "*", "ns"))))
 
       p <- p + ggsignif::geom_signif(
         comparisons = list(c("PBMC", "Kidney")),
-        annotations = sprintf("p=%.3f%s", test_result$p.value, sig_label),
+        annotations = sprintf("p=%.3f%s", mixed_p %||% NA, sig_label),
         y_position = log10(y_max) + 0.15,
         textsize = 4,
         tip_length = 0.02
@@ -2476,8 +2335,14 @@ generate_size_tissue_outcome_plot <- function(unified_df, output_dir, outcome_co
       dplyr::filter(!is.na(status_3mo), !is.na(tissue), !is.na(n_nodes)) %>%
       ensure_status_order(cfg)
 
-    # Run two-way test
-    kruskal_result <- kruskal.test(n_nodes ~ interaction(tissue, status_3mo), data = plot_df)
+    # Mixed-effects interaction test (accounts for repeated measures)
+    interaction_p <- tryCatch({
+      model <- safe_lmer(n_nodes ~ status_3mo * tissue + timepoint + (1|sample_id), data = plot_df)
+      if (!is.null(model)) {
+        anova_result <- safe_anova(model, type = 3)
+        extract_anova_p(anova_result, "status_3mo:tissue")
+      } else NA
+    }, error = function(e) NA)
 
     p <- ggplot2::ggplot(plot_df, ggplot2::aes(x = status_3mo, y = n_nodes, fill = status_3mo)) +
       ggplot2::geom_boxplot(alpha = 0.7, outlier.shape = NA) +
@@ -2487,7 +2352,7 @@ generate_size_tissue_outcome_plot <- function(unified_df, output_dir, outcome_co
       ggplot2::scale_y_log10(labels = scales::comma) +
       ggplot2::labs(
         title = "Network Size by Tissue and Clinical Outcome",
-        subtitle = sprintf("Kruskal-Wallis (tissue × outcome interaction): p=%.3f", kruskal_result$p.value),
+        subtitle = sprintf("Mixed-model (tissue x outcome interaction): p=%.3f", interaction_p %||% NA),
         x = "Clinical Outcome",
         y = "Number of Clonotypes (log scale)"
       ) +
@@ -2538,11 +2403,14 @@ generate_metric_by_outcome_plot <- function(unified_df, output_dir, metric, outc
       return(NULL)
     }
 
-    # Get BH-corrected p-values
-    pvals <- get_bh_corrected_pvalues(plot_df, metric, "status_3mo")
+    # Mixed-effects model p-value (accounts for repeated measures)
+    mixed_p <- compute_mixed_p(plot_df, metric, "status_3mo")
 
-    # Kruskal-Wallis overall test
-    kw_test <- kruskal.test(reformulate("status_3mo", metric), data = plot_df)
+    # Get BH-corrected pairwise p-values on patient-level means
+    patient_summary <- plot_df %>%
+      dplyr::group_by(sample_id, status_3mo) %>%
+      dplyr::summarise(patient_mean = mean(.data[[metric]], na.rm = TRUE), .groups = "drop")
+    pvals <- get_bh_corrected_pvalues(patient_summary, "patient_mean", "status_3mo")
 
     p <- ggplot2::ggplot(plot_df, ggplot2::aes(x = status_3mo, y = .data[[metric]], fill = status_3mo)) +
       ggplot2::geom_violin(alpha = 0.6, trim = FALSE, scale = "width") +
@@ -2551,8 +2419,8 @@ generate_metric_by_outcome_plot <- function(unified_df, output_dir, metric, outc
       ggplot2::scale_fill_manual(values = outcome_cols) +
       ggplot2::labs(
         title = sprintf("%s by Clinical Outcome", metric_title),
-        subtitle = sprintf("Kruskal-Wallis p=%.3f, n=%d | BH-corrected pairwise tests",
-                          kw_test$p.value, nrow(plot_df)),
+        subtitle = sprintf("Mixed-model p=%.3f, n=%d | BH-corrected pairwise tests",
+                          mixed_p %||% NA, nrow(plot_df)),
         x = "Clinical Outcome",
         y = metric_title
       ) +
@@ -2619,10 +2487,12 @@ generate_metric_by_tissue_plot <- function(unified_df, output_dir, metric, tissu
 
     if (nrow(plot_df) < 10) return(NULL)
 
-    # Wilcoxon test
+    # Mixed-effects model for tissue comparison (accounts for repeated measures)
+    mixed_p <- compute_mixed_p(plot_df, metric, "tissue",
+                                covariates = c("timepoint", "log_n_nodes"),
+                                random_effect = "sample_id")
     pbmc_vals <- plot_df[[metric]][plot_df$tissue == "PBMC"]
     kidney_vals <- plot_df[[metric]][plot_df$tissue == "Kidney"]
-    test_result <- wilcox.test(pbmc_vals, kidney_vals, exact = FALSE)
     effect <- cohens_d(pbmc_vals, kidney_vals)
 
     p <- ggplot2::ggplot(plot_df, ggplot2::aes(x = tissue, y = .data[[metric]], fill = tissue)) +
@@ -2632,8 +2502,8 @@ generate_metric_by_tissue_plot <- function(unified_df, output_dir, metric, tissu
       ggplot2::scale_fill_manual(values = tissue_cols) +
       ggplot2::labs(
         title = sprintf("%s by Tissue Type", metric_title),
-        subtitle = sprintf("Wilcoxon p=%.3f, Cohen's d=%.2f (n=%d)",
-                          test_result$p.value, effect, nrow(plot_df)),
+        subtitle = sprintf("Mixed-model p=%.3f, Cohen's d=%.2f (n=%d)",
+                          mixed_p %||% NA, effect, nrow(plot_df)),
         x = "Tissue",
         y = metric_title
       ) +
@@ -2692,12 +2562,15 @@ generate_trajectory_plot <- function(unified_df, output_dir, metric, metric_labe
         .groups = "drop"
       )
 
-    # Test for time × outcome interaction using Kruskal-Wallis at each timepoint
+    # Test for outcome differences at each timepoint using mixed-effects model
+    # (accounts for paired tissue observations per patient)
     timepoints <- unique(plot_df$timepoint)
     pval_by_tp <- sapply(timepoints, function(tp) {
       tp_data <- plot_df %>% dplyr::filter(timepoint == tp)
       if (nrow(tp_data) < 10) return(NA)
-      kruskal.test(reformulate("status_3mo", metric), data = tp_data)$p.value
+      compute_mixed_p(tp_data, metric, "status_3mo",
+                       covariates = c("tissue", "log_n_nodes"),
+                       random_effect = "sample_id")
     })
     names(pval_by_tp) <- timepoints
 

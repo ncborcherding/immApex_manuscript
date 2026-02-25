@@ -599,16 +599,35 @@ run_descriptive_delta_analysis <- function(delta_data, cfg, viz_dir, summary_dir
                               names_to = "metric", values_to = "delta") %>%
           dplyr::mutate(metric = gsub("^delta_", "", metric))
 
+        # Compute per-metric Wilcoxon p-values for facet labels
+        metric_pvals <- dist_data %>%
+          dplyr::group_by(metric) %>%
+          dplyr::summarise(
+            p_value = tryCatch(
+              wilcox.test(delta ~ outcome, exact = FALSE)$p.value,
+              error = function(e) NA_real_
+            ),
+            .groups = "drop"
+          ) %>%
+          dplyr::mutate(
+            p_label = ifelse(is.na(p_value), "",
+                             sprintf("p = %s", formatC(p_value, format = "f", digits = 3)))
+          )
+
+        # Create facet labels with p-values
+        facet_labels <- setNames(
+          paste0(metric_pvals$metric, "\n", metric_pvals$p_label),
+          metric_pvals$metric
+        )
+
         p_dist <- ggplot2::ggplot(dist_data,
                                    ggplot2::aes(x = outcome, y = delta, fill = outcome)) +
           ggplot2::geom_violin(alpha = 0.3, draw_quantiles = c(0.5)) +
           ggplot2::geom_boxplot(width = 0.2, alpha = 0.5, outlier.shape = NA) +
           ggplot2::geom_jitter(width = 0.1, size = 1, alpha = 0.5) +
           ggplot2::geom_hline(yintercept = 0, linetype = "dashed", color = "grey50") +
-          ggpubr::stat_compare_means(method = "wilcox.test", size = 3,
-                                      label = "p.format",
-                                      label.x.npc = "center") +
-          ggplot2::facet_wrap(~ metric, scales = "free_y", ncol = 3) +
+          ggplot2::facet_wrap(~ metric, scales = "free_y", ncol = 3,
+                              labeller = ggplot2::as_labeller(facet_labels)) +
           ggplot2::scale_fill_manual(
             values = c("Stable" = stable_color, "NonStable" = nonstable_color)
           ) +
@@ -647,6 +666,13 @@ run_descriptive_delta_analysis <- function(delta_data, cfg, viz_dir, summary_dir
           metric_df <- tiss_df[, c("sample_id", "outcome", metric_name)]
           names(metric_df)[3] <- "delta"
 
+          # Compute Wilcoxon p-value for annotation
+          wilcox_p <- tryCatch(
+            wilcox.test(delta ~ outcome, data = metric_df, exact = FALSE)$p.value,
+            error = function(e) NA_real_
+          )
+          p_label <- if (!is.na(wilcox_p)) sprintf("Wilcoxon p = %s", formatC(wilcox_p, format = "f", digits = 3)) else ""
+
           p_indiv <- ggplot2::ggplot(metric_df,
                                       ggplot2::aes(x = outcome, y = delta,
                                                     fill = outcome)) +
@@ -656,10 +682,6 @@ run_descriptive_delta_analysis <- function(delta_data, cfg, viz_dir, summary_dir
                                   ggplot2::aes(color = outcome)) +
             ggplot2::geom_hline(yintercept = 0, linetype = "dashed",
                                 color = "grey50") +
-            ggpubr::stat_compare_means(method = "wilcox.test", size = 4,
-                                        label = "p.format",
-                                        label.x.npc = "center",
-                                        label.y.npc = "top") +
             ggplot2::scale_fill_manual(
               values = c("Stable" = stable_color,
                           "NonStable" = nonstable_color),
@@ -675,8 +697,8 @@ run_descriptive_delta_analysis <- function(delta_data, cfg, viz_dir, summary_dir
             ) +
             ggplot2::labs(
               title = sprintf("Delta %s", clean_label),
-              subtitle = sprintf("%s | n=%d paired patients (tp3 - tp0)",
-                                tiss, delta_data$n_paired[[tiss]]),
+              subtitle = sprintf("%s | n=%d paired patients (tp3 - tp0) | %s",
+                                tiss, delta_data$n_paired[[tiss]], p_label),
               x = "Outcome", y = "Delta (tp3 - tp0)", fill = "Outcome"
             ) +
             theme_tcr() +
