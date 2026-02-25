@@ -133,6 +133,38 @@ run_statistics <- function(cfg, unified_df, run_sensitivity = TRUE) {
     results$sensitivity <- run_sensitivity_analysis(cfg, unified_df, available_metrics, output_dir)
   }
 
+  # ---------------------------------------------------------------------------
+  # Cross-metric BH correction
+  # ---------------------------------------------------------------------------
+  # Apply BH correction across all metrics for the clinical mixed-model p-values.
+  # This adjusts for testing 30+ metrics simultaneously.
+  log_message("Applying cross-metric BH correction to clinical mixed-model p-values...")
+  results$clinical <- apply_cross_metric_bh(
+    results$clinical,
+    p_field = "mixed_p_value",
+    adjusted_field = "mixed_p_bh_across_metrics"
+  )
+
+  # Also apply cross-metric BH to tissue-stratified clinical p-values
+  for (tissue_type in c("PBMC", "Kidney")) {
+    tissue_p_values <- sapply(names(results$clinical), function(m) {
+      r <- results$clinical[[m]]
+      if (is.null(r) || is.null(r$tissue_stratified) || is.null(r$tissue_stratified[[tissue_type]])) return(NA_real_)
+      p <- r$tissue_stratified[[tissue_type]]$p_value
+      if (is.null(p)) NA_real_ else as.numeric(p)
+    })
+    tissue_p_adjusted <- p.adjust(tissue_p_values, method = "BH")
+    for (i in seq_along(names(results$clinical))) {
+      m <- names(results$clinical)[i]
+      if (!is.null(results$clinical[[m]]$tissue_stratified[[tissue_type]])) {
+        results$clinical[[m]]$tissue_stratified[[tissue_type]]$p_bh_across_metrics <- tissue_p_adjusted[i]
+      }
+    }
+  }
+
+  log_message(sprintf("  Cross-metric BH applied to %d clinical metrics",
+                      sum(!is.na(sapply(results$clinical, function(x) x$mixed_p_bh_across_metrics)))))
+
   # Save results
   save_statistical_results(results, output_dir)
 
@@ -419,29 +451,54 @@ run_tissue_analysis <- function(analysis_df, metrics) {
 
   for (metric in metrics) {
     tryCatch({
+      # Build paired data: patients with both PBMC and Kidney at same timepoint
+      paired_df <- analysis_df %>%
+        dplyr::filter(!is.na(.data[[metric]])) %>%
+        dplyr::select(sample_id, timepoint, tissue, dplyr::all_of(metric)) %>%
+        tidyr::pivot_wider(
+          id_cols = c(sample_id, timepoint),
+          names_from = tissue,
+          values_from = dplyr::all_of(metric)
+        ) %>%
+        dplyr::filter(!is.na(PBMC), !is.na(Kidney))
+
+      # Also get all values for unpaired reference and effect sizes
       blood_vals <- analysis_df %>%
-        filter(tissue == "PBMC") %>%
-        pull(!!sym(metric))
+        dplyr::filter(tissue == "PBMC", !is.na(.data[[metric]])) %>%
+        dplyr::pull(!!sym(metric))
 
       biopsy_vals <- analysis_df %>%
-        filter(tissue == "Kidney") %>%
-        pull(!!sym(metric))
+        dplyr::filter(tissue == "Kidney", !is.na(.data[[metric]])) %>%
+        dplyr::pull(!!sym(metric))
 
       if (length(blood_vals) < 2 || length(biopsy_vals) < 2) {
         results[[metric]] <- list(error = "Insufficient data")
         next
       }
 
-      # Wilcoxon test
-      wilcox_test <- safe_wilcox(blood_vals, biopsy_vals)
+      # PRIMARY: Paired Wilcoxon test on matched observations
+      paired_test <- NULL
+      paired_p <- NA_real_
+      if (nrow(paired_df) >= 5) {
+        paired_test <- safe_wilcox(paired_df$PBMC, paired_df$Kidney, paired = TRUE)
+        paired_p <- if (!is.null(paired_test)) paired_test$p.value else NA_real_
+      }
 
-      # Effect sizes
+      # SECONDARY: Unpaired Wilcoxon for reference
+      unpaired_test <- safe_wilcox(blood_vals, biopsy_vals)
+      unpaired_p <- if (!is.null(unpaired_test)) unpaired_test$p.value else NA_real_
+
+      # Effect sizes (computed on all available data)
       d <- cohens_d(blood_vals, biopsy_vals)
       cliff <- cliff_delta(blood_vals, biopsy_vals)$estimate
 
       results[[metric]] <- list(
-        wilcox = wilcox_test,
-        p_value = if (!is.null(wilcox_test)) wilcox_test$p.value else NA,
+        paired_wilcox = paired_test,
+        unpaired_wilcox = unpaired_test,
+        p_value = if (!is.na(paired_p)) paired_p else unpaired_p,
+        paired_p_value = paired_p,
+        unpaired_p_value = unpaired_p,
+        n_paired = nrow(paired_df),
         cohens_d = d,
         cliff_delta = cliff,
         effect_interpretation = interpret_cohens_d(d),
@@ -453,8 +510,9 @@ run_tissue_analysis <- function(analysis_df, metrics) {
         n_biopsy = length(biopsy_vals)
       )
 
-      log_message(sprintf("  %s: p = %.4f, Cohen's d = %.3f (%s)",
-                          metric, results[[metric]]$p_value %||% NA, d,
+      log_message(sprintf("  %s: paired p = %.4f (n=%d pairs), unpaired p = %.4f, Cohen's d = %.3f (%s)",
+                          metric, paired_p %||% NA, nrow(paired_df),
+                          unpaired_p %||% NA, d,
                           results[[metric]]$effect_interpretation))
 
     }, error = function(e) {
