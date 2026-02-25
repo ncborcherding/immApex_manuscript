@@ -17,65 +17,40 @@
 # Set global seed for reproducibility in any random operations
 VISUALIZATION_SEED <- 42
 
+#' Safe mean_se that handles small sample sizes gracefully
+#'
+#' Returns mean +/- SE like ggplot2::mean_se, but when n < 3 or SE is NA,
+#' returns a zero-width ribbon (ymin = ymax = mean) instead of NA which
+#' causes ribbons to disappear.
+#' @param x Numeric vector
+#' @param mult Multiplier for SE (default 1)
+#' @return data.frame with y, ymin, ymax
+#' @noRd
+safe_mean_se <- function(x, mult = 1) {
+  x <- x[!is.na(x)]
+  n <- length(x)
+  if (n == 0) return(data.frame(y = NA_real_, ymin = NA_real_, ymax = NA_real_))
+  m <- mean(x)
+  if (n < 3) {
+    return(data.frame(y = m, ymin = m, ymax = m))
+  }
+  se <- sd(x) / sqrt(n)
+  data.frame(y = m, ymin = m - mult * se, ymax = m + mult * se)
+}
+
 # ==============================================================================
 # COMPREHENSIVE METRIC LIST - Helper function
 # ==============================================================================
 
 #' Get all network metrics for comprehensive visualization
 #'
-#' Returns a complete list of all network metrics available for plotting.
-#' This ensures consistent metric coverage across all visualization functions.
+#' Wrapper around the canonical get_metric_definitions() from utils.R.
+#' Returns a flat character vector of all metric names.
 #'
 #' @return Character vector of all metric names
 #' @export
 get_all_network_metrics <- function() {
-
-  # Core Topology (fundamental network properties)
-  core_metrics <- c("modularity", "density", "mean_degree", "giant_comp_frac",
-                    "n_nodes", "n_edges", "log_n_nodes", "log_n_edges")
-
-  # Degree Distribution Metrics
-  degree_metrics <- c("sd_degree", "degree_variance", "degree_cv", "degree_entropy")
-
-  # Strength/Weight Metrics
-  strength_metrics <- c("mean_strength", "sd_strength", "mean_edge_weight",
-                        "strength_variance", "strength_cv")
-
-  # Clustering Metrics
-  clustering_metrics <- c("global_clust_coef", "mean_local_clust", "mean_local_clust_weighted")
-
-  # Component/Community Structure
-  component_metrics <- c("n_components", "n_communities", "max_kcore",
-                         "mean_kcore", "frac_in_max_core")
-
-  # Path/Distance Metrics
-  path_metrics <- c("avg_path_length", "diameter")
-
-  # DRTC (Dominant Repertoire T-Cell) Metrics
-  drtc_metrics <- c("CD8_DRTC_fraction", "CD8_DRTC_connectivity",
-                    "CD4_DRTC_fraction", "CD4_DRTC_connectivity",
-                    "mix_drtc_drtc", "mix_drtc_nond", "DRTC_assortativity")
-
-  # Temporal/Dynamic Metrics
-  temporal_metrics <- c("node_turnover", "node_retention", "edge_jaccard")
-
-  # Size-Adjusted Residuals (controlling for network size)
-  resid_metrics <- c("modularity_resid", "mean_degree_resid", "n_communities_resid",
-                     "giant_comp_frac_resid", "degree_entropy_resid",
-                     "global_clust_coef_resid", "mean_local_clust_resid",
-                     "mean_betweenness_resid", "density_resid")
-
-  # Size-Scaled Metrics
-  scaled_metrics <- c("modularity_scaled_by_size", "mean_degree_scaled_by_size",
-                      "n_communities_scaled_by_size", "giant_comp_frac_scaled_by_size",
-                      "degree_entropy_scaled_by_size")
-
-  # Combine ALL metrics
-  all_metrics <- c(core_metrics, degree_metrics, strength_metrics, clustering_metrics,
-                   component_metrics, path_metrics, drtc_metrics, temporal_metrics,
-                   resid_metrics, scaled_metrics)
-
-  unique(all_metrics)
+  get_metric_definitions()$all
 }
 
 # ==============================================================================
@@ -196,7 +171,7 @@ generate_resid_metric_summary <- function(plot_df, output_dir, analysis_type,
   if (length(summary_rows) == 0) return(NULL)
 
   summary_df <- dplyr::bind_rows(summary_rows) %>%
-    dplyr::arrange(kw_p)
+    dplyr::arrange(mixed_effects_p)
 
   # Save CSV
   csv_path <- file.path(output_dir, sprintf("resid_metrics_summary_%s.csv", analysis_type))
@@ -207,12 +182,12 @@ generate_resid_metric_summary <- function(plot_df, output_dir, analysis_type,
     # Create significance + effect size plot
     plot_data <- summary_df %>%
       dplyr::mutate(
-        neg_log_p = -log10(kw_p + 1e-10),
+        neg_log_p = -log10(pmax(mixed_effects_p, .Machine$double.eps)),
         metric_label = gsub("_", " ", tools::toTitleCase(metric_clean)),
         sig_star = dplyr::case_when(
-          kw_p < 0.001 ~ "***",
-          kw_p < 0.01 ~ "**",
-          kw_p < 0.05 ~ "*",
+          mixed_effects_p < 0.001 ~ "***",
+          mixed_effects_p < 0.01 ~ "**",
+          mixed_effects_p < 0.05 ~ "*",
           TRUE ~ ""
         )
       )
@@ -274,7 +249,6 @@ log_message("══════════════════════�
 
   # Create output directories
   dirs <- list(
-    supplementary = file.path(cfg$paths$viz_dir, "supplementary"),
     clinical_outcome = file.path(cfg$paths$viz_dir, "clinical_outcome"),
     temporal = file.path(cfg$paths$viz_dir, "temporal"),
     tissue = file.path(cfg$paths$viz_dir, "tissue"),
@@ -303,11 +277,11 @@ log_message("══════════════════════�
   figures <- list()
 
   # 1. Clinical outcome figures
-  log_message("[1/16] Generating clinical outcome figures...")
+  log_message("[1/19] Generating clinical outcome figures...")
   figures$clinical <- generate_clinical_outcome_figures(plot_df, stat_results, dirs$clinical_outcome)
 
   # 1b. Outcome forest plot (Cohen's d with CIs, Non-Stable vs Stable)
-  log_message("[1b/16] Generating outcome forest plot...")
+  log_message("[2/19] Generating outcome forest plot...")
   figures$outcome_forest <- tryCatch({
     generate_outcome_forest_plot(plot_df, dirs$clinical_outcome, cfg)
   }, error = function(e) {
@@ -316,7 +290,7 @@ log_message("══════════════════════�
   })
 
   # 1c. Tissue-stratified outcome panels (top metrics by tissue)
-  log_message("[1c/16] Generating tissue-stratified outcome panels...")
+  log_message("[3/19] Generating tissue-stratified outcome panels...")
   figures$outcome_tissue <- tryCatch({
     generate_outcome_tissue_panel(plot_df, dirs$clinical_outcome, cfg)
   }, error = function(e) {
@@ -324,24 +298,46 @@ log_message("══════════════════════�
     list()
   })
 
+  # 1d. Baseline (T0) figures
+  log_message("[4/19] Generating baseline (T0) figures...")
+  dirs$baseline <- file.path(cfg$paths$viz_dir, "baseline")
+  dir.create(dirs$baseline, recursive = TRUE, showWarnings = FALSE)
+  figures$baseline <- tryCatch({
+    generate_baseline_figures(plot_df, dirs$baseline)
+  }, error = function(e) {
+    log_warning(sprintf("Baseline figures failed: %s", e$message))
+    list()
+  })
+
+  # 1e. Longitudinal spaghetti plots (individual trajectories by outcome)
+  log_message("[5/19] Generating longitudinal spaghetti plots...")
+  dirs$spaghetti <- file.path(cfg$paths$viz_dir, "spaghetti_plots")
+  dir.create(dirs$spaghetti, recursive = TRUE, showWarnings = FALSE)
+  figures$spaghetti <- tryCatch({
+    generate_longitudinal_spaghetti_plots(plot_df, dirs$spaghetti)
+  }, error = function(e) {
+    log_warning(sprintf("Spaghetti plots failed: %s", e$message))
+    list()
+  })
+
   # 2. Temporal trajectory figures
-  log_message("[2/16] Generating temporal figures...")
+  log_message("[6/19] Generating temporal figures...")
   figures$temporal <- generate_temporal_figures_single(plot_df, stat_results, dirs$temporal)
 
   # 3. Tissue comparison figures
-  log_message("[3/16] Generating tissue comparison figures...")
+  log_message("[7/19] Generating tissue comparison figures...")
   figures$tissue <- generate_tissue_figures_single(plot_df, stat_results, dirs$tissue)
 
   # 4. DRTC analysis figures
-  log_message("[4/16] Generating DRTC figures...")
+  log_message("[8/19] Generating DRTC figures...")
   figures$drtc <- generate_drtc_figures_single(plot_df, stat_results, dirs$drtc, cfg)
 
   # 5. HLA mismatch figures
-  log_message("[5/16] Generating HLA figures...")
+  log_message("[9/19] Generating HLA figures...")
   figures$hla <- generate_hla_figures_single(plot_df, stat_results, dirs$hla)
 
   # 5b. HLA residual metric summary (per-locus + total, tissue-stratified)
-  log_message("[5b/16] Generating HLA residual summary figures...")
+  log_message("[10/19] Generating HLA residual summary figures...")
   figures$hla_resid_summary <- tryCatch({
     generate_hla_residual_summary(plot_df, dirs$hla, cfg)
   }, error = function(e) {
@@ -350,41 +346,26 @@ log_message("══════════════════════�
   })
 
   # 6. Size analysis and diagnostic figures
-  log_message("[6/16] Generating size analysis figures...")
+  log_message("[11/19] Generating size analysis figures...")
   figures$size <- generate_size_analysis_figures(plot_df, dirs$size_analysis)
 
   # 7. Correlation figures
-  log_message("[7/16] Generating correlation figures...")
+  log_message("[12/19] Generating correlation figures...")
   figures$correlations <- generate_correlation_figures(plot_df, dirs$correlations)
 
   # 8. Prediction figures (if results available)
-  log_message("[8/16] Generating prediction figures...")
+  log_message("[13/19] Generating prediction figures...")
   figures$predictions <- generate_prediction_figures_single(
     plot_df, prediction_results, dirs$predictions
   )
 
-  # 8b. Ensemble modeling schematic (conceptual workflow diagram)
-  log_message("[8b/16] Generating ensemble modeling schematic...")
-  figures$ensemble_schematic <- tryCatch({
-    generate_ensemble_schematic(dirs$hla, cfg)
-  }, error = function(e) {
-    log_warning(sprintf("Ensemble schematic failed: %s", e$message))
-    list()
-  })
-
-  # 9. Supplementary figures
-  log_message("[9/16] Generating supplementary figures...")
-  figures$supplementary <- generate_supplementary_figures_single(
-    plot_df, stat_results, dirs$supplementary
-  )
-
-  # 10. Induction therapy analysis figures
-  log_message("[10/16] Generating induction therapy figures...")
+  # 9. Induction therapy analysis figures
+  log_message("[14/19] Generating induction therapy figures...")
   figures$induction <- generate_induction_figures(plot_df, dirs$induction)
 
-  # 10b. Clinical parameter stratification figures (SupplementalTable2)
+  # 10. Clinical parameter stratification figures (SupplementalTable2)
   if ("etiology_category" %in% names(plot_df)) {
-    log_message("[10b/16] Generating clinical parameter figures...")
+    log_message("[14b/19] Generating clinical parameter figures...")
     dirs$clinical_params <- file.path(cfg$paths$viz_dir, "clinical_params")
     dir.create(dirs$clinical_params, recursive = TRUE, showWarnings = FALSE)
     figures$clinical_params <- tryCatch({
@@ -395,9 +376,9 @@ log_message("══════════════════════�
     })
   }
 
-  # 10c. Bimodal distribution investigation (Non-Stable prediction distribution)
+  # 10b. Bimodal distribution investigation (Non-Stable prediction distribution)
   if (!is.null(prediction_results) && !is.null(prediction_results$patient_predictions)) {
-    log_message("[10c/16] Investigating bimodal prediction distribution...")
+    log_message("[14c/19] Investigating bimodal prediction distribution...")
     figures$bimodal <- tryCatch({
       generate_bimodal_investigation(plot_df, prediction_results, dirs$predictions, cfg)
     }, error = function(e) {
@@ -407,24 +388,14 @@ log_message("══════════════════════�
   }
 
   # 11. Representative network visualizations
-  log_message("[11/16] Generating representative network figures...")
+  log_message("[15/19] Generating representative network figures...")
   figures$representative_networks <- generate_representative_network_figures(
     plot_df, cfg, dirs$representative_networks
   )
 
-  # 12. Size normalization comparison (residualized vs Z-score)
-  log_message("[12/16] Generating size normalization comparison figures...")
-  size_norm_dir <- file.path(cfg$paths$viz_dir, "size_normalization")
-  dir.create(size_norm_dir, recursive = TRUE, showWarnings = FALSE)
-  figures$size_normalization <- tryCatch({
-    generate_size_normalization_comparison(plot_df, cfg, size_norm_dir)
-  }, error = function(e) {
-    log_warning(sprintf("Size normalization comparison failed: %s", e$message))
-    list()
-  })
 
-  # 13. Network-Clinical Landscape PCA Biplot
-  log_message("[13/16] Generating Network-Clinical PCA Landscape...")
+  # 12. Network-Clinical Landscape PCA Biplot
+  log_message("[16/19] Generating Network-Clinical PCA Landscape...")
   figures$pca_landscape <- tryCatch({
     generate_network_clinical_pca(plot_df, cfg)
   }, error = function(e) {
@@ -432,8 +403,8 @@ log_message("══════════════════════�
     list()
   })
 
-  # 14. Network non-randomness visualizations
-  log_message("[14/16] Generating network non-randomness figures...")
+  # 13. Network non-randomness visualizations
+  log_message("[17/19] Generating network non-randomness figures...")
   nonrand_dir <- file.path(cfg$paths$viz_dir, "network_nonrandomness")
   dir.create(nonrand_dir, recursive = TRUE, showWarnings = FALSE)
   figures$network_nonrandomness <- tryCatch({
@@ -443,8 +414,8 @@ log_message("══════════════════════�
     list()
   })
 
-  # 15. Viral (EBV/CMV) analysis figures
-  log_message("[15/16] Generating viral (EBV/CMV) figures...")
+  # 14. Viral (EBV/CMV) analysis figures
+  log_message("[18/19] Generating viral (EBV/CMV) figures...")
   viral_dir <- file.path(cfg$paths$viz_dir, "viral")
   dir.create(viral_dir, recursive = TRUE, showWarnings = FALSE)
   figures$viral <- tryCatch({
@@ -455,9 +426,9 @@ log_message("══════════════════════�
   })
 
   # ---------------------------------------------------------------------------
-  # 16. COMPREHENSIVE RESIDUAL-CORRECTED METRIC SUMMARIES
+  # 15. COMPREHENSIVE RESIDUAL-CORRECTED METRIC SUMMARIES
   # ---------------------------------------------------------------------------
-  log_message("[16/16] Generating comprehensive residual-corrected metric summaries...")
+  log_message("[19/19] Generating comprehensive residual-corrected metric summaries...")
   summary_dir <- file.path(cfg$paths$viz_dir, "metric_summaries")
   dir.create(summary_dir, recursive = TRUE, showWarnings = FALSE)
 
@@ -626,17 +597,37 @@ generate_clinical_outcome_figures <- function(plot_df, stat_results, output_dir)
         ) %>%
         dplyr::filter(!is.na(patient_mean))
 
-      # Calculate tissue-specific p-values with BH correction
-      tissue_pvals <- list()
+      # Compute per-tissue KW omnibus p-values (patient-level means = one per patient)
+      tissue_kw_omnibus <- sapply(c("Kidney", "PBMC"), function(tis) {
+        tis_df <- patient_tissue_summary %>% dplyr::filter(tissue == tis)
+        tryCatch({
+          kruskal.test(patient_mean ~ status_3mo, data = tis_df)$p.value
+        }, error = function(e) NA_real_)
+      })
+      tissue_omnibus_text <- paste(
+        sapply(names(tissue_kw_omnibus), function(tis) {
+          if (!is.na(tissue_kw_omnibus[tis])) {
+            sprintf("%s KW p = %.3f", tis, tissue_kw_omnibus[tis])
+          } else {
+            sprintf("%s: insufficient data", tis)
+          }
+        }), collapse = " | "
+      )
+
+      # Build per-tissue BH-corrected comparison annotations
+      tissue_comparison_text <- list()
       for (tis in c("PBMC", "Kidney")) {
         tis_df <- patient_tissue_summary %>% dplyr::filter(tissue == tis)
         if (nrow(tis_df) >= 10) {
-          pw_tis <- tryCatch({
-            pairwise.wilcox.test(tis_df$patient_mean, tis_df$status_3mo, p.adjust.method = "BH")
-          }, error = function(e) NULL)
-          if (!is.null(pw_tis)) {
-            tissue_pvals[[tis]] <- pw_tis
-          }
+          tis_pvals <- get_bh_corrected_pvalues(tis_df, "patient_mean", "status_3mo")
+          tissue_comparison_text[[tis]] <- paste(
+            sapply(seq_len(nrow(tis_pvals)), function(i) {
+              sprintf("%s v %s: p=%s %s",
+                      tis_pvals$group1[i], tis_pvals$group2[i],
+                      formatC(tis_pvals$p_adj[i], format = "f", digits = 3),
+                      tis_pvals$label[i])
+            }), collapse = "\n"
+          )
         }
       }
 
@@ -650,34 +641,50 @@ generate_clinical_outcome_figures <- function(plot_df, stat_results, output_dir)
         ggplot2::labs(
           title = sprintf("%s by Outcome and Tissue",
                           gsub("_", " ", tools::toTitleCase(metric))),
-          subtitle = "Pairwise Wilcoxon tests with BH correction",
+          subtitle = sprintf("Omnibus: %s | Pairwise: BH-corrected Wilcoxon", tissue_omnibus_text),
           x = "Clinical Outcome (3 months)",
           y = gsub("_", " ", tools::toTitleCase(metric))
         ) +
         theme_tcr() +
         ggplot2::theme(legend.position = "none")
 
-      # Add pairwise comparisons with PROPER BH correction
-      # NOTE: ggpubr's stat_compare_means p.adjust.method is broken per authors
-      # We calculate BH-corrected p-values manually and display them
-      if (requireNamespace("ggsignif", quietly = TRUE)) {
-        # For faceted plots, we add a note about per-tissue comparisons
-        # Calculate overall BH-corrected p-values across all data
-        comparisons <- list(c("Stable", "Borderline"), c("Borderline", "Reject"), c("Stable", "Reject"))
-        pvals_df <- get_bh_corrected_pvalues(patient_tissue_summary, "patient_mean", "status_3mo")
+      # Add BH-corrected pairwise comparisons per tissue using ggsignif
+      # We create separate plots per tissue with add_bh_corrected_comparisons,
+      # or annotate the faceted plot with per-tissue text
+      for (tis in c("PBMC", "Kidney")) {
+        tis_df <- patient_tissue_summary %>% dplyr::filter(tissue == tis)
+        if (nrow(tis_df) >= 10) {
+          tis_pvals <- get_bh_corrected_pvalues(tis_df, "patient_mean", "status_3mo")
+          if (nrow(tis_pvals) > 0) {
+            # Build annotation data frame for this tissue panel
+            y_range <- diff(range(tis_df$patient_mean, na.rm = TRUE))
+            y_max <- max(tis_df$patient_mean, na.rm = TRUE)
 
-        # Add subtitle with BH-corrected p-values
-        pval_text <- paste(sapply(1:nrow(pvals_df), function(i) {
-          sprintf("%s vs %s: p=%s%s",
-                  pvals_df$group1[i], pvals_df$group2[i],
-                  formatC(pvals_df$p_adj[i], format="f", digits=3),
-                  pvals_df$label[i])
-        }), collapse = " | ")
+            annot_df <- data.frame(
+              tissue = tis,
+              x = 2,  # center of 3-level factor
+              y = y_max + 0.05 * y_range,
+              label = paste(
+                sapply(seq_len(nrow(tis_pvals)), function(i) {
+                  sprintf("%s vs %s: p=%s %s",
+                          tis_pvals$group1[i], tis_pvals$group2[i],
+                          formatC(tis_pvals$p_adj[i], format = "f", digits = 3),
+                          tis_pvals$label[i])
+                }), collapse = "\n"
+              ),
+              stringsAsFactors = FALSE
+            )
 
-        p_tissue <- p_tissue +
-          ggplot2::labs(
-            subtitle = sprintf("BH-corrected: %s", pval_text)
-          )
+            p_tissue <- p_tissue +
+              ggplot2::geom_text(
+                data = annot_df,
+                ggplot2::aes(x = x, y = y, label = label),
+                inherit.aes = FALSE,
+                size = 2.8, hjust = 0.5, vjust = 0,
+                lineheight = 1.1
+              )
+          }
+        }
       }
 
       path_tissue <- file.path(output_dir, sprintf("outcome_%s_by_tissue.pdf", metric))
@@ -894,8 +901,10 @@ generate_outcome_tissue_panel <- function(plot_df, output_dir, cfg) {
     top_metrics <- names(sort(effect_sizes, decreasing = TRUE))[1:3]
   } else {
     summary_df <- utils::read.csv(summary_path, stringsAsFactors = FALSE)
+    # Sort by mixed-effects p-value (or kw_p for legacy CSVs)
+    sort_col <- if ("mixed_effects_p" %in% names(summary_df)) "mixed_effects_p" else "kw_p"
     top_metrics <- summary_df %>%
-      dplyr::arrange(kw_p) %>%
+      dplyr::arrange(.data[[sort_col]]) %>%
       dplyr::slice_head(n = 3) %>%
       dplyr::pull(metric)
   }
@@ -1073,7 +1082,7 @@ generate_temporal_figures_single <- function(plot_df, stat_results, output_dir) 
         ggplot2::stat_summary(ggplot2::aes(group = status_3mo), fun = mean,
                               geom = "line", linewidth = 2) +
         ggplot2::stat_summary(ggplot2::aes(group = status_3mo, fill = status_3mo),
-                              fun.data = mean_se, geom = "ribbon", alpha = 0.15, color = NA) +
+                              fun.data = safe_mean_se, geom = "ribbon", alpha = 0.15, color = NA) +
         ggplot2::scale_color_manual(values = OUTCOME_COLORS) +
         ggplot2::scale_fill_manual(values = OUTCOME_COLORS) +
         ggplot2::labs(
@@ -1106,7 +1115,7 @@ generate_temporal_figures_single <- function(plot_df, stat_results, output_dir) 
         ggplot2::stat_summary(ggplot2::aes(group = status_3mo), fun = mean,
                               geom = "line", linewidth = 2) +
         ggplot2::stat_summary(ggplot2::aes(group = status_3mo, fill = status_3mo),
-                              fun.data = mean_se, geom = "ribbon", alpha = 0.15, color = NA) +
+                              fun.data = safe_mean_se, geom = "ribbon", alpha = 0.15, color = NA) +
         ggplot2::scale_color_manual(values = OUTCOME_COLORS) +
         ggplot2::scale_fill_manual(values = OUTCOME_COLORS) +
         ggplot2::facet_wrap(~tissue, labeller = ggplot2::labeller(tissue = facet_labels)) +
@@ -1142,7 +1151,7 @@ generate_temporal_figures_single <- function(plot_df, stat_results, output_dir) 
             ggplot2::stat_summary(ggplot2::aes(group = status_3mo), fun = mean,
                                   geom = "line", linewidth = 2.5) +
             ggplot2::stat_summary(ggplot2::aes(group = status_3mo, fill = status_3mo),
-                                  fun.data = mean_se, geom = "ribbon", alpha = 0.2, color = NA) +
+                                  fun.data = safe_mean_se, geom = "ribbon", alpha = 0.2, color = NA) +
             ggplot2::scale_color_manual(values = OUTCOME_COLORS) +
             ggplot2::scale_fill_manual(values = OUTCOME_COLORS) +
             ggplot2::labs(
@@ -1181,32 +1190,6 @@ generate_temporal_figures_single <- function(plot_df, stat_results, output_dir) 
           color = "Outcome"
         ) +
         theme_tcr()
-
-      path_smooth <- file.path(output_dir, sprintf("temporal_%s_smoothed.pdf", metric))
-      save_plot(path_smooth, p_smooth, width = 12, height = 6)
-      figures[[paste0("smoothed_", metric)]] <- path_smooth
-
-      # =========================================================================
-      # PLOT 6: Timepoint boxplots by tissue
-      # =========================================================================
-      p_timepoint <- ggplot2::ggplot(plot_df, ggplot2::aes(x = factor(timepoint),
-                                                            y = .data[[metric]], fill = status_3mo)) +
-        ggplot2::geom_boxplot(position = position_dodge(0.8), alpha = 0.7, outlier.shape = NA) +
-        ggplot2::geom_point(position = ggplot2::position_jitterdodge(jitter.width = 0.15, dodge.width = 0.8),
-                            alpha = 0.4, size = 1) +
-        ggplot2::scale_fill_manual(values = OUTCOME_COLORS) +
-        ggplot2::facet_wrap(~tissue) +
-        ggplot2::labs(
-          title = sprintf("%s at Each Timepoint", gsub("_", " ", tools::toTitleCase(metric))),
-          x = "Months Post-Transplant",
-          y = gsub("_", " ", metric),
-          fill = "Outcome"
-        ) +
-        theme_tcr()
-
-      path_timepoint <- file.path(output_dir, sprintf("timepoint_boxplot_%s.pdf", metric))
-      save_plot(path_timepoint, p_timepoint, width = 14, height = 6)
-      figures[[paste0("timepoint_", metric)]] <- path_timepoint
 
     }, error = function(e) {
       log_warning(sprintf("Temporal plot for %s failed: %s", metric, e$message))
@@ -1270,28 +1253,6 @@ generate_temporal_slope_analysis <- function(plot_df, output_dir, tissue_dirs) {
       )
 
     if (nrow(slope_df) > 10) {
-      # Overall slope analysis
-      kw_p <- kruskal.test(modularity_slope ~ status_3mo, slope_df)$p.value
-
-      p <- ggplot2::ggplot(slope_df, ggplot2::aes(x = status_3mo, y = modularity_slope, fill = status_3mo)) +
-        ggplot2::geom_hline(yintercept = 0, linetype = "dashed", color = "gray50") +
-        ggplot2::geom_violin(alpha = 0.7) +
-        ggplot2::geom_boxplot(width = 0.15, fill = "white", outlier.shape = NA) +
-        ggplot2::geom_jitter(width = 0.1, alpha = 0.5) +
-        ggplot2::scale_fill_manual(values = OUTCOME_COLORS) +
-        ggplot2::facet_wrap(~tissue) +
-        ggplot2::labs(
-          title = "Modularity Trajectory Slopes by Outcome",
-          subtitle = sprintf("Positive slope = increasing modularity | Kruskal-Wallis p = %.4f (pooled)", kw_p),
-          x = "Clinical Outcome",
-          y = "Modularity Slope (per month)"
-        ) +
-        theme_tcr() +
-        ggplot2::theme(legend.position = "none")
-
-      path_slopes <- file.path(output_dir, "trajectory_slopes_modularity.pdf")
-      save_plot(path_slopes, p, width = 10, height = 6)
-      figures$slopes_modularity <- path_slopes
 
       # Tissue-specific slope tests
       for (tissue_type in c("PBMC", "Kidney")) {
@@ -1831,7 +1792,7 @@ generate_drtc_figures_single <- function(plot_df, stat_results, output_dir, cfg 
         ggplot2::stat_summary(ggplot2::aes(group = status_3mo), fun = mean,
                               geom = "line", linewidth = 2) +
         ggplot2::stat_summary(ggplot2::aes(group = status_3mo, fill = status_3mo),
-                              fun.data = mean_se, geom = "ribbon", alpha = 0.15, color = NA) +
+                              fun.data = safe_mean_se, geom = "ribbon", alpha = 0.15, color = NA) +
         ggplot2::scale_color_manual(values = OUTCOME_COLORS) +
         ggplot2::scale_fill_manual(values = OUTCOME_COLORS) +
         ggplot2::facet_wrap(~tissue) +
@@ -2164,7 +2125,7 @@ generate_hla_figures_single <- function(plot_df, stat_results, output_dir) {
         ggplot2::facet_wrap(~tissue) +
         ggplot2::labs(
           title = sprintf("%s by HLA Mismatch Level", gsub("_", " ", tools::toTitleCase(metric))),
-          subtitle = sprintf("Kruskal-Wallis p = %.4f", kw_p),
+          subtitle = sprintf("Mixed-model p = %.4f", kw_p),
           x = "HLA Mismatch Category",
           y = gsub("_", " ", metric)
         ) +
@@ -4031,579 +3992,7 @@ generate_prediction_figures_single <- function(plot_df, prediction_results, outp
 }
 
 
-# ==============================================================================
-# 8b. ENSEMBLE MODELING SCHEMATIC (Toy Example)
-# ==============================================================================
 
-#' Generate an intuitive toy-example figure explaining the ensemble approach
-#'
-#' Creates a multi-panel ggplot figure using simulated data to show a reader
-#' how the TCR-only, HLA-only, and weighted-average ensemble models work:
-#'
-#' Panel A: Simulated patient data — 8 toy patients with 4 TCR features
-#'          and 1 HLA feature, showing how elastic net shrinks coefficients
-#' Panel B: The two sub-model predictions for each patient
-#' Panel C: The weighted average combination and how it improves separation
-#' Panel D: Toy ROC curves comparing all three approaches
-#'
-#' @param output_dir Output directory for figures
-#' @param cfg Optional config for color palettes
-#' @return List of figure paths
-#' @export
-generate_ensemble_schematic <- function(output_dir, cfg = NULL) {
-
-  figures <- list()
-  dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
-
-  # -------------------------------------------------------------------------
-  # Color palette
-  # -------------------------------------------------------------------------
-  model_cols <- get_colors("model", cfg)
-  feature_cols <- get_colors("feature", cfg)
-
-  tcr_col <- unname(model_cols["Network-Only"])
-  hla_col <- unname(model_cols["HLA-Only"])
-  ens_col <- unname(model_cols["Combined"])
-
-  if (is.null(tcr_col) || is.na(tcr_col)) tcr_col <- "#D55E00"
-  if (is.null(hla_col) || is.na(hla_col)) hla_col <- "#E69F00"
-  if (is.null(ens_col) || is.na(ens_col)) ens_col <- "#2C3E50"
-
-  outcome_cols <- get_colors("binary_outcome", cfg)
-  stable_col   <- unname(outcome_cols["Stable"])
-  nonstable_col <- unname(outcome_cols["Non-Stable"])
-  if (is.null(stable_col)   || is.na(stable_col))   stable_col   <- "#0072B2"
-  if (is.null(nonstable_col) || is.na(nonstable_col)) nonstable_col <- "#D55E00"
-
-  # =========================================================================
-  # FIGURE 1: Toy-example walkthrough (4-panel composite)
-  # =========================================================================
-  tryCatch({
-
-    set.seed(VISUALIZATION_SEED)
-
-    # ----- Simulate toy data (8 patients, 4 TCR + 1 HLA feature) -----
-    n <- 30
-    outcome <- factor(c(rep("Stable", 17), rep("Non-Stable", 13)),
-                      levels = c("Stable", "Non-Stable"))
-    y_bin <- as.integer(outcome == "Non-Stable")
-
-    # TCR features: modularity_resid and transitivity_resid carry signal;
-    # clonotype_diversity_resid and assortativity_resid are noise
-    modularity_resid      <- rnorm(n) - 0.6 * y_bin + rnorm(n, 0, 0.3)
-    transitivity_resid    <- rnorm(n) + 0.5 * y_bin + rnorm(n, 0, 0.3)
-    clonotype_div_resid   <- rnorm(n, 0, 1.2)    # noise
-    assortativity_resid   <- rnorm(n, 0, 1.0)    # noise
-
-    # HLA feature: DR mismatches — weak but additive signal
-    # Sample separately per outcome group so probabilities are valid vectors of length 3
-    dr_mismatches <- integer(n)
-    dr_mismatches[y_bin == 1] <- sample(c(0, 1, 2), sum(y_bin == 1),
-                                         replace = TRUE, prob = c(0.15, 0.35, 0.50))
-    dr_mismatches[y_bin == 0] <- sample(c(0, 1, 2), sum(y_bin == 0),
-                                         replace = TRUE, prob = c(0.45, 0.35, 0.20))
-
-    toy_df <- data.frame(
-      patient = paste0("P", sprintf("%02d", 1:n)),
-      outcome = outcome,
-      y = y_bin,
-      modularity_resid = modularity_resid,
-      transitivity_resid = transitivity_resid,
-      clonotype_div_resid = clonotype_div_resid,
-      assortativity_resid = assortativity_resid,
-      dr_mismatches = dr_mismatches,
-      stringsAsFactors = FALSE
-    )
-
-    # ----- Fit toy models -----
-    # TCR elastic net (simulate coefficient shrinkage)
-    X_tcr <- as.matrix(toy_df[, c("modularity_resid", "transitivity_resid",
-                                    "clonotype_div_resid", "assortativity_resid")])
-    tcr_fit <- tryCatch({
-      glmnet::cv.glmnet(X_tcr, y_bin, family = "binomial", alpha = 0.5,
-                         nfolds = 5, type.measure = "deviance")
-    }, error = function(e) NULL)
-
-    if (!is.null(tcr_fit)) {
-      tcr_pred <- as.numeric(predict(tcr_fit, X_tcr, s = "lambda.min", type = "response"))
-      tcr_coefs <- as.vector(coef(tcr_fit, s = "lambda.min"))
-      tcr_coef_names <- c("(Intercept)", "Modularity", "Transitivity",
-                           "Clonotype Div.", "Assortativity")
-    } else {
-      # Fallback simple logistic
-      tcr_pred <- predict(glm(y ~ modularity_resid + transitivity_resid,
-                               data = toy_df, family = binomial), type = "response")
-      tcr_coefs <- c(0, -0.5, 0.4, 0, 0)
-      tcr_coef_names <- c("(Intercept)", "Modularity", "Transitivity",
-                           "Clonotype Div.", "Assortativity")
-    }
-
-    # HLA logistic regression
-    hla_fit <- glm(y ~ dr_mismatches, data = toy_df, family = binomial)
-    hla_pred <- predict(hla_fit, type = "response")
-
-    # Ensemble (weighted average, w = 0.7 TCR)
-    w <- 0.7
-    ens_pred <- w * tcr_pred + (1 - w) * hla_pred
-
-    toy_df$tcr_pred <- tcr_pred
-    toy_df$hla_pred <- hla_pred
-    toy_df$ens_pred <- ens_pred
-
-    # =====================================================================
-    # Panel A: Elastic Net coefficient shrinkage (bar chart)
-    # =====================================================================
-    coef_df <- data.frame(
-      feature = factor(tcr_coef_names[-1],
-                       levels = tcr_coef_names[-1]),
-      coefficient = tcr_coefs[-1],
-      shrunk = abs(tcr_coefs[-1]) < 0.01
-    )
-
-    panel_a <- ggplot2::ggplot(coef_df, ggplot2::aes(x = feature, y = coefficient,
-                                                       fill = shrunk)) +
-      ggplot2::geom_col(width = 0.6, color = "grey30", linewidth = 0.3) +
-      ggplot2::geom_hline(yintercept = 0, linetype = "solid", color = "grey50") +
-      ggplot2::scale_fill_manual(
-        values = c("FALSE" = tcr_col, "TRUE" = "grey80"),
-        labels = c("FALSE" = "Selected", "TRUE" = "Shrunk to 0"),
-        name = ""
-      ) +
-      ggplot2::labs(
-        title = "A) TCR Sub-Model: Elastic Net Coefficients",
-        subtitle = expression("Regularization (" * alpha * "=0.5) shrinks noise features to zero"),
-        x = "TCR Network Feature",
-        y = expression("Coefficient (" * beta * ")")
-      ) +
-      theme_tcr() +
-      ggplot2::theme(
-        axis.text.x = ggplot2::element_text(angle = 25, hjust = 1, size = 9),
-        legend.position = c(0.85, 0.85),
-        legend.background = ggplot2::element_rect(fill = "white", color = "grey80", linewidth = 0.3),
-        plot.title = ggplot2::element_text(size = 12, face = "bold")
-      )
-
-    # =====================================================================
-    # Panel B: HLA logistic regression (scatter with logistic curve)
-    # =====================================================================
-    # Generate smooth curve for logistic fit
-    dr_seq <- seq(-0.2, 2.2, length.out = 100)
-    hla_curve <- data.frame(
-      dr_mismatches = dr_seq,
-      prob = predict(hla_fit, newdata = data.frame(dr_mismatches = dr_seq),
-                     type = "response")
-    )
-
-    panel_b <- ggplot2::ggplot(toy_df, ggplot2::aes(x = dr_mismatches, y = y)) +
-      ggplot2::geom_jitter(ggplot2::aes(color = outcome), width = 0.08, height = 0.03,
-                            size = 3, alpha = 0.7) +
-      ggplot2::geom_line(data = hla_curve, ggplot2::aes(x = dr_mismatches, y = prob),
-                          color = hla_col, linewidth = 1.5) +
-      ggplot2::scale_color_manual(values = c("Stable" = stable_col,
-                                              "Non-Stable" = nonstable_col),
-                                   name = "Outcome") +
-      ggplot2::scale_x_continuous(breaks = c(0, 1, 2)) +
-      ggplot2::scale_y_continuous(breaks = c(0, 0.25, 0.5, 0.75, 1.0),
-                                   labels = scales::percent_format(accuracy = 1)) +
-      ggplot2::labs(
-        title = "B) HLA Sub-Model: Logistic Regression",
-        subtitle = "Simple unpenalized fit on pre-selected HLA-DR mismatches",
-        x = "HLA-DR Mismatches",
-        y = "P(Non-Stable)"
-      ) +
-      theme_tcr() +
-      ggplot2::theme(
-        legend.position = c(0.2, 0.82),
-        legend.background = ggplot2::element_rect(fill = "white", color = "grey80", linewidth = 0.3),
-        plot.title = ggplot2::element_text(size = 12, face = "bold")
-      )
-
-    # =====================================================================
-    # Panel C: Weighted average ensemble — prediction distributions
-    # =====================================================================
-    pred_long <- rbind(
-      data.frame(model = "TCR-Only", pred = tcr_pred, outcome = outcome,
-                 stringsAsFactors = FALSE),
-      data.frame(model = "HLA-Only", pred = hla_pred, outcome = outcome,
-                 stringsAsFactors = FALSE),
-      data.frame(model = sprintf("Ensemble (w=%.1f)", w),
-                 pred = ens_pred, outcome = outcome,
-                 stringsAsFactors = FALSE)
-    )
-    pred_long$model <- factor(pred_long$model,
-                               levels = c("TCR-Only", "HLA-Only",
-                                           sprintf("Ensemble (w=%.1f)", w)))
-
-    model_fill_cols <- c("TCR-Only" = tcr_col,
-                          "HLA-Only" = hla_col)
-    model_fill_cols[sprintf("Ensemble (w=%.1f)", w)] <- ens_col
-
-    panel_c <- ggplot2::ggplot(pred_long,
-                                ggplot2::aes(x = pred, fill = model)) +
-      ggplot2::geom_density(alpha = 0.35, linewidth = 0.6) +
-      ggplot2::facet_wrap(~ outcome, ncol = 1, scales = "free_y") +
-      ggplot2::scale_fill_manual(values = model_fill_cols, name = "Model") +
-      ggplot2::geom_vline(xintercept = 0.5, linetype = "dashed", color = "grey50") +
-      ggplot2::labs(
-        title = "C) Predicted Probability Distributions",
-        subtitle = expression("Ensemble = w" %.% "P(TCR) + (1-w)" %.% "P(HLA); better class separation"),
-        x = "Predicted P(Non-Stable)",
-        y = "Density"
-      ) +
-      theme_tcr() +
-      ggplot2::theme(
-        legend.position = "bottom",
-        strip.text = ggplot2::element_text(size = 11, face = "bold"),
-        plot.title = ggplot2::element_text(size = 12, face = "bold")
-      )
-
-    # =====================================================================
-    # Panel D: Toy ROC curves
-    # =====================================================================
-    calc_toy_roc <- function(pred, y, name) {
-      roc_obj <- tryCatch(pROC::roc(y, pred, quiet = TRUE), error = function(e) NULL)
-      if (is.null(roc_obj)) return(NULL)
-      data.frame(
-        fpr = 1 - roc_obj$specificities,
-        tpr = roc_obj$sensitivities,
-        model = sprintf("%s (AUC=%.2f)", name, as.numeric(pROC::auc(roc_obj))),
-        stringsAsFactors = FALSE
-      )
-    }
-
-    roc_dfs <- list(
-      calc_toy_roc(tcr_pred, y_bin, "TCR-Only"),
-      calc_toy_roc(hla_pred, y_bin, "HLA-Only"),
-      calc_toy_roc(ens_pred, y_bin, "Ensemble")
-    )
-    roc_dfs <- roc_dfs[!sapply(roc_dfs, is.null)]
-    roc_all <- do.call(rbind, roc_dfs)
-    roc_all$model <- factor(roc_all$model, levels = unique(roc_all$model))
-
-    roc_color_map <- setNames(c(tcr_col, hla_col, ens_col),
-                               levels(roc_all$model))
-
-    panel_d <- ggplot2::ggplot(roc_all, ggplot2::aes(x = fpr, y = tpr,
-                                                       color = model)) +
-      ggplot2::geom_line(linewidth = 1.3) +
-      ggplot2::geom_abline(intercept = 0, slope = 1, linetype = "dotted",
-                            color = "grey60") +
-      ggplot2::scale_color_manual(values = roc_color_map, name = "Model") +
-      ggplot2::labs(
-        title = "D) ROC Comparison (Toy Data)",
-        subtitle = "Ensemble often improves over either sub-model alone",
-        x = "False Positive Rate",
-        y = "True Positive Rate"
-      ) +
-      ggplot2::coord_equal(xlim = c(0, 1), ylim = c(0, 1)) +
-      theme_tcr() +
-      ggplot2::theme(
-        legend.position = c(0.65, 0.25),
-        legend.background = ggplot2::element_rect(fill = "white", color = "grey80", linewidth = 0.3),
-        plot.title = ggplot2::element_text(size = 12, face = "bold")
-      )
-
-    # =====================================================================
-    # Compose multi-panel figure
-    # =====================================================================
-    if (requireNamespace("patchwork", quietly = TRUE)) {
-      composite <- (panel_a + panel_b) / (panel_c + panel_d) +
-        patchwork::plot_annotation(
-          title = "Ensemble Modeling Strategy: TCR + HLA Outcome Prediction",
-          subtitle = paste0("Toy example with n=", n, " simulated patients, ",
-                            "4 TCR network features, 1 HLA mismatch feature"),
-          theme = ggplot2::theme(
-            plot.title = ggplot2::element_text(size = 15, face = "bold",
-                                               hjust = 0.5),
-            plot.subtitle = ggplot2::element_text(size = 10, hjust = 0.5,
-                                                   color = "grey40")
-          )
-        )
-
-      path <- file.path(output_dir, "ensemble_modeling_toy_example.pdf")
-      save_plot(path, composite, width = 15, height = 13)
-      figures$toy_example <- path
-      log_message(sprintf("    Saved: %s", basename(path)))
-    } else {
-      # Save panels individually if patchwork not available
-      for (pinfo in list(
-        list(p = panel_a, name = "ensemble_panel_a_elastic_net.pdf", w = 8, h = 6),
-        list(p = panel_b, name = "ensemble_panel_b_hla_logistic.pdf", w = 8, h = 6),
-        list(p = panel_c, name = "ensemble_panel_c_predictions.pdf", w = 8, h = 7),
-        list(p = panel_d, name = "ensemble_panel_d_roc.pdf", w = 7, h = 7)
-      )) {
-        ppath <- file.path(output_dir, pinfo$name)
-        save_plot(ppath, pinfo$p, width = pinfo$w, height = pinfo$h)
-        figures[[gsub(".pdf", "", pinfo$name)]] <- ppath
-        log_message(sprintf("    Saved: %s", pinfo$name))
-      }
-    }
-
-  }, error = function(e) {
-    log_warning(sprintf("Ensemble toy example failed: %s", e$message))
-  })
-
-  # =========================================================================
-  # FIGURE 2: Weighted-average intuition diagram (how ensembling works)
-  # =========================================================================
-  tryCatch({
-
-    set.seed(VISUALIZATION_SEED + 1)
-
-    # Show the idea: sub-model predictions → weighted sum → ensemble
-    n_demo <- 12
-    demo_outcome <- factor(c(rep("Stable", 6), rep("Non-Stable", 6)),
-                           levels = c("Stable", "Non-Stable"))
-    demo_y <- as.integer(demo_outcome == "Non-Stable")
-    demo_tcr <- c(0.20, 0.15, 0.35, 0.40, 0.30, 0.25,  # Stable
-                  0.70, 0.80, 0.55, 0.45, 0.65, 0.60)   # Non-Stable
-    demo_hla <- c(0.30, 0.25, 0.45, 0.20, 0.35, 0.40,  # Stable
-                  0.55, 0.70, 0.80, 0.65, 0.50, 0.75)   # Non-Stable
-
-    w_opt <- 0.7
-    demo_ens <- w_opt * demo_tcr + (1 - w_opt) * demo_hla
-
-    demo_df <- data.frame(
-      patient = factor(paste0("P", 1:n_demo), levels = paste0("P", 1:n_demo)),
-      outcome = demo_outcome,
-      TCR = demo_tcr,
-      HLA = demo_hla,
-      Ensemble = demo_ens
-    )
-
-    demo_long <- tidyr::pivot_longer(demo_df, cols = c("TCR", "HLA", "Ensemble"),
-                                      names_to = "model", values_to = "prediction")
-    demo_long$model <- factor(demo_long$model, levels = c("TCR", "HLA", "Ensemble"))
-
-    bar_cols <- c("TCR" = tcr_col, "HLA" = hla_col, "Ensemble" = ens_col)
-
-    p_bars <- ggplot2::ggplot(demo_long,
-                               ggplot2::aes(x = patient, y = prediction,
-                                            fill = model)) +
-      ggplot2::geom_col(position = ggplot2::position_dodge(width = 0.75),
-                         width = 0.7, alpha = 0.85, color = "grey30", linewidth = 0.2) +
-      ggplot2::geom_hline(yintercept = 0.5, linetype = "dashed", color = "grey40",
-                           linewidth = 0.7) +
-      ggplot2::scale_fill_manual(values = bar_cols, name = "Sub-Model") +
-      ggplot2::scale_y_continuous(labels = scales::percent_format(accuracy = 1),
-                                   limits = c(0, 1)) +
-      ggplot2::facet_grid(~ outcome, scales = "free_x", space = "free_x") +
-      ggplot2::annotate("text", x = 0.5, y = 0.53, label = "Decision threshold",
-                         hjust = 0, size = 3, color = "grey40", fontface = "italic") +
-      ggplot2::labs(
-        title = "Weighted Average Ensemble: Per-Patient Predictions",
-        subtitle = expression(P[ensemble] == w %.% P[TCR] + (1 - w) %.% P[HLA] * ",   w = 0.7 (optimized)"),
-        x = "Patient",
-        y = "P(Non-Stable)"
-      ) +
-      theme_tcr() +
-      ggplot2::theme(
-        strip.text = ggplot2::element_text(size = 12, face = "bold"),
-        axis.text.x = ggplot2::element_text(angle = 45, hjust = 1),
-        legend.position = "bottom",
-        plot.title = ggplot2::element_text(size = 14, face = "bold"),
-        plot.subtitle = ggplot2::element_text(size = 10)
-      )
-
-    path2 <- file.path(output_dir, "ensemble_weighted_average_intuition.pdf")
-    save_plot(path2, p_bars, width = 13, height = 7)
-    figures$weighted_avg_intuition <- path2
-    log_message(sprintf("    Saved: %s", basename(path2)))
-
-  }, error = function(e) {
-    log_warning(sprintf("Ensemble intuition figure failed: %s", e$message))
-  })
-
-  log_message(sprintf("  Generated %d ensemble schematic figures", length(figures)))
-  figures
-}
-
-
-# ==============================================================================
-# 9. SUPPLEMENTARY FIGURES
-# ==============================================================================
-
-#' Generate supplementary figures
-#' @param plot_df Data
-#' @param stat_results Stats
-#' @param output_dir Output directory
-#' @return List of figure paths
-generate_supplementary_figures_single <- function(plot_df, stat_results, output_dir) {
-
-  set.seed(VISUALIZATION_SEED)
-
-  figures <- list()
-
-  # 1. P-value summary heatmap - USE ALL METRICS
-  all_metrics <- get_all_network_metrics()
-  available <- intersect(all_metrics, names(plot_df))
-
-  log_message(sprintf("  Generating supplementary figures for %d metrics", length(available)))
-
-  if (length(available) > 2) {
-    tryCatch({
-      pval_matrix <- data.frame(metric = available)
-
-      pval_matrix$outcome_mixed <- sapply(available, function(m) {
-        p <- extract_stat_p(stat_results, m, "clinical", p_field = "mixed_p_value")
-        if (is.na(p)) p <- compute_mixed_p(plot_df, m, "status_3mo")
-        p
-      })
-
-      pval_matrix$tissue_mixed <- sapply(available, function(m) {
-        p <- extract_stat_p(stat_results, m, "tissue", p_field = "p_value")
-        if (is.na(p)) p <- compute_mixed_p(plot_df, m, "tissue",
-                                            covariates = c("timepoint", "log_n_nodes"))
-        p
-      })
-
-      pval_matrix$timepoint_mixed <- sapply(available, function(m) {
-        p <- if (!is.null(stat_results$temporal[[m]])) {
-          tryCatch(stat_results$temporal[[m]]$p_value, error = function(e) NA_real_)
-        } else {
-          NA_real_
-        }
-        if (is.na(p)) p <- compute_mixed_p(plot_df, m, "timepoint_factor",
-                                            covariates = c("tissue", "log_n_nodes"))
-        p
-      })
-
-      pval_long <- pval_matrix %>%
-        tidyr::pivot_longer(cols = -metric, names_to = "comparison", values_to = "p_value") %>%
-        dplyr::mutate(
-          neg_log_p = -log10(p_value),
-          significance = dplyr::case_when(
-            p_value < 0.001 ~ "***",
-            p_value < 0.01 ~ "**",
-            p_value < 0.05 ~ "*",
-            p_value < 0.1 ~ ".",
-            TRUE ~ ""
-          ),
-          comparison = factor(comparison,
-                              levels = c("outcome_mixed", "tissue_mixed", "timepoint_mixed"),
-                              labels = c("Clinical Outcome", "Tissue", "Timepoint"))
-        )
-
-      p <- ggplot2::ggplot(pval_long, ggplot2::aes(x = comparison, y = metric, fill = neg_log_p)) +
-        ggplot2::geom_tile(color = "white") +
-        ggplot2::geom_text(ggplot2::aes(label = significance), size = 5) +
-        ggplot2::scale_fill_viridis_c(option = "D", name = "-log10(p)") +
-        ggplot2::labs(
-          title = "Statistical Significance Summary",
-          subtitle = "*** p<0.001, ** p<0.01, * p<0.05, . p<0.1",
-          x = "Comparison Type",
-          y = "Network Metric"
-        ) +
-        theme_tcr() +
-        ggplot2::theme(axis.text.x = ggplot2::element_text(angle = 45, hjust = 1))
-
-      path <- file.path(output_dir, "statistical_summary_heatmap.pdf")
-      save_plot(path, p, width = 10, height = 8)
-      figures$pvalue_heatmap <- path
-
-    }, error = function(e) NULL)
-  }
-
-  # 2. Effect size forest plot
-  tryCatch({
-    effect_df <- data.frame(
-      metric = available,
-      effect_size = sapply(available, function(m) {
-        reject_vals <- plot_df[[m]][plot_df$status_3mo == "Reject"]
-        stable_vals <- plot_df[[m]][plot_df$status_3mo == "Stable"]
-        cohens_d(reject_vals, stable_vals)
-      })
-    ) %>%
-      dplyr::mutate(
-        abs_effect = abs(effect_size),
-        direction = ifelse(effect_size > 0, "Higher in Reject", "Lower in Reject"),
-        interpretation = sapply(abs_effect, interpret_cohens_d)
-      ) %>%
-      dplyr::arrange(dplyr::desc(abs_effect))
-
-    p <- ggplot2::ggplot(effect_df, ggplot2::aes(x = reorder(metric, abs_effect),
-                                                   y = effect_size, fill = direction)) +
-      ggplot2::geom_col(alpha = 0.8) +
-      ggplot2::geom_hline(yintercept = c(-0.2, 0.2), linetype = "dashed", color = "gray50") +
-      ggplot2::geom_hline(yintercept = c(-0.5, 0.5), linetype = "dashed", color = "gray30") +
-      ggplot2::geom_hline(yintercept = c(-0.8, 0.8), linetype = "dashed", color = "black") +
-      ggplot2::coord_flip() +
-      ggplot2::scale_fill_manual(values = c("Higher in Reject" = get_colors("risk_direction", cfg)["Higher=More Risk"],
-                                             "Lower in Reject" = get_colors("risk_direction", cfg)["Higher=Less Risk"])) +
-      ggplot2::labs(
-        title = "Effect Sizes: Reject vs Stable",
-        subtitle = "Cohen's d. Dashed lines: small (0.2), medium (0.5), large (0.8)",
-        x = "Network Metric",
-        y = "Cohen's d (Reject - Stable)",
-        fill = "Direction"
-      ) +
-      theme_tcr()
-
-    path <- file.path(output_dir, "effect_size_forest.pdf")
-    save_plot(path, p, width = 10, height = 7)
-    figures$effect_sizes <- path
-
-  }, error = function(e) NULL)
-
-  # 3. Sample size summary
-  tryCatch({
-    sample_summary <- plot_df %>%
-      dplyr::group_by(tissue, status_3mo, timepoint) %>%
-      dplyr::summarise(n = dplyr::n(), .groups = "drop")
-
-    p <- ggplot2::ggplot(sample_summary, ggplot2::aes(x = factor(timepoint), y = n, fill = status_3mo)) +
-      ggplot2::geom_bar(stat = "identity", position = position_dodge(0.9)) +
-      ggplot2::facet_wrap(~tissue) +
-      ggplot2::scale_fill_manual(values = OUTCOME_COLORS) +
-      ggplot2::labs(
-        title = "Sample Size by Tissue, Timepoint, and Outcome",
-        x = "Months Post-Transplant",
-        y = "Number of Samples",
-        fill = "Outcome"
-      ) +
-      theme_tcr()
-
-    path <- file.path(output_dir, "sample_size_summary.pdf")
-    save_plot(path, p, width = 12, height = 6)
-    figures$sample_sizes <- path
-
-  }, error = function(e) NULL)
-
-  # 4. Missing data summary
-  tryCatch({
-    na_summary <- plot_df %>%
-      dplyr::summarise(dplyr::across(dplyr::everything(), ~sum(is.na(.)))) %>%
-      tidyr::pivot_longer(dplyr::everything(), names_to = "variable", values_to = "n_missing") %>%
-      dplyr::mutate(pct_missing = n_missing / nrow(plot_df) * 100) %>%
-      dplyr::filter(pct_missing > 0) %>%
-      dplyr::arrange(dplyr::desc(pct_missing)) %>%
-      head(20)
-
-    if (nrow(na_summary) > 0) {
-      p <- ggplot2::ggplot(na_summary, ggplot2::aes(x = reorder(variable, pct_missing), y = pct_missing)) +
-        ggplot2::geom_col(fill = get_colors("model", cfg)["Network-Only"], alpha = 0.7) +
-        ggplot2::coord_flip() +
-        ggplot2::labs(
-          title = "Missing Data Summary",
-          subtitle = "Top 20 variables with missing values",
-          x = "Variable",
-          y = "Percent Missing (%)"
-        ) +
-        theme_tcr()
-
-      path <- file.path(output_dir, "missing_data_summary.pdf")
-      save_plot(path, p, width = 10, height = 8)
-      figures$missing_data <- path
-    }
-  }, error = function(e) NULL)
-
-  figures
-}
-
-
-# ==============================================================================
-# (Main summary figures removed - redundant with clinical_outcome/tissue/drtc)
-# ==============================================================================
 
 # ==============================================================================
 # INDUCTION THERAPY ANALYSIS FIGURES
@@ -5369,8 +4758,8 @@ generate_clinical_parameter_figures <- function(plot_df, output_dir, cfg) {
         )
       }
 
-      # Add pairwise comparisons for >2 groups
-      if (n_groups > 2 && requireNamespace("ggsignif", quietly = TRUE)) {
+      # Add pairwise comparisons (BH-corrected Wilcoxon on patient-level means)
+      if (requireNamespace("ggsignif", quietly = TRUE)) {
         signif_layers <- add_bh_corrected_comparisons(
           metric_df, metric, cvar$col
         )
@@ -5542,13 +4931,25 @@ generate_clinical_parameter_figures <- function(plot_df, output_dir, cfg) {
       metric_df <- age_df %>% dplyr::filter(!is.na(.data[[metric]]))
       if (nrow(metric_df) < 10) next
 
+      # Patient-level means to avoid pseudoreplication (same age across tissues/timepoints)
+      patient_age_df <- metric_df %>%
+        dplyr::group_by(sample_id) %>%
+        dplyr::summarise(
+          age = dplyr::first(age),
+          patient_mean = mean(.data[[metric]], na.rm = TRUE),
+          status_3mo = dplyr::first(status_3mo),
+          .groups = "drop"
+        ) %>%
+        dplyr::filter(!is.na(patient_mean))
+
       cor_test <- tryCatch(
-        cor.test(metric_df$age, metric_df[[metric]], method = "spearman"),
+        cor.test(patient_age_df$age, patient_age_df$patient_mean, method = "spearman"),
         error = function(e) NULL
       )
 
       cor_label <- if (!is.null(cor_test)) {
-        sprintf("Spearman rho = %.3f, p = %.4f", cor_test$estimate, cor_test$p.value)
+        sprintf("Spearman rho = %.3f, p = %.4f (n = %d patients)",
+                cor_test$estimate, cor_test$p.value, nrow(patient_age_df))
       } else {
         ""
       }
@@ -5556,17 +4957,17 @@ generate_clinical_parameter_figures <- function(plot_df, output_dir, cfg) {
       metric_label <- gsub("_", " ", tools::toTitleCase(metric))
 
       # Color by outcome if available
-      if ("status_3mo" %in% names(metric_df)) {
-        p <- ggplot2::ggplot(metric_df,
-                             ggplot2::aes(x = age, y = .data[[metric]],
+      if ("status_3mo" %in% names(patient_age_df)) {
+        p <- ggplot2::ggplot(patient_age_df,
+                             ggplot2::aes(x = age, y = patient_mean,
                                           color = status_3mo)) +
           ggplot2::geom_point(alpha = 0.5, size = 2) +
           ggplot2::geom_smooth(method = "lm", se = TRUE, color = "grey30",
                                linetype = "dashed", linewidth = 0.8) +
           ggplot2::scale_color_manual(values = get_colors("binary_outcome", cfg))
       } else {
-        p <- ggplot2::ggplot(metric_df,
-                             ggplot2::aes(x = age, y = .data[[metric]])) +
+        p <- ggplot2::ggplot(patient_age_df,
+                             ggplot2::aes(x = age, y = patient_mean)) +
           ggplot2::geom_point(alpha = 0.5, size = 2) +
           ggplot2::geom_smooth(method = "lm", se = TRUE, color = "grey30",
                                linetype = "dashed", linewidth = 0.8)
@@ -5577,7 +4978,7 @@ generate_clinical_parameter_figures <- function(plot_df, output_dir, cfg) {
           title = sprintf("%s vs Age (%s)", metric_label, tissue_label),
           subtitle = cor_label,
           x = "Age (years)",
-          y = metric_label,
+          y = sprintf("%s (patient mean)", metric_label),
           color = "Outcome"
         ) +
         theme_tcr()
@@ -5628,13 +5029,20 @@ generate_clinical_parameter_figures <- function(plot_df, output_dir, cfg) {
       }
     }
 
-    # Add age (continuous) correlations
+    # Add age (continuous) correlations — using patient-level means
     if ("age" %in% names(plot_df)) {
-      age_df <- plot_df %>% dplyr::filter(!is.na(age))
       for (metric in available_metrics) {
-        if (sum(!is.na(age_df[[metric]])) < 10) next
+        patient_age_summary <- plot_df %>%
+          dplyr::filter(!is.na(age), !is.na(.data[[metric]])) %>%
+          dplyr::group_by(sample_id) %>%
+          dplyr::summarise(
+            age = dplyr::first(age),
+            patient_mean = mean(.data[[metric]], na.rm = TRUE),
+            .groups = "drop"
+          )
+        if (nrow(patient_age_summary) < 10) next
         cor_res <- tryCatch(
-          cor.test(age_df$age, age_df[[metric]], method = "spearman"),
+          cor.test(patient_age_summary$age, patient_age_summary$patient_mean, method = "spearman"),
           error = function(e) NULL
         )
         if (!is.null(cor_res)) {
@@ -7289,15 +6697,10 @@ generate_network_gwas_volcano <- function(unified_df, cfg, output_dir = NULL,
     return(results)
   }
 
-  # Metrics to test (prefer Z-scores if available, fall back to residuals)
-  z_metrics <- grep("^z_", names(unified_df), value = TRUE)
+  # Metrics to test (prefer residualized, fall back to raw)
   resid_metrics <- grep("_resid$", names(unified_df), value = TRUE)
 
-  if (length(z_metrics) > 0) {
-    test_metrics <- z_metrics
-    metric_type <- "Z-score"
-    log_message(sprintf("  Using %d Z-score metrics", length(test_metrics)))
-  } else if (length(resid_metrics) > 0) {
+  if (length(resid_metrics) > 0) {
     test_metrics <- resid_metrics
     metric_type <- "Residualized"
     log_message(sprintf("  Using %d residualized metrics", length(test_metrics)))
@@ -7305,7 +6708,7 @@ generate_network_gwas_volcano <- function(unified_df, cfg, output_dir = NULL,
     test_metrics <- c("modularity", "density", "mean_degree", "degree_entropy")
     test_metrics <- intersect(test_metrics, names(unified_df))
     metric_type <- "Raw"
-    log_message(sprintf("  Using %d raw metrics (no Z-scores or residuals available)", length(test_metrics)))
+    log_message(sprintf("  Using %d raw metrics (no residuals available)", length(test_metrics)))
   }
 
   if (length(test_metrics) == 0) {
@@ -7527,327 +6930,6 @@ generate_network_gwas_volcano <- function(unified_df, cfg, output_dir = NULL,
 }
 
 
-# ==============================================================================
-# SIZE NORMALIZATION COMPARISON FIGURES
-# ==============================================================================
-
-#' Generate figures comparing residualized vs Z-score normalization approaches
-#'
-#' Creates visualizations demonstrating:
-#' 1. How both approaches relate to network size
-#' 2. Agreement between methods
-#' 3. Which approach better separates clinical outcomes
-#'
-#' @param unified_df Unified metrics dataframe with both _resid and z_ columns
-#' @param cfg Configuration list
-#' @param output_dir Output directory
-#' @return List of figure paths
-#' @export
-generate_size_normalization_comparison <- function(unified_df, cfg, output_dir = NULL) {
-
-  log_message("Generating size normalization comparison figures...")
-
-  if (is.null(output_dir)) {
-    output_dir <- file.path(cfg$paths$viz_dir, "SizeNormalization")
-  }
-  dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
-
-  figures <- list()
-
-  # Check which columns are available
-  resid_cols <- grep("_resid$", colnames(unified_df), value = TRUE)
-  z_cols <- grep("^z_", colnames(unified_df), value = TRUE)
-
-  if (length(resid_cols) == 0) {
-    log_message("  No residualized columns found - skipping comparison")
-    return(figures)
-  }
-
-  # Extract metric base names
-  resid_metrics <- gsub("_resid$", "", resid_cols)
-  z_metrics <- gsub("^z_", "", z_cols)
-
-  # Find metrics with both approaches
-  common_metrics <- intersect(resid_metrics, z_metrics)
-
-  if (length(common_metrics) == 0) {
-    log_message("  No metrics with both residualized and Z-score versions")
-    log_message("  Only residualized metrics available")
-    common_metrics <- resid_metrics[1:min(4, length(resid_metrics))]
-  }
-
-  # ===========================================================================
-  # FIGURE 1: Three-way comparison (Raw, Residualized, Z-score)
-  # ===========================================================================
-
-  tryCatch({
-    comparison_data <- purrr::map_dfr(common_metrics[1:min(4, length(common_metrics))], function(metric) {
-      raw_col <- metric
-      resid_col <- paste0(metric, "_resid")
-      z_col <- paste0("z_", metric)
-
-      # Check column existence
-      has_raw <- raw_col %in% colnames(unified_df)
-      has_resid <- resid_col %in% colnames(unified_df)
-      has_z <- z_col %in% colnames(unified_df)
-
-      if (!has_raw) return(NULL)
-
-      df_out <- unified_df %>%
-        dplyr::select(
-          log_n_nodes,
-          status_3mo,
-          dplyr::any_of(c(raw_col, resid_col, z_col))
-        ) %>%
-        dplyr::filter(!is.na(status_3mo))
-
-      if (nrow(df_out) < 10) return(NULL)
-
-      # Pivot to long format
-      cols_to_pivot <- intersect(c(raw_col, resid_col, z_col), colnames(df_out))
-
-      df_out %>%
-        tidyr::pivot_longer(
-          cols = dplyr::all_of(cols_to_pivot),
-          names_to = "version",
-          values_to = "value"
-        ) %>%
-        dplyr::mutate(
-          metric = metric,
-          version = dplyr::case_when(
-            version == raw_col ~ "Raw",
-            version == resid_col ~ "Residualized",
-            version == z_col ~ "Z-score",
-            TRUE ~ version
-          ),
-          version = factor(version, levels = c("Raw", "Residualized", "Z-score"))
-        )
-    })
-
-    if (nrow(comparison_data) > 0) {
-      # Clean metric labels for facet rows
-      comparison_data <- comparison_data %>%
-        dplyr::mutate(
-          metric_label = gsub("_", " ", metric),
-          metric_label = tools::toTitleCase(metric_label)
-        )
-
-      outcome_cols <- get_colors("outcome", cfg)
-
-      p_comparison <- ggplot2::ggplot(comparison_data,
-                                       ggplot2::aes(x = log_n_nodes, y = value)) +
-        ggplot2::geom_point(ggplot2::aes(color = status_3mo), alpha = 0.4, size = 1) +
-        ggplot2::geom_smooth(method = "lm", se = TRUE, color = "grey20", linewidth = 0.7) +
-        ggplot2::facet_grid(metric_label ~ version, scales = "free_y") +
-        ggplot2::scale_color_manual(values = outcome_cols) +
-        ggplot2::labs(
-          x = expression(log[10](Number~of~Nodes)),
-          y = "Metric Value",
-          color = "Outcome"
-        ) +
-        theme_tcr() +
-        ggplot2::theme(
-          legend.position = "bottom",
-          plot.title = ggplot2::element_blank(),
-          plot.subtitle = ggplot2::element_blank(),
-          strip.text.y = ggplot2::element_text(size = 9, angle = 0, hjust = 0)
-        )
-
-      path <- file.path(output_dir, "normalization_methods_comparison.pdf")
-      save_plot(path, p_comparison, width = 9, height = 8)
-      figures$methods_comparison <- path
-    }
-  }, error = function(e) {
-    log_warning(sprintf("Methods comparison plot failed: %s", e$message))
-  })
-
-  # ===========================================================================
-  # FIGURE 2: Outcome Separation by Normalization Method
-  # ===========================================================================
-
-  tryCatch({
-    if ("status_3mo" %in% colnames(unified_df)) {
-      separation_data <- purrr::map_dfr(common_metrics[1:min(4, length(common_metrics))], function(metric) {
-        raw_col <- metric
-        resid_col <- paste0(metric, "_resid")
-        z_col <- paste0("z_", metric)
-
-        cols_available <- intersect(c(raw_col, resid_col, z_col), colnames(unified_df))
-
-        unified_df %>%
-          dplyr::filter(!is.na(status_3mo)) %>%
-          dplyr::select(status_3mo, dplyr::all_of(cols_available)) %>%
-          tidyr::pivot_longer(
-            cols = dplyr::all_of(cols_available),
-            names_to = "version",
-            values_to = "value"
-          ) %>%
-          dplyr::mutate(
-            metric = metric,
-            version = dplyr::case_when(
-              version == raw_col ~ "Raw",
-              version == resid_col ~ "Residualized",
-              version == z_col ~ "Z-score",
-              TRUE ~ version
-            )
-          )
-      })
-
-      if (nrow(separation_data) > 0) {
-        p_separation <- ggplot2::ggplot(separation_data,
-                                         ggplot2::aes(x = status_3mo, y = value, fill = status_3mo)) +
-          ggplot2::geom_boxplot(alpha = 0.7, outlier.alpha = 0.3) +
-          ggplot2::facet_grid(metric ~ version, scales = "free_y") +
-          ggplot2::scale_fill_manual(values = OUTCOME_COLORS) +
-          ggplot2::labs(
-            title = "Outcome Separation by Normalization Method",
-            subtitle = "Better separation = more useful for prediction",
-            x = "Clinical Outcome",
-            y = "Metric Value"
-          ) +
-          theme_tcr() +
-          ggplot2::theme(
-            legend.position = "none",
-            axis.text.x = ggplot2::element_text(angle = 45, hjust = 1)
-          )
-
-        path <- file.path(output_dir, "outcome_separation_by_method.pdf")
-        save_plot(path, p_separation, width = 10, height = 10)
-        figures$outcome_separation <- path
-      }
-    }
-  }, error = function(e) {
-    log_warning(sprintf("Outcome separation plot failed: %s", e$message))
-  })
-
-  # ===========================================================================
-  # FIGURE 3: Agreement Between Methods (Scatter)
-  # ===========================================================================
-
-  tryCatch({
-    if (length(common_metrics) > 0 && any(paste0("z_", common_metrics) %in% colnames(unified_df))) {
-      agreement_data <- purrr::map_dfr(common_metrics[1:min(4, length(common_metrics))], function(metric) {
-        resid_col <- paste0(metric, "_resid")
-        z_col <- paste0("z_", metric)
-
-        if (!all(c(resid_col, z_col) %in% colnames(unified_df))) return(NULL)
-
-        unified_df %>%
-          dplyr::select(!!rlang::sym(resid_col), !!rlang::sym(z_col), status_3mo) %>%
-          dplyr::rename(residualized = !!rlang::sym(resid_col), z_score = !!rlang::sym(z_col)) %>%
-          dplyr::mutate(metric = metric) %>%
-          dplyr::filter(!is.na(residualized), !is.na(z_score))
-      })
-
-      if (nrow(agreement_data) > 0) {
-        p_agreement <- ggplot2::ggplot(agreement_data,
-                                        ggplot2::aes(x = residualized, y = z_score)) +
-          ggplot2::geom_point(ggplot2::aes(color = status_3mo), alpha = 0.4, size = 1.5) +
-          ggplot2::geom_smooth(method = "lm", se = TRUE, color = "black") +
-          ggplot2::facet_wrap(~metric, scales = "free") +
-          ggplot2::scale_color_manual(values = OUTCOME_COLORS) +
-          ggplot2::labs(
-            title = "Agreement: Residualized vs Null Model Z-scores",
-            subtitle = "Both methods should capture similar underlying variation",
-            x = "Residualized Value",
-            y = "Null Model Z-score",
-            color = "Outcome"
-          ) +
-          theme_tcr() +
-          ggplot2::theme(legend.position = "bottom")
-
-        path <- file.path(output_dir, "residual_vs_zscore_agreement.pdf")
-        save_plot(path, p_agreement, width = 10, height = 8)
-        figures$agreement <- path
-      }
-    }
-  }, error = function(e) {
-    log_warning(sprintf("Agreement plot failed: %s", e$message))
-  })
-
-  # ===========================================================================
-  # FIGURE 4: Summary Statistics Table (Effect Sizes)
-  # ===========================================================================
-
-  tryCatch({
-    if ("status_3mo" %in% colnames(unified_df)) {
-      # Calculate effect sizes for each method
-      effect_summary <- purrr::map_dfr(common_metrics, function(metric) {
-        raw_col <- metric
-        resid_col <- paste0(metric, "_resid")
-        z_col <- paste0("z_", metric)
-
-        results <- list()
-
-        for (version in c("Raw", "Residualized", "Z-score")) {
-          col <- switch(version,
-            "Raw" = raw_col,
-            "Residualized" = resid_col,
-            "Z-score" = z_col
-          )
-
-          if (!col %in% colnames(unified_df)) next
-
-          # Mixed-effects model test
-          mixed_p_eff <- tryCatch({
-            compute_mixed_p(unified_df, col, "status_3mo")
-          }, error = function(e) NA_real_)
-
-          # Effect size (eta-squared approximation from KW, descriptive only)
-          kw <- tryCatch({
-            kruskal.test(unified_df[[col]] ~ unified_df$status_3mo)
-          }, error = function(e) NULL)
-          eta_sq <- if (!is.null(kw)) {
-            kw$statistic / (nrow(unified_df) - 1)
-          } else NA_real_
-
-          results[[version]] <- tibble::tibble(
-            metric = metric,
-            version = version,
-            kw_chi_sq = if (!is.null(kw)) kw$statistic else NA_real_,
-            kw_p = mixed_p_eff,
-            effect_size = eta_sq
-          )
-        }
-
-        dplyr::bind_rows(results)
-      })
-
-      if (nrow(effect_summary) > 0) {
-        # Save as table
-        write.csv(effect_summary,
-                  file.path(output_dir, "normalization_effect_sizes.csv"),
-                  row.names = FALSE)
-
-        # Visualize
-        p_effect <- ggplot2::ggplot(effect_summary,
-                                     ggplot2::aes(x = metric, y = -log10(kw_p), fill = version)) +
-          ggplot2::geom_col(position = "dodge", alpha = 0.8) +
-          ggplot2::geom_hline(yintercept = -log10(0.05), linetype = "dashed", color = "red") +
-          ggplot2::coord_flip() +
-          ggplot2::scale_fill_brewer(palette = "Set2") +
-          ggplot2::labs(
-            title = "Statistical Significance by Normalization Method",
-            subtitle = "Dashed line = p = 0.05 threshold; higher = more significant",
-            x = "Metric",
-            y = "-log10(p-value)",
-            fill = "Method"
-          ) +
-          theme_tcr()
-
-        path <- file.path(output_dir, "normalization_significance_comparison.pdf")
-        save_plot(path, p_effect, width = 10, height = 6)
-        figures$effect_sizes <- path
-      }
-    }
-  }, error = function(e) {
-    log_warning(sprintf("Effect size plot failed: %s", e$message))
-  })
-
-  log_message(sprintf("  Generated %d size normalization figures", length(figures)))
-
-  figures
-}
 
 
 # ==============================================================================
@@ -7897,7 +6979,6 @@ generate_network_clinical_pca <- function(unified_df, cfg, output_dir = NULL,
   }
 
   resid_metrics <- has_data(grep("_resid$", names(unified_df), value = TRUE), unified_df)
-  z_metrics     <- has_data(grep("^z_", names(unified_df), value = TRUE), unified_df)
 
   # Core raw metrics as fallback
   raw_metrics <- c("modularity", "density", "mean_degree", "global_clustering",
@@ -7909,10 +6990,6 @@ generate_network_clinical_pca <- function(unified_df, cfg, output_dir = NULL,
     pca_metrics <- resid_metrics
     metric_type <- "Residualized"
     log_message(sprintf("  Using %d residualized (size-corrected) metrics", length(pca_metrics)))
-  } else if (use_normalized && length(z_metrics) >= 3) {
-    pca_metrics <- z_metrics
-    metric_type <- "Z-score"
-    log_message(sprintf("  Using %d Z-score normalized metrics", length(pca_metrics)))
   } else {
     pca_metrics <- raw_metrics
     metric_type <- "Raw"
@@ -11476,7 +10553,7 @@ generate_viral_figures_single <- function(plot_df, cfg, stat_results = NULL, out
           ggplot2::stat_summary(ggplot2::aes(group = status_3mo), fun = mean,
                                 geom = "line", linewidth = 2) +
           ggplot2::stat_summary(ggplot2::aes(group = status_3mo, fill = status_3mo),
-                                fun.data = mean_se, geom = "ribbon", alpha = 0.15, color = NA) +
+                                fun.data = safe_mean_se, geom = "ribbon", alpha = 0.15, color = NA) +
           ggplot2::scale_color_manual(values = OUTCOME_COLORS) +
           ggplot2::scale_fill_manual(values = OUTCOME_COLORS) +
           ggplot2::facet_wrap(~tissue) +
@@ -11519,7 +10596,7 @@ generate_viral_figures_single <- function(plot_df, cfg, stat_results = NULL, out
           ggplot2::stat_summary(ggplot2::aes(group = status_3mo), fun = mean,
                                 geom = "line", linewidth = 2) +
           ggplot2::stat_summary(ggplot2::aes(group = status_3mo, fill = status_3mo),
-                                fun.data = mean_se, geom = "ribbon", alpha = 0.15, color = NA) +
+                                fun.data = safe_mean_se, geom = "ribbon", alpha = 0.15, color = NA) +
           ggplot2::scale_color_manual(values = OUTCOME_COLORS) +
           ggplot2::scale_fill_manual(values = OUTCOME_COLORS) +
           ggplot2::facet_wrap(~tissue) +
@@ -12144,6 +11221,334 @@ generate_network_nonrandomness_figures <- function(unified_df, cfg, output_dir =
   })
 
   log_message(sprintf("  Generated %d network non-randomness figures", length(figures)))
+  figures
+}
+
+
+# ==============================================================================
+# BASELINE COMPARISON FIGURES (Timepoint 0 only)
+# ==============================================================================
+
+#' Generate baseline (timepoint 0) figures comparing clinical outcome groups
+#'
+#' Creates violin + boxplot + jitter overlays at the pre-transplant baseline
+#' timepoint for each metric, stratified by tissue. Uses add_bh_corrected_comparisons()
+#' from utils.R for proper pairwise Wilcoxon comparisons with BH correction.
+#'
+#' @param plot_df Plotting dataframe with status_3mo, tissue, timepoint columns
+#' @param output_dir Output directory
+#' @return List of figure paths
+#' @noRd
+generate_baseline_figures <- function(plot_df, output_dir) {
+
+  set.seed(VISUALIZATION_SEED)
+  figures <- list()
+
+  baseline_df <- plot_df %>%
+    dplyr::filter(timepoint == 0)
+
+  if (nrow(baseline_df) < 10) {
+    log_warning("  Insufficient baseline (T0) data for baseline figures")
+    return(figures)
+  }
+
+  # Use residualized metrics as the primary set for baseline comparisons
+  resid_metrics <- grep("_resid$", names(baseline_df), value = TRUE)
+  if (length(resid_metrics) == 0) {
+    # Fall back to core metrics if no residualized metrics exist
+    resid_metrics <- intersect(
+      c("modularity", "density", "mean_degree", "global_clust_coef",
+        "n_communities", "giant_comp_frac"),
+      names(baseline_df)
+    )
+  }
+
+  log_message(sprintf("  Generating baseline figures for %d metrics", length(resid_metrics)))
+
+  comparisons_list <- list(c("Stable", "Borderline"), c("Borderline", "Reject"), c("Stable", "Reject"))
+
+  for (metric in resid_metrics) {
+    tryCatch({
+      metric_label <- gsub("_resid$", "", metric) %>%
+        gsub("_", " ", .) %>%
+        tools::toTitleCase()
+
+      # --- Pooled (both tissues) ---
+      # Omnibus: mixed-model p-value (accounts for repeated measures across tissues)
+      omnibus_p <- compute_mixed_p(baseline_df, metric, "status_3mo",
+                                   covariates = c("tissue", "log_n_nodes"),
+                                   random_effect = "sample_id")
+      omnibus_label <- if (!is.na(omnibus_p)) {
+        sprintf("Mixed-model omnibus p = %.3f", omnibus_p)
+      } else {
+        "Pre-transplant comparison by clinical outcome"
+      }
+
+      p_pooled <- ggplot2::ggplot(
+        baseline_df,
+        ggplot2::aes(x = status_3mo, y = .data[[metric]], fill = status_3mo)
+      ) +
+        ggplot2::geom_violin(alpha = 0.6, trim = FALSE, scale = "width") +
+        ggplot2::geom_boxplot(width = 0.15, fill = "white", alpha = 0.8,
+                              outlier.shape = NA) +
+        ggplot2::geom_jitter(width = 0.15, alpha = 0.5, size = 2) +
+        ggplot2::scale_fill_manual(values = OUTCOME_COLORS) +
+        ggplot2::labs(
+          title = sprintf("Baseline (T0): %s", metric_label),
+          subtitle = omnibus_label,
+          x = "Clinical Outcome (3 months)",
+          y = metric_label
+        ) +
+        theme_tcr() +
+        ggplot2::theme(legend.position = "none")
+
+      # Add BH-corrected pairwise comparisons using utils function
+      bh_layers <- add_bh_corrected_comparisons(
+        baseline_df, metric, "status_3mo",
+        comparisons = comparisons_list,
+        textsize = 3.5
+      )
+      if (!is.null(bh_layers)) {
+        for (layer in bh_layers) p_pooled <- p_pooled + layer
+      }
+
+      path_pooled <- file.path(output_dir, sprintf("baseline_%s_pooled.pdf", metric))
+      save_plot(path_pooled, p_pooled, width = 8, height = 7)
+      figures[[paste0("baseline_", metric, "_pooled")]] <- path_pooled
+
+      # --- Tissue-stratified ---
+      # Compute per-tissue KW omnibus p-values (T0 = one obs per patient per tissue)
+      tissue_omnibus <- sapply(c("Kidney", "PBMC"), function(tis) {
+        tis_df <- baseline_df %>% dplyr::filter(tissue == tis)
+        tryCatch({
+          kruskal.test(as.formula(paste(metric, "~ status_3mo")), data = tis_df)$p.value
+        }, error = function(e) NA_real_)
+      })
+      tissue_omnibus_text <- paste(
+        sapply(names(tissue_omnibus), function(tis) {
+          if (!is.na(tissue_omnibus[tis])) {
+            sprintf("%s KW p = %.3f", tis, tissue_omnibus[tis])
+          } else {
+            sprintf("%s: insufficient data", tis)
+          }
+        }), collapse = " | "
+      )
+
+      p_tissue <- ggplot2::ggplot(
+        baseline_df,
+        ggplot2::aes(x = status_3mo, y = .data[[metric]], fill = status_3mo)
+      ) +
+        ggplot2::geom_violin(alpha = 0.6, trim = FALSE, scale = "width") +
+        ggplot2::geom_boxplot(width = 0.15, fill = "white", alpha = 0.8,
+                              outlier.shape = NA) +
+        ggplot2::geom_jitter(width = 0.15, alpha = 0.5, size = 1.5) +
+        ggplot2::scale_fill_manual(values = OUTCOME_COLORS) +
+        ggplot2::facet_wrap(~tissue, scales = "free_y") +
+        ggplot2::labs(
+          title = sprintf("Baseline (T0): %s by Tissue", metric_label),
+          subtitle = tissue_omnibus_text,
+          x = "Clinical Outcome (3 months)",
+          y = metric_label
+        ) +
+        theme_tcr() +
+        ggplot2::theme(legend.position = "none")
+
+      # Add per-tissue BH-corrected annotations (text-based for faceted plots)
+      for (tis in c("PBMC", "Kidney")) {
+        tis_base <- baseline_df %>% dplyr::filter(tissue == tis)
+        if (nrow(tis_base) >= 10) {
+          tis_pvals <- get_bh_corrected_pvalues(tis_base, metric, "status_3mo")
+          if (nrow(tis_pvals) > 0) {
+            y_max <- max(tis_base[[metric]], na.rm = TRUE)
+            y_range <- diff(range(tis_base[[metric]], na.rm = TRUE))
+            annot_text <- paste(
+              sapply(seq_len(nrow(tis_pvals)), function(i) {
+                sprintf("%s vs %s: p=%s %s",
+                        tis_pvals$group1[i], tis_pvals$group2[i],
+                        formatC(tis_pvals$p_adj[i], format = "f", digits = 3),
+                        tis_pvals$label[i])
+              }), collapse = "\n"
+            )
+            annot_df <- data.frame(
+              tissue = tis, x = 2, y = y_max + 0.05 * y_range,
+              label = annot_text, stringsAsFactors = FALSE
+            )
+            p_tissue <- p_tissue +
+              ggplot2::geom_text(
+                data = annot_df,
+                ggplot2::aes(x = x, y = y, label = label),
+                inherit.aes = FALSE,
+                size = 2.8, hjust = 0.5, vjust = 0, lineheight = 1.1
+              )
+          }
+        }
+      }
+
+      path_tissue <- file.path(output_dir, sprintf("baseline_%s_by_tissue.pdf", metric))
+      save_plot(path_tissue, p_tissue, width = 12, height = 7)
+      figures[[paste0("baseline_", metric, "_tissue")]] <- path_tissue
+
+    }, error = function(e) {
+      log_warning(sprintf("    Baseline figure failed for %s: %s", metric, e$message))
+    })
+  }
+
+  log_message(sprintf("  Generated %d baseline figures", length(figures)))
+  figures
+}
+
+
+# ==============================================================================
+# LONGITUDINAL SPAGHETTI PLOTS (Individual Trajectories by Outcome)
+# ==============================================================================
+
+#' Generate longitudinal spaghetti plots for key metrics
+#'
+#' Creates individual-trajectory (spaghetti) plots with group-average lines
+#' and standard error ribbons, using categorical timepoints on the x-axis.
+#' Separate plots are created per tissue with outcome-colored trajectories.
+#'
+#' @param plot_df Plotting dataframe with sample_id, timepoint, tissue, status_3mo
+#' @param output_dir Output directory
+#' @return List of figure paths
+#' @noRd
+generate_longitudinal_spaghetti_plots <- function(plot_df, output_dir) {
+
+  set.seed(VISUALIZATION_SEED)
+  figures <- list()
+
+  # Focus on residualized metrics for cleaner trajectories
+  resid_metrics <- grep("_resid$", names(plot_df), value = TRUE)
+  if (length(resid_metrics) == 0) {
+    resid_metrics <- intersect(
+      c("modularity", "density", "mean_degree", "global_clust_coef",
+        "n_communities", "giant_comp_frac"),
+      names(plot_df)
+    )
+  }
+
+  log_message(sprintf("  Generating spaghetti plots for %d metrics", length(resid_metrics)))
+
+  for (metric in resid_metrics) {
+    tryCatch({
+      metric_label <- gsub("_resid$", "", metric) %>%
+        gsub("_", " ", .) %>%
+        tools::toTitleCase()
+
+      for (tiss in c("PBMC", "Kidney")) {
+        tiss_df <- plot_df %>% dplyr::filter(tissue == tiss)
+
+        if (nrow(tiss_df) < 10) next
+
+        # Ensure timepoint_factor exists
+        if (!"timepoint_factor" %in% names(tiss_df)) {
+          tiss_df <- tiss_df %>%
+            dplyr::mutate(timepoint_factor = factor(timepoint))
+        }
+
+        # Compute per-timepoint Kruskal-Wallis p-value across outcome groups
+        tp_pvals <- tiss_df %>%
+          dplyr::group_by(timepoint_factor) %>%
+          dplyr::summarise(
+            kw_p = tryCatch({
+              kruskal.test(.data[[metric]] ~ status_3mo, data = dplyr::cur_data())$p.value
+            }, error = function(e) NA_real_),
+            n_total = dplyr::n(),
+            y_pos = max(.data[[metric]], na.rm = TRUE),
+            .groups = "drop"
+          ) %>%
+          dplyr::mutate(
+            label = dplyr::case_when(
+              is.na(kw_p) ~ "",
+              kw_p < 0.001 ~ "***",
+              kw_p < 0.01 ~ "**",
+              kw_p < 0.05 ~ "*",
+              TRUE ~ "ns"
+            ),
+            p_label = ifelse(is.na(kw_p), "",
+                             sprintf("p=%s", formatC(kw_p, format = "f", digits = 3)))
+          )
+
+        # Compute group-level summaries for n annotation
+        group_n <- tiss_df %>%
+          dplyr::group_by(timepoint_factor, status_3mo) %>%
+          dplyr::summarise(n = dplyr::n(), .groups = "drop") %>%
+          dplyr::group_by(timepoint_factor) %>%
+          dplyr::summarise(
+            n_label = paste(sprintf("%s=%d", substr(status_3mo, 1, 1), n), collapse = "/"),
+            .groups = "drop"
+          )
+
+        p_spaghetti <- ggplot2::ggplot(
+          tiss_df,
+          ggplot2::aes(x = timepoint_factor, y = .data[[metric]],
+                       color = status_3mo)
+        ) +
+          # Individual patient trajectories (faint, grouped by sample_id)
+          ggplot2::geom_line(
+            ggplot2::aes(group = sample_id),
+            alpha = 0.15, linewidth = 0.3
+          ) +
+          # Group-average lines (bold)
+          ggplot2::stat_summary(
+            ggplot2::aes(group = status_3mo),
+            fun = mean, geom = "line", linewidth = 1.6
+          ) +
+          # SE ribbons
+          ggplot2::stat_summary(
+            ggplot2::aes(group = status_3mo, fill = status_3mo),
+            fun.data = safe_mean_se, geom = "ribbon", alpha = 0.12, color = NA
+          ) +
+          # Pointrange: mean +/- SE at each timepoint
+          ggplot2::stat_summary(
+            ggplot2::aes(group = status_3mo),
+            fun.data = safe_mean_se, geom = "pointrange",
+            position = ggplot2::position_dodge(width = 0.25),
+            size = 0.5, linewidth = 0.8
+          ) +
+          # Per-timepoint KW p-value annotation
+          ggplot2::geom_text(
+            data = tp_pvals,
+            ggplot2::aes(x = timepoint_factor, y = y_pos, label = p_label),
+            inherit.aes = FALSE,
+            vjust = -1.5, size = 3, color = "gray30"
+          ) +
+          # Per-timepoint sample size annotation
+          ggplot2::geom_text(
+            data = group_n,
+            ggplot2::aes(x = timepoint_factor, y = -Inf, label = n_label),
+            inherit.aes = FALSE,
+            vjust = -0.5, size = 2.5, color = "gray50"
+          ) +
+          ggplot2::scale_color_manual(values = OUTCOME_COLORS) +
+          ggplot2::scale_fill_manual(values = OUTCOME_COLORS) +
+          ggplot2::labs(
+            title = sprintf("%s: %s Trajectories", tiss, metric_label),
+            subtitle = "Group means (\u00b1 SE) with per-timepoint Kruskal-Wallis tests",
+            x = "Months Post-Transplant",
+            y = metric_label,
+            color = "Outcome",
+            fill = "Outcome"
+          ) +
+          theme_tcr() +
+          ggplot2::theme(
+            legend.position = "right",
+            plot.margin = ggplot2::margin(10, 10, 20, 10)
+          ) +
+          ggplot2::coord_cartesian(clip = "off")
+
+        path <- file.path(output_dir,
+                          sprintf("spaghetti_%s_%s.pdf", tolower(tiss), metric))
+        save_plot(path, p_spaghetti, width = 10, height = 7)
+        figures[[paste0("spaghetti_", tolower(tiss), "_", metric)]] <- path
+      }
+
+    }, error = function(e) {
+      log_warning(sprintf("    Spaghetti plot failed for %s: %s", metric, e$message))
+    })
+  }
+
+  log_message(sprintf("  Generated %d spaghetti plots", length(figures)))
   figures
 }
 

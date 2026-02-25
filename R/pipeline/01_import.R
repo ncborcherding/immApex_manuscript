@@ -149,7 +149,11 @@ process_metadata <- function(cfg, all_files) {
   if (!is.null(cfg$paths$supplemental_xlsx) && file.exists(cfg$paths$supplemental_xlsx)) {
     hla_data <- load_hla_data(cfg$paths$supplemental_xlsx)
   }
-  colnames(hla_data)[1] <- "sample_id"
+  # Rename first column to sample_id (safe: checks hla_data is non-NULL)
+  if (!is.null(hla_data) && ncol(hla_data) > 0) {
+    first_col <- names(hla_data)[1]
+    hla_data <- dplyr::rename(hla_data, sample_id = dplyr::all_of(first_col))
+  }
 
   # Merge metadata
   meta <- file_meta
@@ -212,7 +216,8 @@ parse_filename_metadata <- function(cfg,file_paths) {
         available <- cfg$filters$time_keep
         available[which.min(abs(available - x))]
       }),
-      # Standardize tissue names - CRITICAL: use PBMC/Kidney consistently
+      # Standardize tissue names: map biopsy/graft specimens to "Kidney"
+      # since all solid tissue samples are kidney allograft biopsies in this cohort
       tissue = case_when(
         str_detect(tissue, "PBMC|Peripheral|Blood") ~ "PBMC",
         str_detect(tissue, "Kidney|Biopsy|Graft") ~ "Kidney",
@@ -359,6 +364,10 @@ read_repertoire_file <- function(file_path, cfg) {
     )
   
   
+  # CDR3 quality filters: retain only productive TCRbeta sequences within
+
+  # physiological CDR3 length range (5-25 aa). Exclude sequences with stop
+  # codons (*), frameshifts (_), or ambiguous residues (X).
   rep_data <- rep_data %>%
     filter(
       !is.na(amino_acid),
@@ -378,6 +387,8 @@ read_repertoire_file <- function(file_path, cfg) {
         str_detect(v, "^V") ~ str_replace(v, "^V", "TRBV"),
         TRUE ~ paste0("TRBV", v)
       ),
+      # Truncate to V-gene family level (e.g., TRBV12) to increase network
+      # connectivity; allele-level resolution fragments the network excessively
       v = str_extract(v, "TRBV[0-9\\-]+"),
 
       # Clean J gene if present

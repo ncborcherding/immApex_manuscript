@@ -28,24 +28,94 @@
 #' @param import_results Results from run_import() (for metadata)
 #' @return List with unified_df and overlap_results
 #' @export
+
+#' Generate patient attrition table tracking sample counts across pipeline stages
+#'
+#' @param unified_df Unified metrics dataframe
+#' @param cfg Configuration list
+#' @return A tibble summarizing patient counts at each stage
+generate_attrition_table <- function(unified_df, cfg) {
+  log_message("  Generating patient attrition table...")
+
+  attrition <- list()
+
+  # Total unique patients
+  attrition$total_patients <- length(unique(unified_df$sample_id))
+
+  # Per-timepoint counts
+  timepoints <- sort(unique(unified_df$timepoint))
+  for (tp in timepoints) {
+    tp_df <- unified_df %>% dplyr::filter(timepoint == tp)
+    attrition[[paste0("tp", tp, "_patients")]] <- length(unique(tp_df$sample_id))
+  }
+
+  # Paired timepoints (patients with both T0 and T3)
+  if (all(c(0, 3) %in% timepoints)) {
+    t0_ids <- unified_df %>% dplyr::filter(timepoint == 0) %>% dplyr::pull(sample_id) %>% unique()
+    t3_ids <- unified_df %>% dplyr::filter(timepoint == 3) %>% dplyr::pull(sample_id) %>% unique()
+    attrition$paired_t0_t3 <- length(intersect(t0_ids, t3_ids))
+  }
+
+  # Per-tissue counts
+  tissues <- unique(unified_df$tissue)
+  for (tiss in tissues) {
+    tiss_df <- unified_df %>% dplyr::filter(tissue == tiss)
+    attrition[[paste0(tolower(tiss), "_patients")]] <- length(unique(tiss_df$sample_id))
+  }
+
+  # Clinical outcome breakdown (if available)
+  if ("status_3mo" %in% colnames(unified_df)) {
+    outcome_counts <- unified_df %>%
+      dplyr::distinct(sample_id, status_3mo) %>%
+      dplyr::count(status_3mo)
+    for (i in seq_len(nrow(outcome_counts))) {
+      attrition[[paste0("outcome_", tolower(outcome_counts$status_3mo[i]))]] <- outcome_counts$n[i]
+    }
+  }
+
+  # Convert to tibble
+  attrition_tbl <- tibble::tibble(
+    stage = names(attrition),
+    n_patients = as.integer(unlist(attrition))
+  )
+
+  # Save to CSV
+  output_dir <- cfg$paths$summary_dir
+  if (!is.null(output_dir)) {
+    dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
+    output_path <- file.path(output_dir, "patient_attrition_table.csv")
+    readr::write_csv(attrition_tbl, output_path)
+    log_message(sprintf("    Saved attrition table to %s", output_path))
+  }
+
+  log_message(sprintf("    Total patients: %d", attrition$total_patients))
+
+  attrition_tbl
+}
+
 run_unify <- function(cfg, import_results) {
   log_message("STEP 04: UNIFY DATA AND ANALYZE OVERLAP")
   log_message("═══════════════════════════════════════════════════════")
 
   # Build unified dataframe
-  log_message("[1/3] Building unified analysis dataframe...")
+  log_message("[1/4] Building unified analysis dataframe...")
   unified_df <- build_unified_dataframe(cfg, import_results)
 
+  # Generate attrition table
+  log_message("[2/4] Generating patient attrition table...")
+  attrition_table <- generate_attrition_table(unified_df, cfg)
+
   # Analyze tissue overlap
-  log_message("[2/3] Analyzing PBMC-Kidney clone overlap...")
+  log_message("[3/4] Analyzing PBMC-Kidney clone overlap...")
   overlap_results <- analyze_tissue_overlap(cfg, unified_df)
 
   # Generate sample summary and Sankey diagrams
-  log_message("[3/3] Generating sample summary and flow diagrams...")
+  log_message("[4/4] Generating sample summary and flow diagrams...")
   sample_summary <- generate_sample_summary(cfg, unified_df)
 
   list(
     unified_df = unified_df,
+    attrition_table = attrition_table,
     overlap_results = overlap_results,
     sample_summary = sample_summary
   )
@@ -176,7 +246,8 @@ load_supplemental_table2 <- function(xlsx_path, cfg, unified_sample_ids = NULL) 
         etiology == "PKD" ~ "PKD",
         TRUE ~ "Other"  # Agenesis, RAS, Unknown, Alports, Thin basement membrane
       ),
-      # Bin PRA classes
+      # Bin PRA classes using established clinical cutoffs (0/20/80/100%)
+      # per UNOS sensitization categories (Cecka et al., Clin Transpl 2010)
       pra_class_i_cat = dplyr::case_when(
         pra_class_i == 0 ~ "0",
         pra_class_i <= 20 ~ "1-20",
@@ -238,8 +309,11 @@ build_unified_dataframe <- function(cfg, import_results) {
 
   # Collect all graph-level metrics
   all_graph_metrics <- purrr::map_dfr(metric_files, function(f) {
-    metrics <- readRDS(f)
-    if (!is.null(metrics$graph_metrics)) {
+    metrics <- tryCatch(readRDS(f), error = function(e) {
+      log_warning(sprintf("Corrupted metric file skipped: %s (%s)", basename(f), e$message))
+      NULL
+    })
+    if (!is.null(metrics) && !is.null(metrics$graph_metrics)) {
       metrics$graph_metrics %>%
         dplyr::mutate(metric_file = basename(f))
     } else {
@@ -279,6 +353,13 @@ build_unified_dataframe <- function(cfg, import_results) {
   # Convert to ordered factor (only if status_3mo exists)
   status_levels <- cfg$factors$status_levels %||% c("Stable", "Borderline", "Reject")
   if ("status_3mo" %in% colnames(all_graph_metrics)) {
+    # Warn about unexpected factor levels before coercion (become NA silently)
+    observed <- unique(as.character(all_graph_metrics$status_3mo))
+    unexpected <- setdiff(observed[!is.na(observed)], status_levels)
+    if (length(unexpected) > 0) {
+      log_warning(sprintf("Unexpected status_3mo values will become NA: %s",
+                          paste(unexpected, collapse = ", ")))
+    }
     all_graph_metrics$status_3mo <- factor(all_graph_metrics$status_3mo, levels = status_levels)
   } else {
     log_warning("status_3mo column not found - clinical status information unavailable")
@@ -426,7 +507,6 @@ build_unified_dataframe <- function(cfg, import_results) {
     all_graph_metrics,
     metrics = metrics_to_normalize,
     size_col = cfg$size_normalization$size_column %||% "n_nodes",
-    n_bins = cfg$size_normalization$n_size_bins %||% 5,
     method = resid_method,
     gam_k = gam_knots
   )
@@ -2740,7 +2820,7 @@ generate_tissue_correlation_plot <- function(unified_df, output_dir, cfg) {
     }
 
     # Correlation test
-    cor_test <- cor.test(log10(wide_data$PBMC), log10(wide_data$Kidney), method = "pearson")
+    cor_test <- cor.test(log10(wide_data$PBMC), log10(wide_data$Kidney), method = "spearman")
 
     # Get outcome colors
     outcome_cols <- get_colors("outcome", cfg)
@@ -2754,7 +2834,7 @@ generate_tissue_correlation_plot <- function(unified_df, output_dir, cfg) {
       ggplot2::scale_color_manual(values = outcome_cols) +
       ggplot2::annotate(
         "text", x = Inf, y = -Inf,
-        label = sprintf("Pearson r = %.2f\np = %.2e\nn = %d",
+        label = sprintf("Spearman rho = %.2f\np = %.2e\nn = %d",
                        cor_test$estimate, cor_test$p.value, nrow(wide_data)),
         hjust = 1.1, vjust = -0.5, size = 4
       ) +

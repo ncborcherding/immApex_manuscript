@@ -351,6 +351,9 @@ build_single_network <- function(cfg, subset_meta, repertoire_list, drtc_clones,
       filter.v = cfg$network$filter_v_gene,
       normalize = cfg$network$distance_normalization,
       ids = combined_rep$amino_acid,
+      # Distance threshold (default 0.3) reflects domain intuition for TCRbeta
+      # CDR3 similarity; not formally validated but consistent with published
+      # approaches for TCR network construction (e.g., Dash et al. 2017)
       threshold = cfg$network$distance_threshold
     )
 

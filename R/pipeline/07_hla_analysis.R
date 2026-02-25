@@ -18,14 +18,25 @@
 # - Bidirectional mismatch analysis (GVH vs HVG direction)
 #
 # HYPOTHESIS 1: HLA Diversity → TCR Diversity
+#   Mechanism: Each HLA allele presents a distinct peptide repertoire.
+#   Homozygous individuals present fewer unique peptides, restricting
+#   the range of positively-selected TCRs during thymic development.
 #   - Homozygous HLA individuals should have LESS diverse TCR repertoires
 #   - Unless specific alleles drive diversity (allele-specific effects)
 #   - Test at baseline (timepoint 0) before transplant effects
 #
 # HYPOTHESIS 2: Donor-Recipient Mismatch → Clonal Dynamics
+#   Mechanism: Mismatched donor HLA alleles present novel peptide:HLA
+#   complexes that activate alloreactive T cells, driving clonal expansion
+#   detectable as network structure changes (density, modularity shifts).
 #   - Specific mismatches may drive stronger alloimmune responses
 #   - Locus-specific effects (A vs B vs DR)
 #   - Dosage effects (0, 1, or 2 mismatches per locus)
+#
+# DESIGN CHOICE: Mismatch direction is GVH (graft-versus-host) only.
+#   GVH mismatches (donor alleles foreign to recipient) directly drive
+#   recipient T-cell alloreactivity, which is what TCR network metrics capture.
+#   HVG direction is less relevant for peripheral TCR repertoire changes.
 #
 # KEY METHODOLOGICAL NOTE:
 #   Proper mismatch calculation requires comparing ALL combinations:
@@ -48,77 +59,194 @@ HLA_ANALYSIS_SEED <- 42
 
 #' Get comprehensive list of network metrics for HLA analysis
 #'
-#' Returns a list of available metrics organized by type. Prioritizes
-#' size-normalized metrics to avoid confounding with sequencing depth.
+#' Delegates to the canonical get_metric_definitions() from utils.R.
+#' Prioritizes size-normalized metrics to avoid confounding with sequencing depth.
 #'
 #' @param df Optional dataframe to filter by available columns
 #' @return List with metric vectors by category
 #' @noRd
 get_hla_analysis_metrics <- function(df = NULL) {
-  # Size-normalized residual metrics (PREFERRED - remove sequencing depth confounding)
-  resid_metrics <- c(
-    "modularity_resid", "density_resid", "mean_degree_resid",
-    "degree_entropy_resid", "giant_comp_frac_resid",
-    "global_clust_coef_resid", "mean_local_clust_resid",
-    "mean_local_clust_weighted_resid", "degree_cv_resid",
-    "mean_betweenness_resid", "max_betweenness_resid",
-    "betweenness_centralization_resid", "global_efficiency_resid",
-    "avg_path_length_resid", "diameter_resid",
-    "mean_strength_resid", "sd_strength_resid",
-    "sd_degree_resid", "n_components_resid",
-    "max_kcore_resid", "mean_kcore_resid", "frac_in_max_core_resid",
-    "strength_variance_resid", "strength_cv_resid"
-  )
+  defs <- get_metric_definitions(df)
 
-  # Z-score metrics from null model comparison (how network differs from random)
-  z_metrics <- c(
-    "z_modularity", "z_transitivity", "z_mean_path_length",
-    "z_mean_local_clustering", "z_n_communities", "z_giant_comp_frac",
-    "z_density", "z_mean_degree", "z_degree_cv", "z_degree_entropy",
-    "z_max_degree", "z_assortativity", "z_max_kcore", "z_mean_kcore",
-    "z_frac_in_max_core", "z_diameter", "z_mean_betweenness",
-    "z_global_efficiency"
-  )
-
-  # Raw metrics (use with caution - confounded with sequencing depth)
-  raw_metrics <- c(
-    "modularity", "density", "mean_degree", "n_nodes", "n_edges",
-    "degree_entropy", "giant_comp_frac", "n_communities",
-    "global_clust_coef", "mean_local_clust", "avg_path_length"
-  )
-
-  # DRTC (Donor-Reactive T Cell) metrics - biological signal
-  drtc_metrics <- c(
-    "CD8_DRTC_fraction", "CD4_DRTC_fraction",
-    "CD8_DRTC_connectivity", "CD4_DRTC_connectivity",
-    "assortativity_drtc",
-    # Residualized DRTC
-    "CD8_DRTC_fraction_resid", "CD4_DRTC_fraction_resid",
-    "CD8_DRTC_connectivity_resid", "CD4_DRTC_connectivity_resid",
-    "assortativity_drtc_resid"
-  )
-
-  # Combine all metrics (ordered by preference)
-  all_metrics <- c(resid_metrics, z_metrics, raw_metrics, drtc_metrics)
-
-  # Filter by available columns if dataframe provided
-  if (!is.null(df)) {
-    resid_metrics <- intersect(resid_metrics, names(df))
-    z_metrics <- intersect(z_metrics, names(df))
-    raw_metrics <- intersect(raw_metrics, names(df))
-    drtc_metrics <- intersect(drtc_metrics, names(df))
-    all_metrics <- intersect(all_metrics, names(df))
-  }
+  resid_metrics <- defs$resid
+  raw_metrics <- defs$raw
+  drtc_metrics <- c(defs$drtc, defs$drtc_resid)
+  all_metrics <- defs$all
 
   list(
     resid = resid_metrics,
-    z_score = z_metrics,
     raw = raw_metrics,
     drtc = drtc_metrics,
     all = all_metrics,
     # Combined preferred metrics (normalized only)
-    preferred = c(resid_metrics, z_metrics, drtc_metrics)
+    preferred = c(resid_metrics, drtc_metrics)
   )
+}
+
+# ==============================================================================
+# FOCUSED HLA IMPACT ANALYSIS (3 well-powered tests)
+# ==============================================================================
+
+#' Analyze HLA impact with 3 well-powered statistical tests
+#'
+#' Consolidates HLA analysis into exactly 3 tests to maximize statistical power
+#' given the sample size (~54 patients):
+#'
+#' 1. Kruskal-Wallis: composite mismatch load vs metric residuals (all metrics)
+#' 2. Wilcoxon: binary recipient zygosity (Any Homozygous vs Heterozygous)
+#'    vs metric residuals at baseline (timepoint 0)
+#' 3. Spearman: mismatch load vs CD8_DRTC_fraction
+#'
+#' All p-values are BH-corrected within each test family.
+#'
+#' @param analysis_df Analysis dataframe with HLA and metric columns
+#' @param hla_processed Processed HLA data
+#' @param cfg Configuration list
+#' @param output_dir Output directory for results
+#' @return List with results from all 3 tests
+#' @export
+analyze_hla_impact <- function(analysis_df, hla_processed, cfg, output_dir) {
+
+  log_message("  Running focused HLA impact analysis (3 tests)...")
+  dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
+
+  metrics_info <- get_hla_analysis_metrics(analysis_df)
+  resid_metrics <- metrics_info$resid
+
+  results <- list()
+
+  # =========================================================================
+  # TEST 1: Kruskal-Wallis - composite mismatch load vs metric residuals
+  # =========================================================================
+  log_message("    Test 1: Kruskal-Wallis (mismatch load vs metrics)...")
+
+  if ("total_mismatches" %in% names(analysis_df) && length(resid_metrics) > 0) {
+    kw_results <- purrr::map_dfr(resid_metrics, function(metric) {
+      df_test <- analysis_df %>%
+        dplyr::filter(!is.na(.data[[metric]]), !is.na(total_mismatches))
+
+      if (nrow(df_test) < 10 || length(unique(df_test$total_mismatches)) < 2) {
+        return(tibble::tibble(metric = metric, kw_statistic = NA_real_,
+                              kw_p = NA_real_, n = nrow(df_test)))
+      }
+
+      kw <- tryCatch(
+        kruskal.test(as.formula(paste(metric, "~ factor(total_mismatches)")),
+                     data = df_test),
+        error = function(e) NULL
+      )
+
+      tibble::tibble(
+        metric = metric,
+        kw_statistic = if (!is.null(kw)) kw$statistic else NA_real_,
+        kw_p = if (!is.null(kw)) kw$p.value else NA_real_,
+        n = nrow(df_test)
+      )
+    })
+
+    if (nrow(kw_results) > 0) {
+      kw_results$kw_p_adj <- p.adjust(kw_results$kw_p, method = "BH")
+    }
+    results$kruskal_wallis <- kw_results
+  }
+
+  # =========================================================================
+  # TEST 2: Wilcoxon - binary zygosity vs metrics at baseline
+  # =========================================================================
+  log_message("    Test 2: Wilcoxon (zygosity vs baseline metrics)...")
+
+  zygo_col <- if ("recip_homozygous_count" %in% names(analysis_df)) {
+    "recip_homozygous_count"
+  } else NULL
+
+  if (!is.null(zygo_col) && length(resid_metrics) > 0) {
+    baseline_df <- analysis_df %>%
+      dplyr::filter(timepoint == 0) %>%
+      dplyr::mutate(
+        zygosity_binary = ifelse(.data[[zygo_col]] > 0,
+                                  "Any Homozygous", "Heterozygous")
+      )
+
+    if (nrow(baseline_df) >= 10 &&
+        length(unique(baseline_df$zygosity_binary)) == 2) {
+
+      wilcox_results <- purrr::map_dfr(resid_metrics, function(metric) {
+        df_test <- baseline_df %>%
+          dplyr::filter(!is.na(.data[[metric]]))
+
+        if (nrow(df_test) < 10) {
+          return(tibble::tibble(metric = metric, wilcox_W = NA_real_,
+                                wilcox_p = NA_real_, n = nrow(df_test)))
+        }
+
+        wt <- tryCatch(
+          wilcox.test(as.formula(paste(metric, "~ zygosity_binary")),
+                      data = df_test),
+          error = function(e) NULL
+        )
+
+        tibble::tibble(
+          metric = metric,
+          wilcox_W = if (!is.null(wt)) wt$statistic else NA_real_,
+          wilcox_p = if (!is.null(wt)) wt$p.value else NA_real_,
+          n = nrow(df_test)
+        )
+      })
+
+      if (nrow(wilcox_results) > 0) {
+        wilcox_results$wilcox_p_adj <- p.adjust(wilcox_results$wilcox_p, method = "BH")
+      }
+      results$zygosity_wilcoxon <- wilcox_results
+    }
+  }
+
+  # =========================================================================
+  # TEST 3: Spearman - mismatch load vs CD8_DRTC_fraction
+  # =========================================================================
+  log_message("    Test 3: Spearman (mismatch load vs DRTC fraction)...")
+
+  if ("total_mismatches" %in% names(analysis_df) &&
+      "CD8_DRTC_fraction" %in% names(analysis_df)) {
+
+    drtc_df <- analysis_df %>%
+      dplyr::filter(!is.na(total_mismatches), !is.na(CD8_DRTC_fraction))
+
+    if (nrow(drtc_df) >= 10) {
+      spearman_test <- tryCatch({
+        cor.test(drtc_df$total_mismatches, drtc_df$CD8_DRTC_fraction,
+                 method = "spearman", exact = FALSE)
+      }, error = function(e) NULL)
+
+      results$spearman_drtc <- tibble::tibble(
+        metric_x = "total_mismatches",
+        metric_y = "CD8_DRTC_fraction",
+        rho = if (!is.null(spearman_test)) spearman_test$estimate else NA_real_,
+        p_value = if (!is.null(spearman_test)) spearman_test$p.value else NA_real_,
+        n = nrow(drtc_df)
+      )
+    }
+  }
+
+  # Save combined results
+  tryCatch({
+    if (!is.null(results$kruskal_wallis)) {
+      readr::write_csv(results$kruskal_wallis,
+                       file.path(output_dir, "hla_kruskal_wallis_results.csv"))
+    }
+    if (!is.null(results$zygosity_wilcoxon)) {
+      readr::write_csv(results$zygosity_wilcoxon,
+                       file.path(output_dir, "hla_zygosity_wilcoxon_results.csv"))
+    }
+    if (!is.null(results$spearman_drtc)) {
+      readr::write_csv(results$spearman_drtc,
+                       file.path(output_dir, "hla_spearman_drtc_results.csv"))
+    }
+  }, error = function(e) {
+    log_warning(sprintf("Failed to save HLA impact results: %s", e$message))
+  })
+
+  log_message("    Focused HLA analysis complete")
+  results
 }
 
 # ==============================================================================
@@ -215,6 +343,11 @@ run_hla_analysis <- function(cfg, unified_df, hla_data,
       dplyr::mutate(log_n_nodes = log10(n_nodes + 1))
   }
 
+  # Ensure categorical timepoint factor for mixed-effects models
+  if (!"timepoint_factor" %in% names(analysis_df)) {
+    analysis_df$timepoint_factor <- factor(analysis_df$timepoint)
+  }
+
   # Ensure numeric types for key variables used in models and correlations
   # (factors/characters from metadata cause "non-numeric argument" errors)
   numeric_cols <- c("total_mismatches", "a_mismatches", "b_mismatches",
@@ -234,6 +367,16 @@ run_hla_analysis <- function(cfg, unified_df, hla_data,
 
   results$hla_processed <- hla_processed
   results$n_patients <- length(unique(analysis_df$sample_id))
+
+  # ===========================================================================
+  # 1b. FOCUSED HLA IMPACT (3 well-powered tests)
+  # ===========================================================================
+  log_message("[1b/8] Running focused HLA impact analysis (3 well-powered tests)...")
+
+  hla_impact_results <- analyze_hla_impact(
+    analysis_df, hla_processed, cfg, summary_dir
+  )
+  results$statistics$hla_impact <- hla_impact_results
 
   # ===========================================================================
   # 2. HYPOTHESIS 1: RECIPIENT ZYGOSITY → TCR DIVERSITY
@@ -998,7 +1141,7 @@ analyze_mismatch_effects <- function(analysis_df, hla_processed, cfg, output_dir
   for (metric in available_metrics[1:min(10, length(available_metrics))]) {
     tryCatch({
       # Overall mixed model with total mismatches (accounting for repeated measures)
-      mm_formula <- as.formula(paste(metric, "~ total_mismatches + tissue + timepoint + (1|sample_id)"))
+      mm_formula <- as.formula(paste(metric, "~ total_mismatches + tissue + timepoint_factor + (1|sample_id)"))
       mm <- tryCatch({
         lme4::lmer(mm_formula, data = analysis_df, REML = FALSE)
       }, error = function(e) NULL)
@@ -1297,7 +1440,7 @@ analyze_mismatch_effects <- function(analysis_df, hla_processed, cfg, output_dir
       tryCatch({
         # Model with both Class I and Class II
         class_formula <- as.formula(paste(
-          metric, "~ class_I_mismatches + class_II_mismatches + tissue + timepoint + (1|sample_id)"
+          metric, "~ class_I_mismatches + class_II_mismatches + tissue + timepoint_factor + (1|sample_id)"
         ))
 
         class_model <- tryCatch({
@@ -2601,7 +2744,7 @@ evaluate_tcr_hla_combined_model <- function(cfg, unified_df, hla_processed,
       # Wilcoxon test
       wt <- wilcox.test(feat_vals ~ combined_data[[outcome_var]])
 
-      # Point-biserial correlation (= Pearson with binary)
+      # Point-biserial correlation (Spearman rank)
       cor_test <- cor.test(feat_vals, y_binary, method = "spearman")
 
       # Univariate logistic regression

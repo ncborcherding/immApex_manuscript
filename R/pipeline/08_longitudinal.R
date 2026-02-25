@@ -30,73 +30,26 @@ LONGITUDINAL_SEED <- 42
 
 #' Get network metrics for delta computation
 #'
-#' Returns available metric names organized by type, filtering by columns
-#' actually present in the dataframe.
+#' Delegates to the canonical get_metric_definitions() from utils.R.
+#' Prioritizes size-normalized metrics for longitudinal modeling.
 #'
 #' @param df Optional dataframe to filter by available columns
 #' @return List with metric vectors by category
 #' @noRd
 get_longitudinal_metrics <- function(df = NULL) {
-  # Size-normalized residual metrics (PREFERRED for modeling)
-  resid_metrics <- c(
-    "modularity_resid", "density_resid", "mean_degree_resid",
-    "degree_entropy_resid", "giant_comp_frac_resid",
-    "global_clust_coef_resid", "mean_local_clust_resid",
-    "mean_local_clust_weighted_resid", "degree_cv_resid",
-    "mean_betweenness_resid", "max_betweenness_resid",
-    "betweenness_centralization_resid", "global_efficiency_resid",
-    "avg_path_length_resid", "diameter_resid",
-    "mean_strength_resid", "sd_strength_resid",
-    "sd_degree_resid", "n_components_resid",
-    "max_kcore_resid", "mean_kcore_resid", "frac_in_max_core_resid",
-    "strength_variance_resid", "strength_cv_resid",
-    "degree_variance_resid", "mean_edge_weight_resid"
-  )
+  defs <- get_metric_definitions(df)
 
-  # Z-score metrics from null model comparison
-
-  z_metrics <- c(
-    "z_modularity", "z_transitivity", "z_mean_path_length",
-    "z_mean_local_clustering", "z_n_communities", "z_giant_comp_frac",
-    "z_density", "z_mean_degree", "z_degree_cv", "z_degree_entropy",
-    "z_max_degree", "z_assortativity", "z_max_kcore", "z_mean_kcore",
-    "z_frac_in_max_core", "z_diameter", "z_mean_betweenness",
-    "z_global_efficiency"
-  )
-
-  # DRTC metrics
-  drtc_metrics <- c(
-    "CD8_DRTC_fraction", "CD4_DRTC_fraction",
-    "CD8_DRTC_connectivity", "CD4_DRTC_connectivity",
-    "assortativity_drtc",
-    "CD8_DRTC_fraction_resid", "CD4_DRTC_fraction_resid",
-    "CD8_DRTC_connectivity_resid", "CD4_DRTC_connectivity_resid"
-  )
-
-  # Raw network metrics (descriptive only, not for modeling)
-  raw_metrics <- c(
-    "modularity", "density", "mean_degree", "n_nodes", "n_edges",
-    "degree_entropy", "giant_comp_frac", "n_communities",
-    "global_clust_coef", "mean_local_clust", "avg_path_length"
-  )
-
-  all_metrics <- c(resid_metrics, z_metrics, drtc_metrics, raw_metrics)
-
-  if (!is.null(df)) {
-    resid_metrics <- intersect(resid_metrics, names(df))
-    z_metrics <- intersect(z_metrics, names(df))
-    drtc_metrics <- intersect(drtc_metrics, names(df))
-    raw_metrics <- intersect(raw_metrics, names(df))
-    all_metrics <- intersect(all_metrics, names(df))
-  }
+  resid_metrics <- defs$resid
+  drtc_metrics <- c(defs$drtc, defs$drtc_resid)
+  raw_metrics <- defs$raw
+  all_metrics <- defs$all
 
   list(
     resid = resid_metrics,
-    z_score = z_metrics,
     drtc = drtc_metrics,
     raw = raw_metrics,
     all = all_metrics,
-    preferred = c(resid_metrics, z_metrics, drtc_metrics)
+    preferred = c(resid_metrics, drtc_metrics)
   )
 }
 
@@ -148,41 +101,43 @@ compute_patient_deltas <- function(unified_df, cfg) {
       next
     }
 
-    tp0_paired <- tp0_data %>% dplyr::filter(sample_id %in% paired_ids) %>%
-      dplyr::arrange(sample_id)
-    tp3_paired <- tp3_data %>% dplyr::filter(sample_id %in% paired_ids) %>%
-      dplyr::arrange(sample_id)
+    tp0_paired <- tp0_data %>% dplyr::filter(sample_id %in% paired_ids)
+    tp3_paired <- tp3_data %>% dplyr::filter(sample_id %in% paired_ids)
 
-    # Compute deltas for all numeric metrics
-    delta_df <- data.frame(
-      sample_id = tp0_paired$sample_id,
-      tissue = tiss,
-      status_3mo = tp0_paired$status_3mo,
-      outcome = factor(
-        ifelse(tp0_paired$status_3mo == "Stable", "Stable", "NonStable"),
-        levels = c("Stable", "NonStable")
-      ),
-      stringsAsFactors = FALSE
-    )
-
-    # Add induction if available
-    if ("induction" %in% names(tp0_paired)) {
-      delta_df$induction <- tp0_paired$induction
-    }
-
-    # Compute delta for each metric
+    # Compute delta for each metric using explicit join (not row-order alignment)
     available_metrics <- intersect(all_metric_names, names(tp0_paired))
     available_metrics <- intersect(available_metrics, names(tp3_paired))
 
-    for (metric in available_metrics) {
-      tp0_vals <- tp0_paired[[metric]]
-      tp3_vals <- tp3_paired[[metric]]
-      delta_col <- paste0("delta_", metric)
-      delta_df[[delta_col]] <- tp3_vals - tp0_vals
+    # Build joined dataframe: one row per patient with tp0 and tp3 values
+    meta_cols <- c("sample_id", "status_3mo")
+    if ("induction" %in% names(tp0_paired)) meta_cols <- c(meta_cols, "induction")
 
-      # Also store original values for spaghetti plots
-      delta_df[[paste0(metric, "_tp0")]] <- tp0_vals
-      delta_df[[paste0(metric, "_tp3")]] <- tp3_vals
+    tp0_select <- tp0_paired %>%
+      dplyr::select(dplyr::all_of(c(meta_cols, available_metrics))) %>%
+      dplyr::rename_with(~ paste0(., "_tp0"), .cols = dplyr::all_of(available_metrics))
+    tp3_select <- tp3_paired %>%
+      dplyr::select(dplyr::all_of(c("sample_id", available_metrics))) %>%
+      dplyr::rename_with(~ paste0(., "_tp3"), .cols = dplyr::all_of(available_metrics))
+
+    paired_joined <- dplyr::inner_join(tp0_select, tp3_select, by = "sample_id")
+
+    # Outcome binarization: Borderline and Reject pooled as NonStable
+    # (driven by sample size constraints for adequate statistical power)
+    delta_df <- paired_joined %>%
+      dplyr::mutate(
+        tissue = tiss,
+        outcome = factor(
+          ifelse(status_3mo == "Stable", "Stable", "NonStable"),
+          levels = c("Stable", "NonStable")
+        )
+      )
+
+    # Compute deltas from joined columns (alignment guaranteed by join)
+    for (metric in available_metrics) {
+      tp0_col <- paste0(metric, "_tp0")
+      tp3_col <- paste0(metric, "_tp3")
+      delta_col <- paste0("delta_", metric)
+      delta_df[[delta_col]] <- delta_df[[tp3_col]] - delta_df[[tp0_col]]
     }
 
     # Log outcome distribution
@@ -215,21 +170,122 @@ compute_patient_deltas <- function(unified_df, cfg) {
 
 
 # ==============================================================================
+# ANCOVA-ADJUSTED DELTA ANALYSIS
+# ==============================================================================
+# DESIGN NOTE: Both raw deltas and ANCOVA results are co-primary inferences.
+# Raw deltas are intuitive and directly interpretable; ANCOVA adjusts for
+# baseline differences and regression to the mean. Neither is subordinate.
+
+#' Test group differences in longitudinal change using ANCOVA
+#'
+#' Fits lm(metric_T3 ~ status_3mo + metric_T0) to test whether clinical
+#' outcome groups differ in follow-up metric values after adjusting for
+#' baseline. This is more rigorous than comparing raw deltas.
+#'
+#' @param unified_df Unified metrics dataframe
+#' @param metric Metric name to analyze
+#' @param tissue Tissue type ("PBMC" or "Kidney")
+#' @param baseline_tp Baseline timepoint (default: 0)
+#' @param followup_tp Follow-up timepoint (default: 3)
+#' @return A one-row tibble with ANCOVA results
+#' @noRd
+test_adjusted_delta <- function(unified_df, metric, tissue,
+                                 baseline_tp = 0, followup_tp = 3) {
+
+  # Filter to tissue and required timepoints
+  df_base <- unified_df %>%
+    dplyr::filter(tissue == !!tissue, timepoint == baseline_tp) %>%
+    dplyr::select(sample_id, status_3mo, baseline_val = dplyr::all_of(metric))
+
+  df_followup <- unified_df %>%
+    dplyr::filter(tissue == !!tissue, timepoint == followup_tp) %>%
+    dplyr::select(sample_id, followup_val = dplyr::all_of(metric))
+
+  # Merge to get paired observations
+  wide_df <- dplyr::inner_join(df_base, df_followup, by = "sample_id") %>%
+    dplyr::filter(!is.na(baseline_val), !is.na(followup_val), !is.na(status_3mo))
+
+  n_paired <- nrow(wide_df)
+  n_T0 <- nrow(df_base)
+  n_T3 <- nrow(df_followup)
+
+  if (n_paired < 10) {
+    return(tibble::tibble(
+      metric = metric, tissue = tissue,
+      n_T0 = n_T0, n_T3 = n_T3, n_paired = n_paired,
+      n_stable = NA_integer_, n_nonstable = NA_integer_,
+      attrition_pct = NA_real_,
+      ancova_p = NA_real_, ancova_estimate = NA_real_,
+      raw_delta_d = NA_real_,
+      note = "Insufficient paired observations"
+    ))
+  }
+
+  n_stable <- sum(wide_df$status_3mo == "Stable")
+  n_nonstable <- sum(wide_df$status_3mo != "Stable")
+  attrition_pct <- 100 * (1 - n_paired / max(n_T0, n_T3))
+
+  # ANCOVA: followup ~ status + baseline
+  ancova_fit <- tryCatch({
+    lm(followup_val ~ status_3mo + baseline_val, data = wide_df)
+  }, error = function(e) NULL)
+
+  ancova_p <- NA_real_
+  ancova_est <- NA_real_
+  if (!is.null(ancova_fit)) {
+    coefs <- summary(ancova_fit)$coefficients
+    # Extract the status_3mo effect (first non-intercept, non-baseline term)
+    status_rows <- grep("status_3mo", rownames(coefs))
+    if (length(status_rows) > 0) {
+      ancova_p <- coefs[status_rows[1], "Pr(>|t|)"]
+      ancova_est <- coefs[status_rows[1], "Estimate"]
+    }
+  }
+
+  # Raw delta Cohen's d as descriptive measure
+  wide_df$delta <- wide_df$followup_val - wide_df$baseline_val
+  stable_delta <- na.omit(wide_df$delta[wide_df$status_3mo == "Stable"])
+  nonstable_delta <- na.omit(wide_df$delta[wide_df$status_3mo != "Stable"])
+
+  raw_d <- tryCatch({
+    if (length(stable_delta) < 2 || length(nonstable_delta) < 2) return(NA_real_)
+    pooled_sd <- sqrt(((length(stable_delta) - 1) * var(stable_delta) +
+                        (length(nonstable_delta) - 1) * var(nonstable_delta)) /
+                       (length(stable_delta) + length(nonstable_delta) - 2))
+    if (is.na(pooled_sd) || pooled_sd == 0) return(NA_real_)
+    (mean(nonstable_delta) - mean(stable_delta)) / pooled_sd
+  }, error = function(e) NA_real_)
+
+  tibble::tibble(
+    metric = metric, tissue = tissue,
+    n_T0 = n_T0, n_T3 = n_T3, n_paired = n_paired,
+    n_stable = n_stable, n_nonstable = n_nonstable,
+    attrition_pct = round(attrition_pct, 1),
+    ancova_p = ancova_p, ancova_estimate = ancova_est,
+    raw_delta_d = raw_d,
+    note = "ANCOVA: followup ~ status + baseline"
+  )
+}
+
+
+# ==============================================================================
 # DESCRIPTIVE DELTA ANALYSIS
 # ==============================================================================
 
 #' Run descriptive analysis of patient deltas
 #'
 #' Computes summary statistics, univariate tests, and generates visualizations
-#' for delta values by outcome group, for each tissue.
+#' for delta values by outcome group, for each tissue. Also runs ANCOVA-adjusted
+#' analysis as the primary statistical test for group differences.
 #'
 #' @param delta_data List from compute_patient_deltas
+#' @param unified_df Unified metrics dataframe (used for ANCOVA analysis)
 #' @param cfg Configuration list
 #' @param viz_dir Visualization output directory
 #' @param summary_dir Summary output directory
-#' @return List with figures and statistics
+#' @return List with figures, statistics, and ancova_results
 #' @noRd
-run_descriptive_delta_analysis <- function(delta_data, cfg, viz_dir, summary_dir) {
+run_descriptive_delta_analysis <- function(delta_data, unified_df, cfg, viz_dir, summary_dir) {
 
   results <- list(figures = list(), statistics = list())
   tissues <- names(delta_data$n_paired)
@@ -770,6 +826,43 @@ run_descriptive_delta_analysis <- function(delta_data, cfg, viz_dir, summary_dir
       log_warning(sprintf("      Correlation heatmap failed (%s): %s", tiss, e$message))
     })
   }
+
+  # =====================================================================
+  # ANCOVA-ADJUSTED DELTA ANALYSIS
+  # =====================================================================
+  tryCatch({
+    log_message("  Running ANCOVA-adjusted delta analysis...")
+
+    baseline_tp <- delta_data$baseline_tp %||% 0
+    followup_tp <- delta_data$followup_tp %||% 3
+
+    # Derive original metric names from delta column names (strip "delta_" prefix)
+    metric_list <- gsub("^delta_", "", delta_data$metric_names)
+    # Keep only metrics that actually exist in unified_df
+    metric_list <- intersect(metric_list, names(unified_df))
+
+    ancova_results <- purrr::map_dfr(metric_list, function(metric) {
+      purrr::map_dfr(c("PBMC", "Kidney"), function(tiss) {
+        test_adjusted_delta(unified_df, metric, tiss,
+                            baseline_tp = baseline_tp, followup_tp = followup_tp)
+      })
+    })
+
+    if (nrow(ancova_results) > 0) {
+      ancova_results <- ancova_results %>%
+        dplyr::mutate(ancova_p_adj = p.adjust(ancova_p, method = "BH"))
+
+      readr::write_csv(ancova_results, file.path(summary_dir, "ancova_delta_results.csv"))
+      log_message(sprintf("    ANCOVA results: %d metric-tissue combinations tested",
+                          nrow(ancova_results)))
+      log_message(sprintf("    Significant (p_adj < 0.05): %d",
+                          sum(ancova_results$ancova_p_adj < 0.05, na.rm = TRUE)))
+    }
+
+    results$ancova_results <- ancova_results
+  }, error = function(e) {
+    log_warning(sprintf("  ANCOVA-adjusted analysis failed: %s", e$message))
+  })
 
   results
 }
@@ -2431,7 +2524,7 @@ run_longitudinal_analysis <- function(cfg, unified_df) {
   log_message("[2/3] Running descriptive delta analysis...")
 
   descriptive_results <- tryCatch({
-    run_descriptive_delta_analysis(delta_data, cfg, viz_dir, summary_dir)
+    run_descriptive_delta_analysis(delta_data, unified_df, cfg, viz_dir, summary_dir)
   }, error = function(e) {
     log_warning(sprintf("  Descriptive analysis failed: %s", e$message))
     list(figures = list(), statistics = list())
@@ -2439,6 +2532,7 @@ run_longitudinal_analysis <- function(cfg, unified_df) {
 
   results$figures <- c(results$figures, descriptive_results$figures)
   results$statistics$descriptive <- descriptive_results$statistics
+  results$statistics$ancova <- descriptive_results$ancova_results
 
   # =========================================================================
   # 3. DELTA ENSEMBLE MODEL (PBMC ONLY)

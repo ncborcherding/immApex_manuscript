@@ -163,6 +163,12 @@ create_output_dirs <- function(cfg) {
 # 4. SAFE MODEL WRAPPERS
 # ==============================================================================
 
+#' Backtick-quote a variable name for safe use in formula construction
+#' @param x Character string (variable name)
+#' @return Backtick-quoted string
+#' @noRd
+bt <- function(x) paste0("`", x, "`")
+
 #' Safely fit a mixed-effects model
 #'
 #' Wrapper around lme4::lmer with error handling. Returns NULL on failure
@@ -505,6 +511,154 @@ mixing_matrix_df <- function(g, node_types) {
   mixing
 }
 
+#' Optimize Louvain community detection resolution via bootstrap stability
+#'
+#' Runs Louvain at multiple resolution candidates, bootstrapping community
+#' detection at each resolution to measure stability via normalized mutual
+#' information (NMI). Selects the resolution with the highest mean NMI
+#' across sampled networks.
+#'
+#' @param network_files Character vector of .rds network file paths
+#' @param resolution_candidates Numeric vector of resolutions to test
+#' @param n_bootstrap Number of bootstrap replicates per resolution (default: 50)
+#' @param max_networks Maximum number of networks to sample for testing (default: 30)
+#' @param seed Random seed for reproducibility
+#' @return List with optimal_resolution, stability_summary, and per-resolution results
+#' @noRd
+optimize_louvain_resolution <- function(network_files,
+                                         resolution_candidates = c(0.5, 0.75, 1.0, 1.25, 1.5, 2.0),
+                                         n_bootstrap = 50,
+                                         max_networks = 30,
+                                         seed = 42) {
+  set.seed(seed)
+
+  # Sample a representative subset of networks
+  if (length(network_files) > max_networks) {
+    sampled_files <- sample(network_files, max_networks)
+  } else {
+    sampled_files <- network_files
+  }
+
+  # Load graphs from network files
+  graphs <- list()
+  for (f in sampled_files) {
+    g <- tryCatch({
+      net <- readRDS(f)
+      if (inherits(net, "igraph")) {
+        net
+      } else if (is.list(net) && "edges" %in% names(net)) {
+        edges <- net$edges
+        if (nrow(edges) == 0) NULL
+        else {
+          edges$weight <- 1 - edges$dist
+          edges$weight <- pmax(edges$weight, 0.01)
+          igraph::graph_from_data_frame(
+            edges[, c("from", "to", "weight")],
+            directed = FALSE
+          )
+        }
+      } else NULL
+    }, error = function(e) NULL)
+
+    if (!is.null(g) && igraph::vcount(g) >= 10) {
+      graphs[[basename(f)]] <- g
+    }
+  }
+
+  if (length(graphs) == 0) {
+    log_warning("No valid graphs found for resolution optimization; using default 1.0")
+    return(list(optimal_resolution = 1.0, stability_summary = NULL, note = "No valid graphs"))
+  }
+
+  log_message(sprintf("  Resolution optimization: testing %d resolutions on %d networks (%d bootstraps each)",
+                      length(resolution_candidates), length(graphs), n_bootstrap))
+
+  # For each resolution, compute bootstrap stability
+  stability_results <- data.frame(
+    resolution = numeric(),
+    mean_nmi = numeric(),
+    sd_nmi = numeric(),
+    mean_n_communities = numeric()
+  )
+
+  for (res in resolution_candidates) {
+    nmi_scores <- c()
+
+    for (g in graphs) {
+      has_weights <- !is.null(igraph::E(g)$weight)
+
+      # Run Louvain n_bootstrap times with different seeds
+      memberships <- list()
+      for (b in seq_len(n_bootstrap)) {
+        set.seed(seed + b)
+        comm <- if (has_weights) {
+          igraph::cluster_louvain(g, weights = igraph::E(g)$weight, resolution = res)
+        } else {
+          igraph::cluster_louvain(g, resolution = res)
+        }
+        memberships[[b]] <- igraph::membership(comm)
+      }
+
+      # Compute pairwise NMI between bootstrap replicates
+      # Use a sample of pairs for efficiency
+      n_pairs <- min(choose(n_bootstrap, 2), 100)
+      pair_indices <- if (n_bootstrap <= 15) {
+        t(utils::combn(n_bootstrap, 2))
+      } else {
+        matrix(c(sample(n_bootstrap, n_pairs, replace = TRUE),
+                 sample(n_bootstrap, n_pairs, replace = TRUE)), ncol = 2)
+      }
+
+      pair_nmis <- sapply(seq_len(nrow(pair_indices)), function(idx) {
+        i <- pair_indices[idx, 1]
+        j <- pair_indices[idx, 2]
+        if (i == j) return(1.0)
+        tryCatch({
+          igraph::compare(memberships[[i]], memberships[[j]], method = "nmi")
+        }, error = function(e) NA_real_)
+      })
+
+      nmi_scores <- c(nmi_scores, mean(pair_nmis, na.rm = TRUE))
+    }
+
+    mean_n_comm <- mean(sapply(graphs, function(g) {
+      set.seed(seed)
+      has_w <- !is.null(igraph::E(g)$weight)
+      comm <- if (has_w) {
+        igraph::cluster_louvain(g, weights = igraph::E(g)$weight, resolution = res)
+      } else {
+        igraph::cluster_louvain(g, resolution = res)
+      }
+      length(unique(igraph::membership(comm)))
+    }))
+
+    stability_results <- rbind(stability_results, data.frame(
+      resolution = res,
+      mean_nmi = mean(nmi_scores, na.rm = TRUE),
+      sd_nmi = sd(nmi_scores, na.rm = TRUE),
+      mean_n_communities = mean_n_comm
+    ))
+
+    log_message(sprintf("    Resolution %.2f: mean NMI = %.4f (sd = %.4f), mean communities = %.1f",
+                        res, mean(nmi_scores, na.rm = TRUE),
+                        sd(nmi_scores, na.rm = TRUE), mean_n_comm))
+  }
+
+  # Select resolution with highest mean NMI
+  optimal_idx <- which.max(stability_results$mean_nmi)
+  optimal_res <- stability_results$resolution[optimal_idx]
+
+  log_message(sprintf("  Optimal resolution: %.2f (mean NMI = %.4f)",
+                      optimal_res, stability_results$mean_nmi[optimal_idx]))
+
+  list(
+    optimal_resolution = optimal_res,
+    stability_summary = stability_results,
+    n_graphs_tested = length(graphs),
+    n_bootstrap = n_bootstrap
+  )
+}
+
 #' Extract nodes from various network object formats
 #' @param network_obj Network object
 #' @return Character vector of unique node names
@@ -618,16 +772,14 @@ determine_size_correction_method <- function(metric_values, log_size_values,
 #' @param df Data frame with network metrics
 #' @param metrics Vector of metric column names to normalize
 #' @param size_col Column name for network size (default: "n_nodes")
-#' @param n_bins Number of size bins for stratified normalization
 #' @param method Residualization method: "linear", "gam" (spline), or "auto"
 #' @param gam_k Number of knots for GAM spline (default: 5)
-#' @return Data frame with additional normalized columns
+#' @return Data frame with additional normalized columns (_resid suffix)
 add_size_normalized_metrics <- function(
     df,
     metrics = c("modularity", "mean_degree", "global_clustering",
                 "n_communities", "giant_comp_frac"),
     size_col = "n_nodes",
-    n_bins = 5,
     method = "auto",
     gam_k = 5
 ) {
@@ -651,10 +803,9 @@ add_size_normalized_metrics <- function(
       log_n_edges = if ("n_edges" %in% colnames(.)) log10(n_edges + 1) else NA_real_
     )
 
-  # Create size quantile bins
+  # Create size categories for descriptive purposes
   df <- df %>%
     mutate(
-      size_bin = ntile(.data[[size_col]], n_bins),
       size_category = case_when(
         .data[[size_col]] < 500 ~ "small (<500)",
         .data[[size_col]] < 2000 ~ "medium (500-2k)",
@@ -728,12 +879,6 @@ add_size_normalized_metrics <- function(
       df[[resid_col]] <<- NA_real_
     })
 
-    # Also create scaled version within size bins
-    scaled_col <- paste0(metric, "_scaled_by_size")
-    df <- df %>%
-      group_by(size_bin) %>%
-      mutate(!!scaled_col := scale(.data[[metric]])[, 1]) %>%
-      ungroup()
   }
 
   df
@@ -765,7 +910,7 @@ diagnose_size_correlations <- function(
     log_sizes <- df$log_n_nodes
 
     cor_raw <- cor.test(vals, sizes, method = "spearman", use = "complete.obs")
-    cor_log <- cor.test(vals, log_sizes, method = "pearson", use = "complete.obs")
+    cor_log <- cor.test(vals, log_sizes, method = "spearman", use = "complete.obs")
 
     model <- lm(vals ~ log_sizes, na.action = na.exclude)
     r2 <- summary(model)$r.squared
@@ -774,8 +919,8 @@ diagnose_size_correlations <- function(
       metric = metric,
       cor_spearman = cor_raw$estimate,
       cor_spearman_p = cor_raw$p.value,
-      cor_pearson_log = cor_log$estimate,
-      cor_pearson_log_p = cor_log$p.value,
+      cor_spearman_log = cor_log$estimate,
+      cor_spearman_log_p = cor_log$p.value,
       r_squared = r2,
       variance_explained_pct = r2 * 100,
       interpretation = case_when(
@@ -952,6 +1097,100 @@ extract_stat_p <- function(stat_results, metric, analysis_type,
   p <- metric_results[[p_field]]
   if (is.null(p)) return(NA_real_)
   as.numeric(p)
+}
+
+#' Get canonical network metric definitions
+#'
+#' Single source of truth for all network metric names used across the pipeline.
+#' All modules (statistics, HLA, longitudinal, visualization) should call this
+#' function rather than maintaining their own copies.
+#'
+#' @param df Optional dataframe — if provided, filters each category to columns
+#'   actually present in the data
+#' @return Named list with metric vectors by category:
+#'   core, degree, strength, clustering, component, path, drtc, temporal,
+#'   resid, drtc_resid, raw, preferred, all
+#' @export
+get_metric_definitions <- function(df = NULL) {
+  # Core topology (fundamental network properties)
+  core <- c("modularity", "density", "mean_degree", "giant_comp_frac",
+            "n_nodes", "n_edges", "log_n_nodes", "log_n_edges")
+
+  # Degree distribution
+  degree <- c("sd_degree", "degree_variance", "degree_cv", "degree_entropy")
+
+  # Strength/weight
+  strength <- c("mean_strength", "sd_strength", "mean_edge_weight",
+                "strength_variance", "strength_cv")
+
+  # Clustering
+  clustering <- c("global_clust_coef", "mean_local_clust", "mean_local_clust_weighted")
+
+  # Component/community structure
+  component <- c("n_components", "n_communities", "max_kcore",
+                  "mean_kcore", "frac_in_max_core")
+
+  # Path/distance
+  path <- c("avg_path_length", "diameter")
+
+  # DRTC (Donor-Reactive T-Cell) metrics
+  drtc <- c("CD8_DRTC_fraction", "CD4_DRTC_fraction",
+            "CD8_DRTC_connectivity", "CD4_DRTC_connectivity",
+            "assortativity_drtc",
+            "mix_drtc_drtc", "mix_drtc_nond")
+
+  # Temporal/dynamic metrics
+  temporal <- c("node_turnover", "node_retention", "edge_jaccard")
+
+  # Size-adjusted residual metrics (preferred for modeling)
+  resid <- c("modularity_resid", "density_resid", "mean_degree_resid",
+             "degree_entropy_resid", "giant_comp_frac_resid",
+             "global_clust_coef_resid", "mean_local_clust_resid",
+             "mean_local_clust_weighted_resid", "degree_cv_resid",
+             "mean_betweenness_resid", "max_betweenness_resid",
+             "betweenness_centralization_resid", "global_efficiency_resid",
+             "avg_path_length_resid", "diameter_resid",
+             "mean_strength_resid", "sd_strength_resid",
+             "sd_degree_resid", "n_components_resid", "n_communities_resid",
+             "max_kcore_resid", "mean_kcore_resid", "frac_in_max_core_resid",
+             "strength_variance_resid", "strength_cv_resid",
+             "degree_variance_resid", "mean_edge_weight_resid")
+
+  # Residualized DRTC
+  drtc_resid <- c("CD8_DRTC_fraction_resid", "CD4_DRTC_fraction_resid",
+                   "CD8_DRTC_connectivity_resid", "CD4_DRTC_connectivity_resid",
+                   "assortativity_drtc_resid")
+
+  # Combine
+  raw <- unique(c(core, degree, strength, clustering, component, path))
+  preferred <- c(resid, drtc, drtc_resid)
+  all <- unique(c(raw, drtc, temporal, resid, drtc_resid))
+
+  # Filter by available columns if dataframe provided
+  if (!is.null(df)) {
+    cols <- names(df)
+    core <- intersect(core, cols)
+    degree <- intersect(degree, cols)
+    strength <- intersect(strength, cols)
+    clustering <- intersect(clustering, cols)
+    component <- intersect(component, cols)
+    path <- intersect(path, cols)
+    drtc <- intersect(drtc, cols)
+    temporal <- intersect(temporal, cols)
+    resid <- intersect(resid, cols)
+    drtc_resid <- intersect(drtc_resid, cols)
+    raw <- intersect(raw, cols)
+    preferred <- intersect(preferred, cols)
+    all <- intersect(all, cols)
+  }
+
+  list(
+    core = core, degree = degree, strength = strength,
+    clustering = clustering, component = component, path = path,
+    drtc = drtc, temporal = temporal,
+    resid = resid, drtc_resid = drtc_resid,
+    raw = raw, preferred = preferred, all = all
+  )
 }
 
 #' Apply cross-metric BH correction to a results list
@@ -1821,433 +2060,45 @@ load_vdjdb_reference <- function(vdjdb_path,
 
 
 # ==============================================================================
-# NULL MODEL NORMALIZATION
+# NULL MODEL NORMALIZATION (REMOVED)
+# ==============================================================================
+# Z-score based normalization (Erdos-Renyi null models) has been removed.
+# Size normalization is handled by GAM/linear residualization in
+# add_size_normalized_metrics() above.
 # ==============================================================================
 
-#' Calculate Network Z-Scores against Random Null Models
-#'
-#' Compares observed network metrics against a set of random graphs (Erdos-Renyi)
-#' with identical node and edge counts to calculate Z-scores.
-#'
-#' @param g igraph object (observed network)
-#' @param n_sim Number of random graphs to generate (default 20 for speed)
-#' @return named vector of Z-scores for density, transitivity, and path length
-#' @export
+
+# Legacy stub for backwards compatibility - callers should be updated
 calculate_null_model_zscores <- function(g, n_sim = 20) {
 
-  # 1. Get observed stats
-  obs_dens  <- igraph::edge_density(g)
-  obs_trans <- igraph::transitivity(g, type = "global")
-  # Handle disconnected graphs for path length
-  obs_path  <- igraph::mean_distance(g, directed = FALSE, unconnected = TRUE)
-
-  # 2. Simulation loop
-  sim_stats <- matrix(NA, nrow = n_sim, ncol = 3)
-  colnames(sim_stats) <- c("density", "transitivity", "path_length")
-
-  n_nodes <- igraph::vcount(g)
-  n_edges <- igraph::ecount(g)
-
-  for(i in 1:n_sim) {
-    # Generate random graph with exact same N and E
-    g_rand <- igraph::sample_gnm(n = n_nodes, m = n_edges)
-
-    sim_stats[i, 1] <- igraph::edge_density(g_rand)
-    sim_stats[i, 2] <- igraph::transitivity(g_rand, type = "global")
-    sim_stats[i, 3] <- igraph::mean_distance(g_rand, directed = FALSE, unconnected = TRUE)
-  }
-
-  # 3. Calculate Z-scores: (Observed - Mean_Null) / SD_Null
-  # Check for zero SD (e.g., density in complete graphs) to avoid NaN
-  z_scores <- c()
-
-  for(metric in colnames(sim_stats)) {
-    mu <- mean(sim_stats[, metric], na.rm = TRUE)
-    sigma <- sd(sim_stats[, metric], na.rm = TRUE)
-
-    if(is.na(sigma) || sigma == 0) {
-      z <- 0
-    } else {
-      z <- (switch(metric,
-                   "density" = obs_dens,
-                   "transitivity" = obs_trans,
-                   "path_length" = obs_path) - mu) / sigma
-    }
-    z_scores[paste0("z_", metric)] <- z
-  }
-
-  return(z_scores)
+  warning("calculate_null_model_zscores() is deprecated. Z-score normalization has been removed. ",
+          "Use GAM/linear residualization via add_size_normalized_metrics() instead.")
+  c(z_density = NA_real_, z_transitivity = NA_real_, z_path_length = NA_real_)
 }
 
 
-# ==============================================================================
-# 10. COMPREHENSIVE NULL MODEL Z-SCORE COMPUTATION
-# ==============================================================================
-
-#' Calculate comprehensive null model Z-scores for network metrics
-#'
-#' Computes Z-scores by comparing observed network metrics against a null
-#' distribution from random graphs. This provides a size-independent measure
-#' of network structure that complements residualization.
-#'
-#' Z = (Observed - Mean_Random) / SD_Random
-#'
-#' Positive Z: metric is higher than expected by chance
-#' Negative Z: metric is lower than expected by chance
-#'
-#' @param g An igraph object
-#' @param n_sim Number of random networks to generate (default: 100)
-#' @param null_model Type of null model:
-#'   - "erdos_renyi": Same N and E (Erdős–Rényi G(n,m))
-#'   - "degree_preserving": Same degree sequence (configuration model)
-#' @param metrics Which metrics to compute Z-scores for
-#' @param seed Random seed for reproducibility
-#' @return Named list with z_scores, observed, null_mean, null_sd
+#' @rdname calculate_null_model_zscores
 #' @export
-calculate_comprehensive_null_zscores <- function(
-    g,
-    n_sim = 100,
-    null_model = c("erdos_renyi", "degree_preserving"),
-    metrics = c("modularity", "transitivity", "mean_path_length",
-                "mean_local_clustering", "assortativity", "n_communities"),
-    seed = NULL
-) {
-
-  if (!is.null(seed)) set.seed(seed)
-  null_model <- match.arg(null_model)
-
-  n_nodes <- igraph::vcount(g)
-  n_edges <- igraph::ecount(g)
-
-  # Skip for very small networks
-
-  if (n_nodes < 10 || n_edges < 10) {
-    return(list(
-      z_scores = setNames(rep(NA_real_, length(metrics)), paste0("z_", metrics)),
-      observed = setNames(rep(NA_real_, length(metrics)), metrics),
-      status = "network_too_small"
-    ))
-  }
-
-  # Calculate observed metrics
-  observed <- calculate_null_model_metrics(g, metrics)
-
-  # Generate null distribution
-  null_matrix <- matrix(NA_real_, nrow = n_sim, ncol = length(metrics))
-  colnames(null_matrix) <- metrics
-
-  degree_seq <- igraph::degree(g)
-
-  for (i in seq_len(n_sim)) {
-    g_null <- tryCatch({
-      if (null_model == "erdos_renyi") {
-        # Erdős–Rényi: same N and E
-        igraph::sample_gnm(n = n_nodes, m = n_edges)
-      } else {
-        # Degree-preserving: configuration model
-        # Handle graphicality issues
-        igraph::sample_degseq(degree_seq, method = "simple.no.multiple")
-      }
-    }, error = function(e) {
-      # Fallback to ER if degree sequence fails
-      igraph::sample_gnm(n = n_nodes, m = n_edges)
-    })
-
-    null_metrics <- calculate_null_model_metrics(g_null, metrics)
-    null_matrix[i, ] <- unlist(null_metrics)
-  }
-
-  # Calculate Z-scores
-  null_mean <- colMeans(null_matrix, na.rm = TRUE)
-  null_sd <- apply(null_matrix, 2, sd, na.rm = TRUE)
-
-  z_scores <- (unlist(observed) - null_mean) / null_sd
-  # Handle cases where SD is 0 or NA
-  z_scores[is.nan(z_scores) | is.infinite(z_scores)] <- 0
-  names(z_scores) <- paste0("z_", metrics)
-
-  # P-values (two-tailed)
-  p_values <- 2 * pnorm(-abs(z_scores))
-  names(p_values) <- paste0("p_", metrics)
-
-  list(
-    z_scores = z_scores,
-    p_values = p_values,
-    observed = unlist(observed),
-    null_mean = null_mean,
-    null_sd = null_sd,
-    null_model = null_model,
-    n_sim = n_sim,
-    status = "completed"
-  )
+calculate_comprehensive_null_zscores <- function(g, n_sim = 100, null_model = "erdos_renyi",
+                                                  metrics = c("modularity"), seed = NULL) {
+  warning("calculate_comprehensive_null_zscores() is deprecated.")
+  list(z_scores = setNames(rep(NA_real_, length(metrics)), paste0("z_", metrics)),
+       observed = setNames(rep(NA_real_, length(metrics)), metrics),
+       status = "deprecated")
 }
 
 
-#' Calculate specific metrics for null model comparison
-#'
-#' Computes network metrics on a graph for comparison with null models.
-#' Supports a wide range of metrics to match residualization approach.
-#'
-#' @param g igraph object
-#' @param metrics Vector of metric names
-#' @return Named list of metric values
+#' @rdname calculate_null_model_zscores
 calculate_null_model_metrics <- function(g, metrics) {
-  results <- list()
-
-  # Pre-compute expensive things only once if needed
-  n_nodes <- igraph::vcount(g)
-  degrees <- NULL
-  comm <- NULL
-
-  for (metric in metrics) {
-    results[[metric]] <- tryCatch({
-      switch(metric,
-        # =======================================================================
-        # MODULARITY & COMMUNITY STRUCTURE
-        # =======================================================================
-        "modularity" = {
-          if (is.null(comm)) comm <<- igraph::cluster_louvain(g)
-          igraph::modularity(comm)
-        },
-        "n_communities" = {
-          if (is.null(comm)) comm <<- igraph::cluster_louvain(g)
-          length(unique(igraph::membership(comm)))
-        },
-
-        # =======================================================================
-        # CLUSTERING / TRANSITIVITY
-        # =======================================================================
-        "transitivity" = {
-          igraph::transitivity(g, type = "global")
-        },
-        "global_clust_coef" = {
-          igraph::transitivity(g, type = "global")
-        },
-        "mean_local_clustering" = {
-          mean(igraph::transitivity(g, type = "local"), na.rm = TRUE)
-        },
-        "mean_local_clust" = {
-          mean(igraph::transitivity(g, type = "local"), na.rm = TRUE)
-        },
-
-        # =======================================================================
-        # PATH METRICS (expensive - O(V^2))
-        # =======================================================================
-        "mean_path_length" = {
-          igraph::mean_distance(g, directed = FALSE, unconnected = TRUE)
-        },
-        "avg_path_length" = {
-          igraph::mean_distance(g, directed = FALSE, unconnected = TRUE)
-        },
-        "diameter" = {
-          igraph::diameter(g, directed = FALSE, unconnected = TRUE)
-        },
-
-        # =======================================================================
-        # COMPONENT STRUCTURE
-        # =======================================================================
-        "giant_comp_frac" = {
-          comp <- igraph::components(g)
-          max(comp$csize) / n_nodes
-        },
-        "n_components" = {
-          igraph::components(g)$no
-        },
-
-        # =======================================================================
-        # DEGREE DISTRIBUTION
-        # =======================================================================
-        "mean_degree" = {
-          if (is.null(degrees)) degrees <<- igraph::degree(g)
-          mean(degrees)
-        },
-        "sd_degree" = {
-          if (is.null(degrees)) degrees <<- igraph::degree(g)
-          sd(degrees)
-        },
-        "degree_cv" = {
-          if (is.null(degrees)) degrees <<- igraph::degree(g)
-          sd(degrees) / mean(degrees)
-        },
-        "degree_variance" = {
-          if (is.null(degrees)) degrees <<- igraph::degree(g)
-          var(degrees)
-        },
-        "degree_entropy" = {
-          if (is.null(degrees)) degrees <<- igraph::degree(g)
-          # Shannon entropy of degree distribution
-          p <- table(degrees) / length(degrees)
-          -sum(p * log(p + 1e-10))
-        },
-        "max_degree" = {
-          if (is.null(degrees)) degrees <<- igraph::degree(g)
-          max(degrees)
-        },
-
-        # =======================================================================
-        # DENSITY
-        # =======================================================================
-        "density" = {
-          igraph::edge_density(g)
-        },
-
-        # =======================================================================
-        # ASSORTATIVITY
-        # =======================================================================
-        "assortativity" = {
-          igraph::assortativity_degree(g, directed = FALSE)
-        },
-        "assortativity_degree" = {
-          igraph::assortativity_degree(g, directed = FALSE)
-        },
-
-        # =======================================================================
-        # K-CORE (moderately expensive)
-        # =======================================================================
-        "max_kcore" = {
-          max(igraph::coreness(g))
-        },
-        "mean_kcore" = {
-          mean(igraph::coreness(g))
-        },
-        "frac_in_max_core" = {
-          kcore <- igraph::coreness(g)
-          sum(kcore == max(kcore)) / n_nodes
-        },
-
-        # =======================================================================
-        # CENTRALITY (expensive for large networks)
-        # =======================================================================
-        "mean_betweenness" = {
-          mean(igraph::betweenness(g, directed = FALSE, normalized = TRUE))
-        },
-        "max_betweenness" = {
-          max(igraph::betweenness(g, directed = FALSE, normalized = TRUE))
-        },
-        "betweenness_centralization" = {
-          igraph::centr_betw(g, directed = FALSE)$centralization
-        },
-
-        # =======================================================================
-        # EFFICIENCY (expensive - requires distance matrix)
-        # =======================================================================
-        "global_efficiency" = {
-          # E = 1/(N*(N-1)) * sum(1/d_ij)
-          if (n_nodes > 500) {
-            NA_real_  # Skip for large networks
-          } else {
-            dist_mat <- igraph::distances(g)
-            dist_mat[dist_mat == Inf] <- NA
-            dist_mat[dist_mat == 0] <- NA
-            mean(1/dist_mat, na.rm = TRUE)
-          }
-        },
-
-        # Default: return NA for unknown metrics
-        NA_real_
-      )
-    }, error = function(e) NA_real_)
-  }
-
-  results
+  setNames(as.list(rep(NA_real_, length(metrics))), metrics)
 }
 
 
-#' Add null model Z-scores to a unified dataframe
-#'
-#' Batch compute Z-scores for all networks and merge with existing metrics.
-#' This is designed to be called after network construction.
-#'
-#' @param unified_df Unified metrics dataframe
-#' @param cfg Configuration list
-#' @param network_dir Directory containing network RDS files
-#' @param n_sim Number of simulations per network
-#' @param null_model Null model type
-#' @return Updated dataframe with Z-score columns
+#' @rdname calculate_null_model_zscores
 #' @export
-add_null_model_zscores <- function(
-    unified_df,
-    cfg,
-    network_dir = NULL,
-    n_sim = 100,
-    null_model = "erdos_renyi"
-) {
-
-  if (is.null(network_dir)) {
-    network_dir <- file.path(cfg$paths$processed_dir, "Networks")
-  }
-
-  log_message("Computing null model Z-scores...")
-  log_message(sprintf("  Null model: %s, n_sim: %d", null_model, n_sim))
-
-  # Metrics to compute Z-scores for
-  z_metrics <- c("modularity", "transitivity", "mean_path_length",
-                 "mean_local_clustering", "n_communities", "giant_comp_frac")
-
-  # Initialize Z-score columns
-  for (m in z_metrics) {
-    unified_df[[paste0("z_", m)]] <- NA_real_
-  }
-
-  # Process each unique network
-  unique_networks <- unified_df %>%
-    dplyr::distinct(sample_id, timepoint, tissue)
-
-  n_networks <- nrow(unique_networks)
-  pb_interval <- max(1, floor(n_networks / 10))
-
-  for (i in seq_len(n_networks)) {
-    row <- unique_networks[i, ]
-
-    # Build network filename
-    net_file <- file.path(
-      network_dir,
-      sprintf("%s_tp%02d_%s_Network.rds", row$sample_id, row$timepoint, row$tissue)
-    )
-
-    if (!file.exists(net_file)) next
-
-    # Load network and compute Z-scores
-    network_obj <- tryCatch(readRDS(net_file), error = function(e) NULL)
-    if (is.null(network_obj)) next
-
-    # Build igraph from edges
-    g <- tryCatch({
-      igraph::graph_from_data_frame(network_obj$edges, directed = FALSE)
-    }, error = function(e) NULL)
-
-    if (is.null(g) || igraph::vcount(g) < 10) next
-
-    # Compute Z-scores
-    z_results <- calculate_comprehensive_null_zscores(
-      g,
-      n_sim = n_sim,
-      null_model = null_model,
-      metrics = z_metrics
-    )
-
-    if (z_results$status == "completed") {
-      # Update matching rows
-      mask <- unified_df$sample_id == row$sample_id &
-              unified_df$timepoint == row$timepoint &
-              unified_df$tissue == row$tissue
-
-      for (m in z_metrics) {
-        col_name <- paste0("z_", m)
-        if (col_name %in% names(z_results$z_scores)) {
-          unified_df[[col_name]][mask] <- z_results$z_scores[[col_name]]
-        }
-      }
-    }
-
-    # Progress
-    if (i %% pb_interval == 0) {
-      log_message(sprintf("    Processed %d/%d networks", i, n_networks))
-    }
-  }
-
-  log_message("  Z-score computation complete")
-
+add_null_model_zscores <- function(unified_df, cfg, network_dir = NULL,
+                                    n_sim = 100, null_model = "erdos_renyi") {
+  warning("add_null_model_zscores() is deprecated. Z-score normalization has been removed.")
   unified_df
 }
 
@@ -2311,9 +2162,9 @@ generate_residualization_diagnostics <- function(
       return(NULL)
     }
 
-    # Correlations before/after
-    cor_before <- cor(df[[metric]], df$log_n_nodes, use = "complete.obs")
-    cor_after <- cor(df[[resid_col]], df$log_n_nodes, use = "complete.obs")
+    # Correlations before/after (Spearman rank)
+    cor_before <- cor(df[[metric]], df$log_n_nodes, use = "complete.obs", method = "spearman")
+    cor_after <- cor(df[[resid_col]], df$log_n_nodes, use = "complete.obs", method = "spearman")
 
     # Fit linear model and get diagnostics
     model <- lm(as.formula(paste(metric, "~ log_n_nodes")), data = df, na.action = na.exclude)
@@ -2570,406 +2421,29 @@ generate_residualization_diagnostics <- function(
 }
 
 
-# ==============================================================================
-# 12. CACHED NULL MODEL COMPUTATION WITH PARALLEL PROCESSING
-# ==============================================================================
-
-#' Compute null model Z-scores with caching and optional parallel processing
-#'
-#' This function improves on add_null_model_zscores by:
-#' 1. Caching null model results per network to disk (avoids re-computation)
-#' 2. Supporting parallel processing via future/furrr
-#' 3. Providing progress tracking and resumability
-#' 4. Adaptive handling of large networks (reduced metrics, subsampling)
-#'
-#' For large networks (> large_network_threshold):
-#' - Uses subsampling to create representative smaller networks
-#' - Skips expensive O(V^2) metrics like mean_path_length
-#' - Uses fewer simulations for stability
-#'
-#' @param unified_df Unified metrics dataframe
-#' @param cfg Configuration list
-#' @param network_dir Directory containing network RDS files
-#' @param cache_dir Directory to cache null model results
-#' @param n_sim Number of simulations per network (default 30, sufficient for stable Z-scores)
-#' @param null_model Null model type ("erdos_renyi" or "degree_preserving")
-#' @param parallel Use parallel processing (requires future/furrr packages)
-#' @param n_workers Number of parallel workers (defaults to availableCores() - 1)
-#' @param large_network_threshold Networks above this use adaptive strategy (default 5000)
-#' @param subsample_target_nodes Target node count when subsampling large networks (default 5000)
-#' @param seed Random seed for reproducibility
-#' @return Updated dataframe with Z-score columns
+#' @rdname calculate_null_model_zscores
 #' @export
-add_null_model_zscores_cached <- function(
-    unified_df,
-    cfg,
-    network_dir = NULL,
-    cache_dir = NULL,
-    n_sim = 30,
-    null_model = "erdos_renyi",
-    parallel = FALSE,
-    n_workers = NULL,
-    large_network_threshold = 5000,
-    subsample_target_nodes = 5000,
-    seed = 42
-) {
-
-  if (is.null(network_dir)) {
-    network_dir <- file.path(cfg$paths$processed_dir, "Networks")
-  }
-
-  if (is.null(cache_dir)) {
-    cache_dir <- file.path(cfg$paths$processed_dir, "NullModelCache")
-  }
-  dir.create(cache_dir, recursive = TRUE, showWarnings = FALSE)
-
-  log_message("Computing null model Z-scores (with caching)...")
-  log_message(sprintf("  Null model: %s, n_sim: %d", null_model, n_sim))
-  log_message(sprintf("  Large network threshold: %d nodes", large_network_threshold))
-  log_message(sprintf("  Subsample target for large networks: %d nodes", subsample_target_nodes))
-  log_message(sprintf("  Cache directory: %s", cache_dir))
-
-  # Full metrics for small/medium networks (includes expensive O(V^2) metrics)
-  z_metrics_full <- c(
-    # Community/modularity
-    "modularity", "n_communities",
-    # Clustering
-    "transitivity", "mean_local_clustering",
-    # Component structure
-    "giant_comp_frac", "n_components",
-    # Degree distribution
-    "mean_degree", "degree_cv", "degree_entropy", "max_degree",
-    # Density & assortativity
-    "density", "assortativity",
-    # K-core
-    "max_kcore", "mean_kcore", "frac_in_max_core",
-    # Path metrics (expensive)
-    "mean_path_length", "diameter"
-  )
-
-  # Fast metrics for large networks (skip O(V^2) path metrics)
-  z_metrics_fast <- c(
-    # Community/modularity
-    "modularity", "n_communities",
-    # Clustering
-    "transitivity", "mean_local_clustering",
-    # Component structure
-    "giant_comp_frac", "n_components",
-    # Degree distribution
-    "mean_degree", "degree_cv", "degree_entropy", "max_degree",
-    # Density & assortativity
-    "density", "assortativity",
-    # K-core
-    "max_kcore", "mean_kcore", "frac_in_max_core"
-  )
-
-  # Initialize all Z-score columns
-  all_metrics <- unique(c(z_metrics_full, z_metrics_fast))
-
-  # Initialize Z-score columns for all possible metrics
-  for (m in all_metrics) {
-    unified_df[[paste0("z_", m)]] <- NA_real_
-    unified_df[[paste0("p_", m)]] <- NA_real_
-  }
-
-  # Get unique networks to process
-  unique_networks <- unified_df %>%
-    dplyr::distinct(sample_id, timepoint, tissue) %>%
-    dplyr::mutate(
-      net_file = sprintf("%s_tp%02d_%s_Network.rds", sample_id, timepoint, tissue),
-      cache_file = sprintf("%s_tp%02d_%s_NullModel.rds", sample_id, timepoint, tissue)
-    )
-
-  n_networks <- nrow(unique_networks)
-  log_message(sprintf("  Processing %d unique networks", n_networks))
-
-  # Check which are already cached
-  cached_count <- sum(file.exists(file.path(cache_dir, unique_networks$cache_file)))
-  log_message(sprintf("  Already cached: %d/%d", cached_count, n_networks))
-
-  # Set up parallel processing if requested
-  if (parallel) {
-    if (!requireNamespace("future", quietly = TRUE) ||
-        !requireNamespace("furrr", quietly = TRUE)) {
-      log_warning("Parallel processing requires 'future' and 'furrr' packages. Falling back to sequential.")
-      parallel <- FALSE
-    } else {
-      if (is.null(n_workers)) {
-        n_workers <- max(1, future::availableCores() - 1)
-      }
-      log_message(sprintf("  Using parallel processing with %d workers", n_workers))
-
-      # Use multicore on macOS/Linux (better for M1/M2 Macs), multisession on Windows
-      if (.Platform$OS.type == "unix") {
-        # macOS (including M1/M2) and Linux - use forked processes
-        future::plan(future::multicore, workers = n_workers)
-        log_message("  Backend: multicore (forked processes - optimal for macOS/Apple Silicon)")
-      } else {
-        # Windows - use socket-based sessions
-        future::plan(future::multisession, workers = n_workers)
-        log_message("  Backend: multisession (socket-based)")
-      }
-    }
-  }
-
-  # Function to compute or load cached null model for single network
-  compute_single_network <- function(row_idx, seed_base) {
-    row <- unique_networks[row_idx, ]
-    net_path <- file.path(network_dir, row$net_file)
-    cache_path <- file.path(cache_dir, row$cache_file)
-
-    # Check cache first
-    if (file.exists(cache_path)) {
-      return(tryCatch(readRDS(cache_path), error = function(e) NULL))
-    }
-
-    # Load network
-    if (!file.exists(net_path)) return(NULL)
-
-    network_obj <- tryCatch(readRDS(net_path), error = function(e) NULL)
-    if (is.null(network_obj)) return(NULL)
-
-    # Build igraph
-    g <- tryCatch({
-      igraph::graph_from_data_frame(network_obj$edges, directed = FALSE)
-    }, error = function(e) NULL)
-
-    if (is.null(g)) return(NULL)
-
-    n_nodes_original <- igraph::vcount(g)
-
-    # Skip if too small
-    if (n_nodes_original < 10) {
-      result <- list(
-        status = "network_too_small",
-        n_nodes = n_nodes_original,
-        sample_id = row$sample_id,
-        timepoint = row$timepoint,
-        tissue = row$tissue
-      )
-      saveRDS(result, cache_path)
-      return(result)
-    }
-
-    # Determine strategy based on network size
-    is_large_network <- n_nodes_original > large_network_threshold
-
-    if (is_large_network) {
-      # ADAPTIVE STRATEGY FOR LARGE NETWORKS
-      # 1. Subsample to create representative smaller network
-      # 2. Use fast metrics only (skip mean_path_length)
-
-      set.seed(seed_base + row_idx)
-
-      # Subsample nodes (stratified by degree to preserve structure)
-      degrees <- igraph::degree(g)
-      n_sample <- min(subsample_target_nodes, n_nodes_original)
-
-      # Stratified sampling: proportionally sample from degree bins
-      degree_bins <- cut(degrees, breaks = quantile(degrees, probs = seq(0, 1, 0.2)),
-                         include.lowest = TRUE, labels = FALSE)
-
-      sampled_nodes <- unlist(lapply(1:5, function(bin) {
-        bin_nodes <- which(degree_bins == bin)
-        n_from_bin <- ceiling(n_sample * length(bin_nodes) / n_nodes_original)
-        if (length(bin_nodes) > 0 && n_from_bin > 0) {
-          sample(bin_nodes, min(n_from_bin, length(bin_nodes)))
-        } else {
-          integer(0)
-        }
-      }))
-
-      # Ensure we have enough nodes
-      if (length(sampled_nodes) < 100) {
-        sampled_nodes <- sample(seq_len(n_nodes_original), min(n_sample, n_nodes_original))
-      }
-
-      # Create subgraph
-      g_sub <- igraph::induced_subgraph(g, sampled_nodes)
-
-      # Use fast metrics for large networks
-      z_results <- calculate_comprehensive_null_zscores(
-        g_sub,
-        n_sim = n_sim,
-        null_model = null_model,
-        metrics = z_metrics_fast,
-        seed = seed_base + row_idx
-      )
-
-      z_results$strategy <- "subsampled"
-      z_results$n_nodes_subsampled <- igraph::vcount(g_sub)
-      z_results$subsample_fraction <- igraph::vcount(g_sub) / n_nodes_original
-
-    } else {
-      # STANDARD STRATEGY FOR SMALL/MEDIUM NETWORKS
-      # Use full metrics including mean_path_length
-
-      z_results <- calculate_comprehensive_null_zscores(
-        g,
-        n_sim = n_sim,
-        null_model = null_model,
-        metrics = z_metrics_full,
-        seed = seed_base + row_idx
-      )
-
-      z_results$strategy <- "full"
-    }
-
-    # Add metadata
-    z_results$sample_id <- row$sample_id
-    z_results$timepoint <- row$timepoint
-    z_results$tissue <- row$tissue
-    z_results$n_nodes <- n_nodes_original
-
-    # Cache results
-    saveRDS(z_results, cache_path)
-
-    z_results
-  }
-
-  # Process networks (parallel or sequential)
-  if (parallel) {
-    # Use furrr for parallel processing with progress
-    results_list <- furrr::future_map(
-      seq_len(n_networks),
-      function(i) compute_single_network(i, seed),
-      .progress = TRUE,
-      .options = furrr::furrr_options(seed = TRUE)
-    )
-  } else {
-    # Sequential with progress
-    results_list <- vector("list", n_networks)
-    pb_interval <- max(1, floor(n_networks / 20))
-
-    for (i in seq_len(n_networks)) {
-      results_list[[i]] <- compute_single_network(i, seed)
-
-      if (i %% pb_interval == 0) {
-        log_message(sprintf("    Processed %d/%d networks (%.0f%%)",
-                            i, n_networks, 100 * i / n_networks))
-      }
-    }
-  }
-
-  # Reset parallel plan if used
-  if (parallel) {
-    future::plan(future::sequential)
-  }
-
-  # Summarize processing
-  statuses <- sapply(results_list, function(x) x$status %||% "error")
-  strategies <- sapply(results_list, function(x) x$strategy %||% NA_character_)
-
-  log_message(sprintf("  Status summary:"))
-  log_message(sprintf("    Completed: %d", sum(statuses == "completed")))
-  log_message(sprintf("      - Full metrics (small/medium networks): %d",
-                      sum(statuses == "completed" & strategies == "full", na.rm = TRUE)))
-  log_message(sprintf("      - Subsampled (large networks): %d",
-                      sum(statuses == "completed" & strategies == "subsampled", na.rm = TRUE)))
-  log_message(sprintf("    Too small (<10 nodes): %d", sum(statuses == "network_too_small")))
-  log_message(sprintf("    Errors: %d", sum(statuses == "error" | is.na(statuses))))
-
-  # Merge results back into unified_df
-  for (result in results_list) {
-    if (is.null(result) || result$status != "completed") next
-
-    mask <- unified_df$sample_id == result$sample_id &
-      unified_df$timepoint == result$timepoint &
-      unified_df$tissue == result$tissue
-
-    # Use all_metrics to cover both full and fast metric sets
-    for (m in all_metrics) {
-      z_col <- paste0("z_", m)
-      p_col <- paste0("p_", m)
-
-      if (z_col %in% names(result$z_scores)) {
-        unified_df[[z_col]][mask] <- result$z_scores[[z_col]]
-      }
-      if (p_col %in% names(result$p_values)) {
-        unified_df[[p_col]][mask] <- result$p_values[[p_col]]
-      }
-    }
-  }
-
-  log_message("  Z-score computation complete")
-
+add_null_model_zscores_cached <- function(unified_df, cfg, network_dir = NULL,
+                                           cache_dir = NULL, n_sim = 30,
+                                           null_model = "erdos_renyi",
+                                           parallel = FALSE, n_workers = NULL,
+                                           large_network_threshold = 5000,
+                                           subsample_target_nodes = 5000,
+                                           seed = 42) {
+  warning("add_null_model_zscores_cached() is deprecated. Z-score normalization has been removed.")
   unified_df
 }
 
-
-#' Clear null model cache
-#'
-#' Removes all cached null model results
-#'
-#' @param cfg Configuration list
-#' @param cache_dir Directory containing cache (defaults to config setting)
-#' @return Invisible NULL
+#' @rdname calculate_null_model_zscores
 #' @export
 clear_null_model_cache <- function(cfg = NULL, cache_dir = NULL) {
-  if (is.null(cache_dir) && !is.null(cfg)) {
-    cache_dir <- file.path(cfg$paths$processed_dir, "NullModelCache")
-  }
-
-  if (!is.null(cache_dir) && dir.exists(cache_dir)) {
-    files <- list.files(cache_dir, pattern = "_NullModel\\.rds$", full.names = TRUE)
-    if (length(files) > 0) {
-      file.remove(files)
-      log_message(sprintf("Cleared %d cached null model files", length(files)))
-    }
-  }
-
   invisible(NULL)
 }
 
-
-#' Get null model cache status
-#'
-#' Reports on the current state of null model caching
-#'
-#' @param cfg Configuration list
-#' @param cache_dir Directory containing cache
-#' @return Data frame with cache status
+#' @rdname calculate_null_model_zscores
 #' @export
 get_null_model_cache_status <- function(cfg = NULL, cache_dir = NULL) {
-  if (is.null(cache_dir) && !is.null(cfg)) {
-    cache_dir <- file.path(cfg$paths$processed_dir, "NullModelCache")
-  }
-
-
-  if (!dir.exists(cache_dir)) {
-    return(tibble::tibble(
-      n_cached = 0,
-      total_size_mb = 0,
-      statuses = list()
-    ))
-  }
-
-  files <- list.files(cache_dir, pattern = "_NullModel\\.rds$", full.names = TRUE)
-
-  if (length(files) == 0) {
-    return(tibble::tibble(
-      n_cached = 0,
-      total_size_mb = 0,
-      statuses = list()
-    ))
-  }
-
-  # Summarize cached results
-  statuses <- sapply(files, function(f) {
-    tryCatch({
-      res <- readRDS(f)
-      res$status %||% "unknown"
-    }, error = function(e) "corrupt")
-  })
-
-  tibble::tibble(
-    n_cached = length(files),
-    total_size_mb = sum(file.size(files)) / 1e6,
-    status_completed = sum(statuses == "completed"),
-    status_too_small = sum(statuses == "network_too_small"),
-    status_too_large = sum(statuses == "network_too_large"),
-    status_other = sum(!statuses %in% c("completed", "network_too_small", "network_too_large"))
-  )
+  tibble::tibble(n_cached = 0, total_size_mb = 0, status_completed = 0)
 }
 
 
@@ -3038,8 +2512,8 @@ visualize_all_residual_metrics <- function(
   summary_stats <- purrr::map_dfr(available_metrics, function(metric) {
     resid_col <- paste0(metric, "_resid")
 
-    cor_before <- cor(df[[metric]], df$log_n_nodes, use = "complete.obs")
-    cor_after <- cor(df[[resid_col]], df$log_n_nodes, use = "complete.obs")
+    cor_before <- cor(df[[metric]], df$log_n_nodes, use = "complete.obs", method = "spearman")
+    cor_after <- cor(df[[resid_col]], df$log_n_nodes, use = "complete.obs", method = "spearman")
 
     # Get the method used (stored as attribute)
     # Try attribute first, fall back to re-derivation from F-test
@@ -3513,7 +2987,7 @@ visualize_all_residual_metrics <- function(
       ggplot2::coord_flip() +
       ggplot2::labs(
         x = "",
-        y = expression(Pearson~italic(r)~with~log[10](n[nodes]))
+        y = expression(Spearman~italic(r)~with~log[10](n[nodes]))
       ) +
       theme_tcr() +
       ggplot2::theme(

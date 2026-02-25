@@ -72,7 +72,16 @@ network:
   distance_normalization: "length"
 
   # Community detection resolution (higher = more communities)
+  # Used as fallback if resolution_optimization is disabled
   community_resolution: 1.0
+
+  # Bootstrap resolution optimization for Louvain community detection
+  # Tests multiple resolutions and selects the most stable via NMI
+  resolution_optimization:
+    enabled: TRUE
+    candidates: [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
+    n_bootstrap: 50
+    max_networks: 30
 
   # Minimum network size to analyze
   min_network_nodes: 10

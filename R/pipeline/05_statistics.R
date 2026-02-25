@@ -10,7 +10,8 @@
 # - DRTC-specific analyses
 # - Sensitivity/bootstrap testing
 #
-# All models include log(n_nodes) to control for repertoire size.
+# Size correction is handled by residualization in Step 04 (GAM/linear).
+# LMMs here use residualized metrics directly, without log(n_nodes).
 #
 # Depends on: R/core/utils.R, lme4, emmeans
 # Inputs: unified_graph_metrics.rds
@@ -46,53 +47,9 @@ run_statistics <- function(cfg, unified_df, run_sensitivity = TRUE) {
   # Prepare data
   analysis_df <- prepare_analysis_data(unified_df, cfg)
 
-  # Define metrics to analyze - COMPREHENSIVE LIST
-  # Core topology
-  core_metrics <- c("modularity", "density", "mean_degree", "giant_comp_frac",
-                    "n_nodes", "n_edges", "log_n_nodes", "log_n_edges")
-
-  # Degree distribution
-  degree_metrics <- c("sd_degree", "degree_variance", "degree_cv", "degree_entropy")
-
-  # Strength/weight
-  strength_metrics <- c("mean_strength", "sd_strength", "mean_edge_weight",
-                        "strength_variance", "strength_cv")
-
-  # Clustering
-  clustering_metrics <- c("global_clust_coef", "mean_local_clust", "mean_local_clust_weighted")
-
-  # Component/community
-  component_metrics <- c("n_components", "n_communities", "max_kcore",
-                         "mean_kcore", "frac_in_max_core")
-
-  # Path/distance
-  path_metrics <- c("avg_path_length", "diameter")
-
-  # DRTC
-  drtc_metrics <- c("CD8_DRTC_fraction", "CD8_DRTC_connectivity",
-                    "CD4_DRTC_fraction", "CD4_DRTC_connectivity",
-                    "mix_drtc_drtc", "mix_drtc_nond", "DRTC_assortativity")
-
-  # Temporal
-  temporal_metrics <- c("node_turnover", "node_retention", "edge_jaccard")
-
-  # Size-adjusted
-  resid_metrics <- c("modularity_resid", "mean_degree_resid", "n_communities_resid",
-                     "giant_comp_frac_resid", "degree_entropy_resid",
-                     "global_clust_coef_resid", "mean_local_clust_resid",
-                     "mean_betweenness_resid", "density_resid")
-
-  # Size-scaled
-  scaled_metrics <- c("modularity_scaled_by_size", "mean_degree_scaled_by_size",
-                      "n_communities_scaled_by_size", "giant_comp_frac_scaled_by_size",
-                      "degree_entropy_scaled_by_size")
-
-  # Combine all
-  network_metrics <- unique(c(core_metrics, degree_metrics, strength_metrics, clustering_metrics,
-                              component_metrics, path_metrics, drtc_metrics, temporal_metrics,
-                              resid_metrics, scaled_metrics))
-
-  available_metrics <- intersect(network_metrics, colnames(analysis_df))
+  # Use canonical metric definitions from utils.R (single source of truth)
+  metric_defs <- get_metric_definitions(analysis_df)
+  available_metrics <- metric_defs$all
 
   log_message(sprintf("Analyzing %d network metrics", length(available_metrics)))
   log_message(sprintf("Repertoire size range: %d to %d nodes",
@@ -134,8 +91,11 @@ run_statistics <- function(cfg, unified_df, run_sensitivity = TRUE) {
   }
 
   # ---------------------------------------------------------------------------
-  # Cross-metric BH correction
+  # Cross-metric BH correction (per-tissue)
   # ---------------------------------------------------------------------------
+  # BH is applied within each tissue stratum because the metrics are measured
+  # on structurally different networks (PBMC vs Kidney) with different variance
+  # profiles, making a single pooled correction overly conservative.
   # Apply BH correction across all metrics for the clinical mixed-model p-values.
   # This adjusts for testing 30+ metrics simultaneously.
   log_message("Applying cross-metric BH correction to clinical mixed-model p-values...")
@@ -232,10 +192,10 @@ run_temporal_analysis <- function(analysis_df, metrics) {
   for (metric in metrics) {
     tryCatch({
       # =========================================================================
-      # POOLED ANALYSIS (original approach - tissue as covariate)
+      # POOLED ANALYSIS (tissue as covariate, categorical timepoint)
       # =========================================================================
       formula_full <- as.formula(paste0(
-        metric, " ~ timepoint * status_3mo + tissue + log_n_nodes + (1|sample_id)"
+        bt(metric), " ~ timepoint_factor * status_3mo + tissue + (1|sample_id)"
       ))
 
       model_full <- safe_lmer(formula_full, analysis_df, REML = FALSE)
@@ -245,39 +205,60 @@ run_temporal_analysis <- function(analysis_df, metrics) {
         next
       }
 
-      # Reduced model without interaction
-      formula_reduced <- as.formula(paste0(
-        metric, " ~ timepoint + status_3mo + tissue + log_n_nodes + (1|sample_id)"
-      ))
-
-      model_reduced <- safe_lmer(formula_reduced, analysis_df, REML = FALSE)
-
-      # Likelihood ratio test for interaction
-      lrt <- if (!is.null(model_reduced)) anova(model_reduced, model_full) else NULL
-
       # Extract fixed effects
       fixed_effects <- tryCatch({
         broom.mixed::tidy(model_full, effects = "fixed", conf.int = TRUE)
       }, error = function(e) NULL)
 
       # Get marginal means
-      emm <- safe_emmeans(model_full, ~ timepoint * status_3mo)
+      emm <- safe_emmeans(model_full, ~ timepoint_factor * status_3mo)
 
-      # Size effect coefficient
-      size_effect <- if (!is.null(fixed_effects)) {
-        fixed_effects %>%
-          filter(term == "log_n_nodes") %>%
-          pull(estimate)
-      } else NA
+      # Extract interaction p-value via emmeans::joint_tests() with fallback
+      jt <- tryCatch({
+        emmeans::joint_tests(model_full)
+      }, error = function(e) NULL)
+
+      p_interaction <- NA
+      if (!is.null(jt)) {
+        jt_df <- as.data.frame(jt)
+        # Find the interaction row (handle varying column name for "model term")
+        term_col <- grep("model.term|model term", colnames(jt_df), ignore.case = TRUE, value = TRUE)
+        if (length(term_col) > 0) {
+          interaction_row <- grep("timepoint_factor:status_3mo",
+                                  jt_df[[term_col[1]]], fixed = TRUE)
+        } else {
+          # Try rownames as fallback
+          interaction_row <- grep("timepoint_factor:status_3mo", rownames(jt_df), fixed = TRUE)
+        }
+        if (length(interaction_row) > 0) {
+          # Find p-value column (handles "p.value", "p value", "Pr(>F)", etc.)
+          p_col <- grep("^p[\\. ]value$|Pr\\(>", colnames(jt_df),
+                        ignore.case = TRUE, value = TRUE)
+          if (length(p_col) > 0) {
+            p_interaction <- jt_df[interaction_row[1], p_col[1]]
+          }
+        }
+      }
+
+      # Fallback: use car::Anova type II if joint_tests failed
+      pooled_anova <- safe_anova(model_full)
+      if (is.na(p_interaction) && !is.null(pooled_anova)) {
+        int_term <- "timepoint_factor:status_3mo"
+        if (int_term %in% rownames(pooled_anova)) {
+          p_col_anova <- if ("Pr(>Chisq)" %in% colnames(pooled_anova)) "Pr(>Chisq)" else "Pr(>F)"
+          if (p_col_anova %in% colnames(pooled_anova)) {
+            p_interaction <- pooled_anova[int_term, p_col_anova]
+          }
+        }
+      }
 
       results$pooled[[metric]] <- list(
-        lrt = lrt,
+        joint_tests = jt,
         fixed_effects = fixed_effects,
         emmeans = emm,
-        anova = safe_anova(model_full),
-        size_coefficient = size_effect,
+        anova = pooled_anova,
         n_obs = nrow(analysis_df),
-        p_interaction = if (!is.null(lrt)) lrt$`Pr(>Chisq)`[2] else NA
+        p_interaction = p_interaction
       )
 
       # =========================================================================
@@ -289,42 +270,65 @@ run_temporal_analysis <- function(analysis_df, metrics) {
         # Need sufficient data for mixed model
         if (nrow(tissue_df) >= 20 && length(unique(tissue_df$sample_id)) >= 10) {
 
-          # Full model with interaction (tissue-specific)
+          # Full model with interaction (tissue-specific, categorical timepoint)
           formula_tissue_full <- as.formula(paste0(
-            metric, " ~ timepoint * status_3mo + log_n_nodes + (1|sample_id)"
+            bt(metric), " ~ timepoint_factor * status_3mo + (1|sample_id)"
           ))
 
           model_tissue_full <- safe_lmer(formula_tissue_full, tissue_df, REML = FALSE)
 
           if (!is.null(model_tissue_full)) {
-            # Reduced model
-            formula_tissue_reduced <- as.formula(paste0(
-              metric, " ~ timepoint + status_3mo + log_n_nodes + (1|sample_id)"
-            ))
-
-            model_tissue_reduced <- safe_lmer(formula_tissue_reduced, tissue_df, REML = FALSE)
-
-            # LRT for tissue-specific interaction
-            tissue_lrt <- if (!is.null(model_tissue_reduced)) {
-              tryCatch(anova(model_tissue_reduced, model_tissue_full), error = function(e) NULL)
-            } else NULL
-
             # Tissue-specific fixed effects
             tissue_fixed <- tryCatch({
               broom.mixed::tidy(model_tissue_full, effects = "fixed", conf.int = TRUE)
             }, error = function(e) NULL)
 
             # Tissue-specific marginal means
-            tissue_emm <- safe_emmeans(model_tissue_full, ~ timepoint * status_3mo)
+            tissue_emm <- safe_emmeans(model_tissue_full, ~ timepoint_factor * status_3mo)
 
-            # Tissue-specific p-value
-            tissue_p <- if (!is.null(tissue_lrt)) tissue_lrt$`Pr(>Chisq)`[2] else NA
+            # Tissue-specific interaction p-value via joint_tests() with fallback
+            tissue_jt <- tryCatch({
+              emmeans::joint_tests(model_tissue_full)
+            }, error = function(e) NULL)
+
+            tissue_p <- NA
+            if (!is.null(tissue_jt)) {
+              tissue_jt_df <- as.data.frame(tissue_jt)
+              term_col_t <- grep("model.term|model term", colnames(tissue_jt_df),
+                                 ignore.case = TRUE, value = TRUE)
+              if (length(term_col_t) > 0) {
+                tissue_int_row <- grep("timepoint_factor:status_3mo",
+                                       tissue_jt_df[[term_col_t[1]]], fixed = TRUE)
+              } else {
+                tissue_int_row <- grep("timepoint_factor:status_3mo",
+                                       rownames(tissue_jt_df), fixed = TRUE)
+              }
+              if (length(tissue_int_row) > 0) {
+                p_col_t <- grep("^p[\\. ]value$|Pr\\(>", colnames(tissue_jt_df),
+                                ignore.case = TRUE, value = TRUE)
+                if (length(p_col_t) > 0) {
+                  tissue_p <- tissue_jt_df[tissue_int_row[1], p_col_t[1]]
+                }
+              }
+            }
+
+            # Fallback: use car::Anova if joint_tests failed
+            tissue_anova <- safe_anova(model_tissue_full)
+            if (is.na(tissue_p) && !is.null(tissue_anova)) {
+              int_term_t <- "timepoint_factor:status_3mo"
+              if (int_term_t %in% rownames(tissue_anova)) {
+                p_col_ta <- if ("Pr(>Chisq)" %in% colnames(tissue_anova)) "Pr(>Chisq)" else "Pr(>F)"
+                if (p_col_ta %in% colnames(tissue_anova)) {
+                  tissue_p <- tissue_anova[int_term_t, p_col_ta]
+                }
+              }
+            }
 
             results$tissue_specific[[tissue_type]][[metric]] <- list(
-              lrt = tissue_lrt,
+              joint_tests = tissue_jt,
               fixed_effects = tissue_fixed,
               emmeans = tissue_emm,
-              anova = safe_anova(model_tissue_full),
+              anova = tissue_anova,
               n_obs = nrow(tissue_df),
               n_patients = length(unique(tissue_df$sample_id)),
               p_interaction = tissue_p
@@ -345,9 +349,9 @@ run_temporal_analysis <- function(analysis_df, metrics) {
       # =========================================================================
       # TISSUE COMPARISON: Test if temporal trajectories differ between tissues
       # =========================================================================
-      # Three-way interaction model: timepoint × status × tissue
+      # Three-way interaction model: timepoint_factor × status × tissue
       formula_3way <- as.formula(paste0(
-        metric, " ~ timepoint * status_3mo * tissue + log_n_nodes + (1|sample_id)"
+        bt(metric), " ~ timepoint_factor * status_3mo * tissue + (1|sample_id)"
       ))
 
       model_3way <- safe_lmer(formula_3way, analysis_df, REML = FALSE)
@@ -358,7 +362,7 @@ run_temporal_analysis <- function(analysis_df, metrics) {
 
         # Extract 3-way interaction p-value
         if (!is.null(anova_3way)) {
-          interaction_term <- "timepoint:status_3mo:tissue"
+          interaction_term <- "timepoint_factor:status_3mo:tissue"
           if (interaction_term %in% rownames(anova_3way)) {
             p_col <- if ("Pr(>Chisq)" %in% colnames(anova_3way)) "Pr(>Chisq)" else "Pr(>F)"
             p_3way <- anova_3way[interaction_term, p_col]
@@ -432,7 +436,22 @@ create_temporal_summary_table <- function(results, metrics) {
   }
 
   if (length(summary_rows) > 0) {
-    dplyr::bind_rows(summary_rows)
+    summary_tbl <- dplyr::bind_rows(summary_rows)
+
+    # Apply BH correction per family of p-values
+    summary_tbl <- summary_tbl %>%
+      dplyr::mutate(
+        pooled_p_adj = p.adjust(pooled_p_interaction, method = "BH"),
+        pbmc_p_adj = p.adjust(pbmc_p_interaction, method = "BH"),
+        kidney_p_adj = p.adjust(kidney_p_interaction, method = "BH"),
+        p_tissue_diff_adj = p.adjust(p_tissue_diff, method = "BH"),
+        # Significance flags now use BH-adjusted p-values
+        sig_pooled = (!is.na(pooled_p_adj) & pooled_p_adj < 0.05),
+        sig_pbmc = (!is.na(pbmc_p_adj) & pbmc_p_adj < 0.05),
+        sig_kidney = (!is.na(kidney_p_adj) & kidney_p_adj < 0.05)
+      )
+
+    summary_tbl
   } else {
     tibble::tibble()
   }
@@ -549,8 +568,9 @@ run_clinical_analysis <- function(analysis_df, metrics) {
       # ===========================================================================
       # This is the statistically appropriate approach for longitudinal data
       # Random intercept for patient accounts for within-patient correlation
+      # Timepoint is categorical (timepoint_factor) to capture non-linear temporal effects
 
-      formula_str <- paste0(metric, " ~ status_3mo + tissue + timepoint + ",
+      formula_str <- paste0(bt(metric), " ~ status_3mo + tissue + timepoint_factor + ",
                             "log_n_nodes + (1|sample_id)")
       mixed_model <- safe_lmer(as.formula(formula_str), analysis_df)
 
@@ -598,7 +618,7 @@ run_clinical_analysis <- function(analysis_df, metrics) {
         tissue_df <- analysis_df %>% dplyr::filter(tissue == tissue_type)
 
         if (nrow(tissue_df) >= 20 && length(unique(tissue_df$sample_id)) >= 10) {
-          formula_tissue <- paste0(metric, " ~ status_3mo + timepoint + ",
+          formula_tissue <- paste0(bt(metric), " ~ status_3mo + timepoint_factor + ",
                                    "log_n_nodes + (1|sample_id)")
           tissue_model <- safe_lmer(as.formula(formula_tissue), tissue_df)
 
@@ -632,7 +652,7 @@ run_clinical_analysis <- function(analysis_df, metrics) {
 
       if (nrow(baseline_df) >= 15) {
         kw_baseline <- safe_kruskal(
-          as.formula(paste(metric, "~ status_3mo")),
+          as.formula(paste(bt(metric), "~ status_3mo")),
           baseline_df
         )
         result$baseline_kw <- kw_baseline
@@ -666,7 +686,7 @@ run_clinical_analysis <- function(analysis_df, metrics) {
 
       # for comparison/legacy purposes. Do not use for primary inference.
       kw_test <- safe_kruskal(
-        as.formula(paste(metric, "~ status_3mo")),
+        as.formula(paste(bt(metric), "~ status_3mo")),
         analysis_df
       )
       result$kruskal_wallis_pooled <- kw_test
@@ -735,7 +755,7 @@ run_hla_mismatch_tests <- function(analysis_df, metrics) {
       # Categorical analysis (pooled)
       if ("hla_mismatch_cat" %in% names(analysis_df)) {
         kw_test <- safe_kruskal(
-          as.formula(paste(metric, "~ hla_mismatch_cat")),
+          as.formula(paste(bt(metric), "~ hla_mismatch_cat")),
           analysis_df
         )
         result$categorical_p <- if (!is.null(kw_test)) kw_test$p.value else NA
@@ -743,8 +763,8 @@ run_hla_mismatch_tests <- function(analysis_df, metrics) {
 
       # Continuous analysis with proper random effects (pooled)
       if ("hla_mismatch_num" %in% names(analysis_df)) {
-        formula_pooled <- paste0(metric, " ~ hla_mismatch_num + log_n_nodes + ",
-                                 "timepoint + tissue + status_3mo + (1|sample_id)")
+        formula_pooled <- paste0(bt(metric), " ~ hla_mismatch_num + log_n_nodes + ",
+                                 "timepoint_factor + tissue + status_3mo + (1|sample_id)")
         model_pooled <- safe_lmer(as.formula(formula_pooled), analysis_df)
 
         if (!is.null(model_pooled)) {
@@ -764,8 +784,8 @@ run_hla_mismatch_tests <- function(analysis_df, metrics) {
       # ===========================================================================
 
       if ("hla_mismatch_num" %in% names(analysis_df)) {
-        formula_interaction <- paste0(metric, " ~ hla_mismatch_num * tissue + ",
-                                      "log_n_nodes + timepoint + status_3mo + (1|sample_id)")
+        formula_interaction <- paste0(bt(metric), " ~ hla_mismatch_num * tissue + ",
+                                      "log_n_nodes + timepoint_factor + status_3mo + (1|sample_id)")
         model_interaction <- safe_lmer(as.formula(formula_interaction), analysis_df)
 
         if (!is.null(model_interaction)) {
@@ -793,7 +813,7 @@ run_hla_mismatch_tests <- function(analysis_df, metrics) {
           # Categorical analysis per tissue
           if ("hla_mismatch_cat" %in% names(tissue_df)) {
             kw_tissue <- safe_kruskal(
-              as.formula(paste(metric, "~ hla_mismatch_cat")),
+              as.formula(paste(bt(metric), "~ hla_mismatch_cat")),
               tissue_df
             )
             tissue_cat_p <- if (!is.null(kw_tissue)) kw_tissue$p.value else NA
@@ -803,8 +823,8 @@ run_hla_mismatch_tests <- function(analysis_df, metrics) {
 
           # Continuous analysis per tissue
           if ("hla_mismatch_num" %in% names(tissue_df)) {
-            formula_tissue <- paste0(metric, " ~ hla_mismatch_num + log_n_nodes + ",
-                                     "timepoint + status_3mo + (1|sample_id)")
+            formula_tissue <- paste0(bt(metric), " ~ hla_mismatch_num + log_n_nodes + ",
+                                     "timepoint_factor + status_3mo + (1|sample_id)")
             model_tissue <- safe_lmer(as.formula(formula_tissue), tissue_df)
 
             if (!is.null(model_tissue)) {
@@ -873,7 +893,7 @@ run_drtc_analysis <- function(analysis_df) {
     tryCatch({
       # Test association with clinical outcome
       kw_test <- safe_kruskal(
-        as.formula(paste(drtc_col, "~ status_3mo")),
+        as.formula(paste(bt(drtc_col), "~ status_3mo")),
         analysis_df
       )
 
@@ -921,7 +941,13 @@ run_drtc_analysis <- function(analysis_df) {
 #' @param output_dir Output directory
 #' @return List of sensitivity results
 run_sensitivity_analysis <- function(cfg, unified_df, metrics, output_dir) {
+  set.seed(STATISTICS_SEED)
   results <- list()
+
+  # Ensure timepoint_factor exists for categorical timepoint modeling
+  if (!"timepoint_factor" %in% names(unified_df)) {
+    unified_df$timepoint_factor <- factor(unified_df$timepoint)
+  }
 
   sens_dir <- file.path(output_dir, "Sensitivity")
   dir.create(sens_dir, recursive = TRUE, showWarnings = FALSE)
@@ -1034,7 +1060,7 @@ bootstrap_patient_level <- function(df, metric, group_var, n_boot = 500) {
 
     # Use mixed model for proper inference
     tryCatch({
-      formula_str <- paste0(metric, " ~ ", group_var, " + tissue + timepoint + log_n_nodes + (1|sample_id)")
+      formula_str <- paste0(bt(metric), " ~ ", group_var, " + tissue + timepoint_factor + log_n_nodes + (1|sample_id)")
       model <- lme4::lmer(as.formula(formula_str), data = boot_df, REML = FALSE)
       anova_result <- car::Anova(model, type = "III")
 
@@ -1073,7 +1099,7 @@ run_size_stratified_analysis <- function(unified_df, metrics) {
 
       # Use mixed model
       p_value <- tryCatch({
-        formula_str <- paste0(metric, " ~ status_3mo + tissue + timepoint + (1|sample_id)")
+        formula_str <- paste0(bt(metric), " ~ status_3mo + tissue + timepoint_factor + (1|sample_id)")
         model <- lme4::lmer(as.formula(formula_str), data = subset_df, REML = FALSE)
         anova_result <- car::Anova(model, type = "III")
         if ("status_3mo" %in% rownames(anova_result)) {
@@ -1116,7 +1142,7 @@ run_baseline_only_analysis <- function(unified_df, metrics) {
 
   for (metric in metrics) {
     tryCatch({
-      kw_test <- kruskal.test(as.formula(paste(metric, "~ status_3mo")), baseline_df)
+      kw_test <- kruskal.test(as.formula(paste(bt(metric), "~ status_3mo")), baseline_df)
 
       # Effect size
       reject_vals <- baseline_df[[metric]][baseline_df$status_3mo == "Reject"]
@@ -1150,8 +1176,8 @@ run_tissue_stratified_sensitivity <- function(unified_df, metrics) {
     tissue_results <- list()
     for (metric in metrics) {
       tryCatch({
-        # Mixed model within tissue
-        formula_str <- paste0(metric, " ~ status_3mo + timepoint + log_n_nodes + (1|sample_id)")
+        # Mixed model within tissue (categorical timepoint for non-linear effects)
+        formula_str <- paste0(bt(metric), " ~ status_3mo + timepoint_factor + log_n_nodes + (1|sample_id)")
         model <- lme4::lmer(as.formula(formula_str), data = tissue_df, REML = FALSE)
         anova_result <- car::Anova(model, type = "III")
 
@@ -1189,7 +1215,7 @@ run_leave_one_out_analysis <- function(unified_df, metrics) {
       loo_df <- unified_df %>% dplyr::filter(sample_id != p)
 
       tryCatch({
-        formula_str <- paste0(metric, " ~ status_3mo + tissue + timepoint + log_n_nodes + (1|sample_id)")
+        formula_str <- paste0(bt(metric), " ~ status_3mo + tissue + timepoint_factor + log_n_nodes + (1|sample_id)")
         model <- lme4::lmer(as.formula(formula_str), data = loo_df, REML = FALSE)
         anova_result <- car::Anova(model, type = "III")
 
@@ -1239,7 +1265,7 @@ run_tissue_concordance_analysis <- function(unified_df, metrics) {
         dplyr::filter(!is.na(.data[[pbmc_col]]), !is.na(.data[[kidney_col]]))
 
       if (nrow(valid_pairs) >= 10) {
-        # Pearson correlation between tissues
+        # Spearman correlation between tissues
         cor_test <- cor.test(valid_pairs[[pbmc_col]], valid_pairs[[kidney_col]],
                              method = "spearman")
 
@@ -1355,7 +1381,7 @@ run_viral_analysis <- function(analysis_df, output_dir) {
 
       # Kruskal-Wallis: viral fraction ~ outcome
       kw_test <- safe_kruskal(
-        as.formula(paste(viral_col, "~ status_3mo")),
+        as.formula(paste(bt(viral_col), "~ status_3mo")),
         valid_df
       )
 
@@ -1366,7 +1392,7 @@ run_viral_analysis <- function(analysis_df, output_dir) {
 
       # Tissue difference
       tissue_test <- tryCatch({
-        wilcox.test(as.formula(paste(viral_col, "~ tissue")), data = valid_df)
+        wilcox.test(as.formula(paste(bt(viral_col), "~ tissue")), data = valid_df)
       }, error = function(e) NULL)
 
       results[[viral_col]] <- list(
@@ -1512,7 +1538,7 @@ determine_viral_threshold <- function(df, viral_metric, outcome_col) {
   }
 
   # Fit logistic regression
-  formula_str <- paste("reject_binary ~", viral_metric)
+  formula_str <- paste("reject_binary ~", bt(viral_metric))
   model <- glm(as.formula(formula_str), data = binary_df, family = binomial())
 
   # ROC analysis

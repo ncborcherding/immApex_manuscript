@@ -49,6 +49,31 @@ run_quantify <- function(cfg, network_results = NULL, force = FALSE) {
 
   log_message(sprintf("  skip_expensive=%s, use_weights=%s", skip_expensive, use_weights))
 
+  # Optimize Louvain resolution via bootstrap stability (if configured)
+  resolution_cfg <- cfg$network$resolution_optimization %||% list()
+  if (isTRUE(resolution_cfg$enabled %||% TRUE)) {
+    res_candidates <- resolution_cfg$candidates %||% c(0.5, 0.75, 1.0, 1.25, 1.5, 2.0)
+    res_n_boot <- resolution_cfg$n_bootstrap %||% 50
+    res_max_nets <- resolution_cfg$max_networks %||% 30
+
+    log_message("  Running Louvain resolution optimization...")
+    resolution_result <- optimize_louvain_resolution(
+      network_files,
+      resolution_candidates = res_candidates,
+      n_bootstrap = res_n_boot,
+      max_networks = res_max_nets,
+      seed = cfg$modeling$random_seed %||% 42
+    )
+    optimal_resolution <- resolution_result$optimal_resolution
+
+    # Save resolution optimization results
+    saveRDS(resolution_result,
+            file.path(metrics_dir, "louvain_resolution_optimization.rds"))
+  } else {
+    optimal_resolution <- cfg$network$community_resolution %||% 1.0
+    log_message(sprintf("  Using fixed Louvain resolution: %.2f", optimal_resolution))
+  }
+
   # Collect all node-level metrics
   all_node_metrics <- list()
   n_processed <- 0
@@ -66,18 +91,26 @@ run_quantify <- function(cfg, network_results = NULL, force = FALSE) {
 
     # Check for existing metrics
     if (!force && file.exists(output_file)) {
-      metrics <- tryCatch(readRDS(output_file), error = function(e) NULL)
+      metrics <- tryCatch(readRDS(output_file), error = function(e) {
+        log_warning(sprintf("Corrupted cache, will recompute: %s", basename(output_file)))
+        NULL
+      })
       if (!is.null(metrics) && !is.null(metrics$node_metrics)) {
         nm <- metrics$node_metrics %>%
           mutate(sample_id = patient, timepoint = timepoint, tissue = tissue)
         all_node_metrics[[base_name]] <- nm
+        n_skipped <- n_skipped + 1
+        next
       }
-      n_skipped <- n_skipped + 1
-      next
+      # Corrupted or incomplete cache: fall through to recompute
     }
 
     # Load network
-    network_obj <- readRDS(net_file)
+    network_obj <- tryCatch(readRDS(net_file), error = function(e) {
+      log_warning(sprintf("Could not load network: %s (%s)", basename(net_file), e$message))
+      NULL
+    })
+    if (is.null(network_obj)) next
 
     # Try to load previous timepoint for temporal comparison
     previous_network <- load_previous_network(cfg, patient, timepoint, tissue)
@@ -89,7 +122,8 @@ run_quantify <- function(cfg, network_results = NULL, force = FALSE) {
       skip_expensive = skip_expensive,
       max_nodes_efficiency = max_nodes_efficiency,
       max_nodes_paths = max_nodes_paths,
-      use_weights = use_weights
+      use_weights = use_weights,
+      resolution = optimal_resolution
     )
 
     if (!is.null(metrics)) {
@@ -148,13 +182,15 @@ run_quantify <- function(cfg, network_results = NULL, force = FALSE) {
 #' @param max_nodes_efficiency Max nodes for global efficiency calculation
 #' @param max_nodes_paths Max nodes for path length/diameter calculation
 #' @param use_weights Use edge weights (similarity) for applicable metrics
+#' @param resolution Louvain community detection resolution (default: 1.0)
 #' @return List with node_metrics, graph_metrics, cluster_metrics
 calculate_enhanced_network_metrics <- function(network_obj,
                                                previous_network = NULL,
                                                skip_expensive = TRUE,
                                                max_nodes_efficiency = 500,
                                                max_nodes_paths = 5000,
-                                               use_weights = TRUE) {
+                                               use_weights = TRUE,
+                                               resolution = 1.0) {
 
   edges <- network_obj$edges
   drtc_labels <- network_obj$drtc_labels
@@ -232,10 +268,12 @@ calculate_enhanced_network_metrics <- function(network_obj,
   clcoef[is.nan(clcoef)] <- 0
 
   # Community detection (weighted if available)
+  # Resolution is determined by bootstrap optimization in run_quantify()
+  set.seed(42)  # Reproducible community detection
   if (has_weights) {
-    comm <- igraph::cluster_louvain(g, weights = igraph::E(g)$weight, resolution = 1.0)
+    comm <- igraph::cluster_louvain(g, weights = igraph::E(g)$weight, resolution = resolution)
   } else {
-    comm <- igraph::cluster_louvain(g, resolution = 1.0)
+    comm <- igraph::cluster_louvain(g, resolution = resolution)
   }
 
   # Node-level metrics
@@ -256,9 +294,10 @@ calculate_enhanced_network_metrics <- function(network_obj,
 
   # --- Expensive Metrics ---
   if (!skip_expensive) {
-    # Weighted betweenness if weights available
+    # Weighted betweenness: the graph is built with similarity weights (1-dist)
+    # for community detection, but betweenness uses raw distance (edges$dist)
+    # because shorter path = lower distance cost in shortest-path algorithms
     if (has_weights) {
-      # For betweenness, lower weight = shorter path, so use distance not similarity
       betw <- as.numeric(igraph::betweenness(g, weights = edges$dist, normalized = TRUE))
     } else {
       betw <- as.numeric(igraph::betweenness(g, normalized = TRUE))
@@ -492,6 +531,8 @@ calculate_path_metrics <- function(g, max_nodes = 5000, weights = NULL) {
       diameter = igraph::diameter(g, directed = FALSE, weights = weights)
     )
   } else {
+    # For disconnected graphs, path metrics are computed on the largest
+    # connected component only (path length is undefined across components)
     gc_nodes <- which(igraph::components(g)$membership ==
                         which.max(igraph::components(g)$csize))
     if (length(gc_nodes) > 1 && length(gc_nodes) <= max_nodes) {
@@ -750,7 +791,9 @@ calculate_cluster_metrics <- function(g, comm, node_metrics, drtc_labels) {
             lower.tail = FALSE
           )
         ) %>%
-        select(community_id, DRTC_count, DRTC_enrichment_p)
+        # Apply BH correction across communities within this network
+        mutate(DRTC_enrichment_p_adj = p.adjust(DRTC_enrichment_p, method = "BH")) %>%
+        select(community_id, DRTC_count, DRTC_enrichment_p, DRTC_enrichment_p_adj)
 
       cluster_metrics <- cluster_metrics %>%
         left_join(drtc_enrichment, by = "community_id")
