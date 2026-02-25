@@ -856,6 +856,125 @@ sorensen_dice <- function(set1, set2) {
   2 * intersection / total
 }
 
+#' Extract pre-computed p-value from stat_results for a metric and comparison type
+#'
+#' Safely navigates the nested stat_results list to retrieve the correct p-value.
+#' Returns NA if the path does not exist or stat_results is NULL.
+#'
+#' @param stat_results Statistical results list from run_statistics()
+#' @param metric Metric name (e.g., "modularity")
+#' @param analysis_type One of "clinical", "tissue", "temporal", "hla", "drtc"
+#' @param tissue Optional tissue filter (e.g., "PBMC", "Kidney") for tissue-stratified results
+#' @param p_field P-value field name (default: "mixed_p_value")
+#' @return Numeric p-value or NA
+extract_stat_p <- function(stat_results, metric, analysis_type,
+                           tissue = NULL, p_field = "mixed_p_value") {
+  if (is.null(stat_results)) return(NA_real_)
+
+  # Navigate to the analysis type
+  analysis <- stat_results[[analysis_type]]
+  if (is.null(analysis)) return(NA_real_)
+
+  # Navigate to the metric
+  metric_results <- analysis[[metric]]
+  if (is.null(metric_results)) return(NA_real_)
+
+  # If tissue-stratified result requested
+
+  if (!is.null(tissue)) {
+    tissue_results <- metric_results$tissue_stratified[[tissue]]
+    if (is.null(tissue_results)) return(NA_real_)
+    p <- tissue_results[[p_field]]
+    if (is.null(p)) p <- tissue_results$p_value
+    return(if (is.null(p)) NA_real_ else as.numeric(p))
+  }
+
+  # Direct p-value extraction
+  p <- metric_results[[p_field]]
+  if (is.null(p)) return(NA_real_)
+  as.numeric(p)
+}
+
+#' Apply cross-metric BH correction to a results list
+#'
+#' Collects p-values across all metrics in a results list, applies BH correction,
+#' and stores the adjusted values back into each metric's results.
+#'
+#' @param results Named list of per-metric results (e.g., stat_results$clinical)
+#' @param p_field Source p-value field name (default: "mixed_p_value")
+#' @param adjusted_field Name for the new adjusted p-value field
+#' @return Modified results list with adjusted p-values added
+apply_cross_metric_bh <- function(results, p_field = "mixed_p_value",
+                                   adjusted_field = "mixed_p_bh_across_metrics") {
+  if (is.null(results) || length(results) == 0) return(results)
+
+  # Collect all p-values
+  metrics <- names(results)
+  p_values <- sapply(metrics, function(m) {
+    if (is.null(results[[m]])) return(NA_real_)
+    p <- results[[m]][[p_field]]
+    if (is.null(p)) NA_real_ else as.numeric(p)
+  })
+
+  # Apply BH correction
+  p_adjusted <- p.adjust(p_values, method = "BH")
+
+  # Store back
+  for (i in seq_along(metrics)) {
+    if (!is.null(results[[metrics[i]]])) {
+      results[[metrics[i]]][[adjusted_field]] <- p_adjusted[i]
+    }
+  }
+
+  results
+}
+
+#' Compute a mixed-effects model p-value for a metric by a grouping variable
+#'
+#' Convenience wrapper for visualization code that needs mixed-effects p-values
+#' for comparisons not covered by the main statistics module (e.g., induction,
+#' clinical variables, PCA scores).
+#'
+#' @param df Data frame with repeated measures
+#' @param metric Column name of the response variable
+#' @param group_var Column name of the grouping variable
+#' @param covariates Additional covariates to include (default: tissue + timepoint + log_n_nodes)
+#' @param random_effect Random effect term (default: "sample_id")
+#' @return Numeric p-value or NA
+compute_mixed_p <- function(df, metric, group_var,
+                            covariates = c("tissue", "timepoint", "log_n_nodes"),
+                            random_effect = "sample_id") {
+  tryCatch({
+    # Filter available covariates
+    available_covs <- intersect(covariates, colnames(df))
+    re_col <- intersect(random_effect, colnames(df))
+
+    if (length(re_col) == 0 || !metric %in% colnames(df) || !group_var %in% colnames(df)) {
+      return(NA_real_)
+    }
+
+    # Build formula
+    fixed_terms <- paste(c(group_var, available_covs), collapse = " + ")
+    formula_str <- sprintf("%s ~ %s + (1|%s)", metric, fixed_terms, re_col)
+
+    model <- safe_lmer(as.formula(formula_str), df, REML = TRUE)
+    if (is.null(model)) return(NA_real_)
+
+    anova_result <- safe_anova(model, type = 3)
+    if (is.null(anova_result) || !group_var %in% rownames(anova_result)) return(NA_real_)
+
+    p_col <- if ("Pr(>Chisq)" %in% colnames(anova_result)) {
+      "Pr(>Chisq)"
+    } else if ("Pr(>F)" %in% colnames(anova_result)) {
+      "Pr(>F)"
+    } else {
+      return(NA_real_)
+    }
+
+    as.numeric(anova_result[group_var, p_col])
+  }, error = function(e) NA_real_)
+}
+
 #' Run Wilcoxon test with effect size
 #' @param x Values for group 1
 #' @param y Values for group 2
