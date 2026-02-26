@@ -208,7 +208,20 @@ prepare_model_data <- function(cfg, unified_df) {
       # Reference category: solumedrol (minimal immunosuppression)
       # =======================================================================
       induction_campath = as.integer(tolower(induction) == "campath"),
-      induction_simulect = as.integer(tolower(induction) == "simulect")
+      induction_simulect = as.integer(tolower(induction) == "simulect"),
+      # =======================================================================
+      # ETIOLOGY DUMMY VARIABLES
+      # =======================================================================
+      # Merge small groups (PKD + Other → Other_PKD) for adequate sample size
+      # Reference category: Other_PKD (merged)
+      # =======================================================================
+      etiology_merged = ifelse(
+        etiology_category %in% c("PKD", "Other"), "Other_PKD",
+        as.character(etiology_category)
+      ),
+      etiology_hypertension = as.integer(etiology_merged == "Hypertension"),
+      etiology_diabetes = as.integer(etiology_merged == "Diabetes"),
+      etiology_immune_reactive = as.integer(etiology_merged == "Immune-Reactive")
     ) %>%
     # Ensure unique patients
     distinct(sample_id, .keep_all = TRUE)
@@ -230,6 +243,21 @@ prepare_model_data <- function(cfg, unified_df) {
                       n_nonstable, n_borderline, n_reject))
   log_message(sprintf("  Induction therapy: Campath=%d, Simulect=%d, Solumedrol=%d",
                       n_campath, n_simulect, n_solumedrol))
+
+  # Etiology distribution
+  if ("etiology_merged" %in% names(model_df)) {
+    etiology_tab <- table(model_df$etiology_merged)
+    etiology_str <- paste(names(etiology_tab), etiology_tab, sep = "=", collapse = ", ")
+    log_message(sprintf("  Etiology (merged): %s", etiology_str))
+  }
+
+  # Age summary
+  if ("age" %in% names(model_df) && sum(!is.na(model_df$age)) > 0) {
+    log_message(sprintf("  Age: mean=%.1f, range=[%.0f, %.0f]",
+                        mean(model_df$age, na.rm = TRUE),
+                        min(model_df$age, na.rm = TRUE),
+                        max(model_df$age, na.rm = TRUE)))
+  }
 
   # Calculate EPV with new event count
   min_events <- min(n_stable, n_nonstable)
@@ -1689,6 +1717,18 @@ run_robustness_analysis <- function(cfg, unified_df) {
   results$loio <- run_leave_induction_out_cv(model_df, cfg, output_dir)
 
   # ============================================================================
+  # SHARED: Compute base LOOCV predictions (reused by analyses 6-12)
+  # ============================================================================
+  log_message("")
+  log_message("────────────────────────────────────────────────────────────────")
+  log_message("Computing base LOOCV predictions (shared across independence analyses)")
+  log_message("────────────────────────────────────────────────────────────────")
+
+  base_preds <- run_base_loocv_predictions(model_df, candidate_features, cfg)
+  n_valid_preds <- sum(base_preds$valid)
+  log_message(sprintf("  Base predictions computed: %d/%d valid", n_valid_preds, length(base_preds$predictions)))
+
+  # ============================================================================
   # ANALYSIS 6: Size independence of predictions
   # ============================================================================
   log_message("")
@@ -1697,7 +1737,8 @@ run_robustness_analysis <- function(cfg, unified_df) {
   log_message("────────────────────────────────────────────────────────────────")
   log_message("  Tests whether predicted probabilities correlate with network size")
 
-  results$size_independence <- assess_size_independence(model_df, candidate_features, cfg)
+  results$size_independence <- assess_size_independence(model_df, candidate_features, cfg,
+                                                        base_predictions = base_preds)
 
   # ============================================================================
   # ANALYSIS 7: Induction independence of predictions
@@ -1708,7 +1749,65 @@ run_robustness_analysis <- function(cfg, unified_df) {
   log_message("────────────────────────────────────────────────────────────────")
   log_message("  Tests whether predicted probabilities differ by induction type")
 
-  results$induction_independence <- assess_induction_independence(model_df, candidate_features, cfg)
+  results$induction_independence <- assess_induction_independence(model_df, candidate_features, cfg,
+                                                                   base_predictions = base_preds)
+
+  # ============================================================================
+  # ANALYSIS 8: Etiology stratification
+  # ============================================================================
+  log_message("")
+  log_message("────────────────────────────────────────────────────────────────")
+  log_message("ANALYSIS 8: Stratified analysis by disease etiology")
+  log_message("────────────────────────────────────────────────────────────────")
+  log_message("  Tests if network signal predicts outcomes within each etiology group")
+
+  results$etiology_stratified <- run_etiology_stratified_analysis(model_df, cfg, output_dir)
+
+  # ============================================================================
+  # ANALYSIS 9: Leave-one-etiology-out cross-validation
+  # ============================================================================
+  log_message("")
+  log_message("────────────────────────────────────────────────────────────────")
+  log_message("ANALYSIS 9: Leave-one-etiology-out validation")
+  log_message("────────────────────────────────────────────────────────────────")
+  log_message("  Tests if model generalizes across different disease etiologies")
+
+  results$loeo <- run_leave_etiology_out_cv(model_df, cfg, output_dir)
+
+  # ============================================================================
+  # ANALYSIS 10: Etiology independence of predictions
+  # ============================================================================
+  log_message("")
+  log_message("────────────────────────────────────────────────────────────────")
+  log_message("ANALYSIS 10: Etiology independence of model predictions")
+  log_message("────────────────────────────────────────────────────────────────")
+  log_message("  Tests whether predicted probabilities differ by disease etiology")
+
+  results$etiology_independence <- assess_etiology_independence(model_df, candidate_features, cfg,
+                                                                 base_predictions = base_preds)
+
+  # ============================================================================
+  # ANALYSIS 11: Comprehensive clinical confounder assessment
+  # ============================================================================
+  log_message("")
+  log_message("────────────────────────────────────────────────────────────────")
+  log_message("ANALYSIS 11: Comprehensive clinical confounder assessment")
+  log_message("────────────────────────────────────────────────────────────────")
+  log_message("  Compares network-only vs clinical vs combined models (DeLong tests)")
+
+  results$clinical_confounding <- assess_clinical_confounding(model_df, candidate_features, cfg, output_dir)
+
+  # ============================================================================
+  # ANALYSIS 12: Age independence of predictions
+  # ============================================================================
+  log_message("")
+  log_message("────────────────────────────────────────────────────────────────")
+  log_message("ANALYSIS 12: Age independence of model predictions")
+  log_message("────────────────────────────────────────────────────────────────")
+  log_message("  Tests whether predicted probabilities correlate with patient age")
+
+  results$age_independence <- assess_age_independence(model_df, candidate_features, cfg,
+                                                       base_predictions = base_preds)
 
   # ============================================================================
   # Generate comparison report and plots
@@ -2143,6 +2242,233 @@ generate_robustness_report_updated <- function(results, output_dir) {
     )
   }
 
+  # ===========================================================================
+  # Section 6: Size Independence
+  # ===========================================================================
+  lines <- c(lines,
+    "",
+    "================================================================================",
+    "6. SIZE INDEPENDENCE OF PREDICTIONS",
+    "================================================================================",
+    ""
+  )
+
+  if (!is.null(results$size_independence) && is.numeric(results$size_independence$pearson_r)) {
+    si <- results$size_independence
+    lines <- c(lines,
+      sprintf("  Pearson r = %.3f (p = %.4f)", si$pearson_r, si$pearson_p),
+      sprintf("  Spearman rho = %.3f (p = %.4f)", si$spearman_rho, si$spearman_p),
+      sprintf("  R-squared (pred ~ size) = %.4f", si$r_squared),
+      "",
+      "  Interpretation: Low correlation indicates predictions are not size-driven"
+    )
+  } else {
+    lines <- c(lines, "  Size independence analysis not available")
+  }
+
+  # ===========================================================================
+  # Section 7: Induction Independence
+  # ===========================================================================
+  lines <- c(lines,
+    "",
+    "================================================================================",
+    "7. INDUCTION INDEPENDENCE OF PREDICTIONS",
+    "================================================================================",
+    ""
+  )
+
+  if (!is.null(results$induction_independence) && is.numeric(results$induction_independence$kw_p)) {
+    ii <- results$induction_independence
+    lines <- c(lines,
+      sprintf("  Kruskal-Wallis: chi-sq = %.2f, p = %.4f", ii$kw_statistic, ii$kw_p),
+      sprintf("  Partial correlation (outcome-adjusted): rho = %.3f, p = %.4f",
+              ii$partial_rho, ii$partial_p),
+      "",
+      "  Interpretation: Non-significant p indicates predictions are not induction-driven"
+    )
+  } else {
+    lines <- c(lines, "  Induction independence analysis not available")
+  }
+
+  # ===========================================================================
+  # Section 8: Etiology Stratification
+  # ===========================================================================
+  lines <- c(lines,
+    "",
+    "================================================================================",
+    "8. ETIOLOGY STRATIFIED ANALYSIS (within etiology groups)",
+    "================================================================================",
+    "",
+    "Tests if network features predict outcomes WITHIN each etiology group"
+  )
+
+  if (!is.null(results$etiology_stratified) && !"error" %in% names(results$etiology_stratified)) {
+    for (group in c("Immune-Reactive", "Hypertension", "Diabetes", "Other_PKD")) {
+      if (!is.null(results$etiology_stratified[[group]])) {
+        r <- results$etiology_stratified[[group]]
+        if (!"error" %in% names(r) && is.numeric(r$auc)) {
+          lines <- c(lines,
+            sprintf("  %s (n=%d, events=%d): AUC = %.3f (%.3f - %.3f)",
+                    group, r$n, r$events, r$auc, r$ci_lower, r$ci_upper)
+          )
+        } else {
+          lines <- c(lines,
+            sprintf("  %s (n=%d, events=%d): %s", group,
+                    r$n %||% "?", r$events %||% "?",
+                    r$error %||% "Analysis not performed")
+          )
+        }
+      }
+    }
+  } else {
+    lines <- c(lines, "  Etiology stratified analysis not available")
+  }
+
+  # ===========================================================================
+  # Section 9: Leave-One-Etiology-Out
+  # ===========================================================================
+  lines <- c(lines,
+    "",
+    "================================================================================",
+    "9. LEAVE-ONE-ETIOLOGY-OUT VALIDATION",
+    "================================================================================",
+    "",
+    "Tests generalization: Train on other etiologies, predict on held-out etiology"
+  )
+
+  if (!is.null(results$loeo) && !"error" %in% names(results$loeo)) {
+    for (group in c("Immune-Reactive", "Hypertension", "Diabetes", "Other_PKD")) {
+      if (!is.null(results$loeo[[group]])) {
+        r <- results$loeo[[group]]
+        if (!"error" %in% names(r) && is.numeric(r$auc)) {
+          lines <- c(lines,
+            sprintf("  Held-out %s (n_test=%d): AUC = %.3f (%.3f - %.3f)",
+                    group, r$n_test, r$auc, r$ci_lower, r$ci_upper)
+          )
+        } else {
+          lines <- c(lines, sprintf("  Held-out %s: %s", group, r$error %||% "Failed"))
+        }
+      }
+    }
+
+    if (!is.null(results$loeo$overall) && is.numeric(results$loeo$overall$auc)) {
+      lines <- c(lines,
+        "",
+        sprintf("  OVERALL LOEO-CV AUC: %.3f (%.3f - %.3f)",
+                results$loeo$overall$auc, results$loeo$overall$ci_lower, results$loeo$overall$ci_upper)
+      )
+    }
+  } else {
+    lines <- c(lines, "  LOEO analysis not available")
+  }
+
+  # ===========================================================================
+  # Section 10: Etiology Independence
+  # ===========================================================================
+  lines <- c(lines,
+    "",
+    "================================================================================",
+    "10. ETIOLOGY INDEPENDENCE OF PREDICTIONS",
+    "================================================================================",
+    ""
+  )
+
+  if (!is.null(results$etiology_independence) && is.numeric(results$etiology_independence$kw_p)) {
+    ei <- results$etiology_independence
+    lines <- c(lines,
+      sprintf("  Kruskal-Wallis: chi-sq = %.2f, p = %.4f", ei$kw_statistic, ei$kw_p),
+      sprintf("  Partial correlation (outcome-adjusted): rho = %.3f, p = %.4f",
+              ei$partial_rho, ei$partial_p),
+      "",
+      "  Per-group predicted probabilities:"
+    )
+    if (!is.null(ei$group_summary)) {
+      for (g in names(ei$group_summary)) {
+        s <- ei$group_summary[[g]]
+        lines <- c(lines, sprintf("    %s: mean = %.3f, median = %.3f (n=%d)",
+                                   g, s["mean"], s["median"], s["n"]))
+      }
+    }
+    lines <- c(lines,
+      "",
+      "  Interpretation: Non-significant p indicates predictions are not etiology-driven"
+    )
+  } else {
+    lines <- c(lines, "  Etiology independence analysis not available")
+  }
+
+  # ===========================================================================
+  # Section 11: Clinical Confounding Assessment
+  # ===========================================================================
+  lines <- c(lines,
+    "",
+    "================================================================================",
+    "11. COMPREHENSIVE CLINICAL CONFOUNDER ASSESSMENT",
+    "================================================================================",
+    "",
+    "Compares network-only vs clinical vs combined models (DeLong tests)"
+  )
+
+  if (!is.null(results$clinical_confounding) && !is.null(results$clinical_confounding$comparison)) {
+    comp <- results$clinical_confounding$comparison
+    lines <- c(lines, "",
+      sprintf("%-30s %8s %20s %10s", "Model", "AUC", "95% CI", "DeLong p")
+    )
+    for (i in 1:nrow(comp)) {
+      dp_str <- if (is.na(comp$DeLong_p[i])) "ref" else sprintf("%.4f", comp$DeLong_p[i])
+      lines <- c(lines, sprintf("  %-28s %.3f    (%.3f - %.3f)    %s",
+                                 comp$Model[i], comp$AUC[i],
+                                 comp$CI_Lower[i], comp$CI_Upper[i], dp_str))
+    }
+    lines <- c(lines,
+      "",
+      "  Interpretation:",
+      "  - If Network+Clinical AUC ~ Network-only AUC: network signal is independent",
+      "  - If Clinical-only AUC << Network-only AUC: clinical factors alone are insufficient",
+      "  - Non-significant DeLong p: no significant difference from network-only model"
+    )
+  } else {
+    lines <- c(lines, "  Clinical confounding analysis not available")
+  }
+
+  # ===========================================================================
+  # Section 12: Age Independence
+  # ===========================================================================
+  lines <- c(lines,
+    "",
+    "================================================================================",
+    "12. AGE INDEPENDENCE OF PREDICTIONS",
+    "================================================================================",
+    ""
+  )
+
+  if (!is.null(results$age_independence) && is.numeric(results$age_independence$pearson_r)) {
+    ai <- results$age_independence
+    lines <- c(lines,
+      sprintf("  Pearson r = %.3f (p = %.4f)", ai$pearson_r, ai$pearson_p),
+      sprintf("  Spearman rho = %.3f (p = %.4f)", ai$spearman_rho, ai$spearman_p),
+      sprintf("  R-squared (pred ~ age) = %.4f", ai$r_squared),
+      sprintf("  Partial correlation (outcome-adjusted): rho = %.3f, p = %.4f",
+              ai$partial_rho_outcome, ai$partial_p_outcome)
+    )
+    if (!is.na(ai$partial_rho_full)) {
+      lines <- c(lines,
+        sprintf("  Partial correlation (outcome + induction adjusted): rho = %.3f, p = %.4f",
+                ai$partial_rho_full, ai$partial_p_full)
+      )
+    }
+    lines <- c(lines,
+      "",
+      "  Interpretation: Low correlation indicates predictions are not age-driven",
+      "  Full partial correlation controls for age-induction confounding"
+    )
+  } else {
+    lines <- c(lines, "  Age independence analysis not available")
+  }
+
+  # ===========================================================================
+  # Summary
+  # ===========================================================================
   lines <- c(lines,
     "",
     "================================================================================",
@@ -2154,7 +2480,13 @@ generate_robustness_report_updated <- function(results, output_dir) {
     "  - High Jaccard stability (>0.5 is good)",
     "  - Low AUC range across algorithms (<0.05 is good)",
     "  - High prediction concordance (>0.8 is good)",
-    "  - Consistent LOIO-CV performance across protocols",
+    "  - Consistent LOIO-CV and LOEO-CV performance across groups",
+    "",
+    "Clinical independence is indicated by:",
+    "  - Non-significant KW tests for induction and etiology",
+    "  - Low correlations with age and network size",
+    "  - Network-only AUC >= Network+Clinical AUC (DeLong tests)",
+    "  - Clinical-only AUC << Network-only AUC",
     ""
   )
 
@@ -2251,7 +2583,7 @@ run_network_only_model <- function(model_df, cfg, output_dir) {
     "mean_local_clust_resid", "degree_entropy_resid",
     "mean_betweenness_resid", "giant_comp_frac", "density",
     "global_clust_coef", "CD8_DRTC_fraction", "CD4_DRTC_fraction",
-    "DRTC_assortativity"
+    "assortativity_drtc"
   )
 
   # Get available features
@@ -2674,22 +3006,22 @@ run_leave_induction_out_cv <- function(model_df, cfg, output_dir) {
 }
 
 # ==============================================================================
-# SIZE INDEPENDENCE ASSESSMENT
+# SHARED LOOCV PREDICTION UTILITY
 # ==============================================================================
 
-#' Assess whether model predictions are independent of network size
+#' Run base LOOCV predictions (shared across independence analyses)
 #'
-#' Runs the main LOOCV prediction pipeline and correlates the resulting
-#' predicted probabilities with log(n_nodes). If residualization was effective,
-#' the correlation should be near zero.
+#' Runs the standard leave-one-patient-out cross-validation with elastic net
+#' and returns per-patient predicted probabilities. Used by size independence,
+#' induction independence, etiology independence, and age independence analyses
+#' to avoid redundant computation.
 #'
 #' @param model_df Prepared model data
 #' @param candidate_features Candidate features
 #' @param cfg Configuration
-#' @return List with correlation test results
-assess_size_independence <- function(model_df, candidate_features, cfg) {
+#' @return List with predictions, y_true, and valid vectors
+run_base_loocv_predictions <- function(model_df, candidate_features, cfg) {
 
-  # Run LOOCV to get per-patient predicted probabilities
   y <- as.integer(model_df$outcome == "NonStable")
   n_events <- min(sum(y == 0), sum(y == 1))
   max_features <- max(2, floor(n_events / 5))
@@ -2723,6 +3055,40 @@ assess_size_independence <- function(model_df, candidate_features, cfg) {
     cv_predictions[i] <- if (!is.null(fit)) {
       predict(fit, newx = X_test, s = "lambda.min", type = "response")[1]
     } else NA
+  }
+
+  list(
+    predictions = cv_predictions,
+    y_true = y,
+    valid = !is.na(cv_predictions)
+  )
+}
+
+# ==============================================================================
+# SIZE INDEPENDENCE ASSESSMENT
+# ==============================================================================
+
+#' Assess whether model predictions are independent of network size
+#'
+#' Runs the main LOOCV prediction pipeline and correlates the resulting
+#' predicted probabilities with log(n_nodes). If residualization was effective,
+#' the correlation should be near zero.
+#'
+#' @param model_df Prepared model data
+#' @param candidate_features Candidate features
+#' @param cfg Configuration
+#' @return List with correlation test results
+assess_size_independence <- function(model_df, candidate_features, cfg,
+                                     base_predictions = NULL) {
+
+  # Use pre-computed predictions if available, otherwise compute
+  if (!is.null(base_predictions)) {
+    cv_predictions <- base_predictions$predictions
+    y <- base_predictions$y_true
+  } else {
+    bp <- run_base_loocv_predictions(model_df, candidate_features, cfg)
+    cv_predictions <- bp$predictions
+    y <- bp$y_true
   }
 
   valid <- !is.na(cv_predictions) & !is.na(model_df$log_n_nodes)
@@ -2768,44 +3134,17 @@ assess_size_independence <- function(model_df, candidate_features, cfg) {
 #' @param candidate_features Candidate features
 #' @param cfg Configuration
 #' @return List with independence test results
-assess_induction_independence <- function(model_df, candidate_features, cfg) {
+assess_induction_independence <- function(model_df, candidate_features, cfg,
+                                          base_predictions = NULL) {
 
-  # Run LOOCV (reuse size-independence predictions if already available,
-
-  # otherwise recompute)
-  y <- as.integer(model_df$outcome == "NonStable")
-  n_events <- min(sum(y == 0), sum(y == 1))
-  max_features <- max(2, floor(n_events / 5))
-
-  cv_predictions <- numeric(nrow(model_df))
-  for (i in 1:nrow(model_df)) {
-    train_idx <- setdiff(1:nrow(model_df), i)
-    train_df <- model_df[train_idx, ]
-    y_train <- y[train_idx]
-
-    fold_features <- select_features_in_fold(train_df, candidate_features, max_features, cfg)
-    if (length(fold_features) < 2) {
-      fold_features <- candidate_features[1:min(max_features, length(candidate_features))]
-    }
-
-    X_train <- train_df %>% dplyr::select(dplyr::all_of(fold_features)) %>% as.matrix()
-    X_test  <- model_df[i, fold_features, drop = FALSE] %>% as.matrix()
-
-    train_medians <- apply(X_train, 2, median, na.rm = TRUE)
-    for (j in 1:ncol(X_train)) {
-      X_train[is.na(X_train[, j]), j] <- train_medians[j]
-      X_test[is.na(X_test[, j]), j]   <- train_medians[j]
-    }
-
-    set.seed(PREDICTION_SEED + i)
-    fit <- tryCatch({
-      glmnet::cv.glmnet(X_train, y_train, family = "binomial", alpha = 0.5,
-                         nfolds = min(5, length(y_train) - 1))
-    }, error = function(e) NULL)
-
-    cv_predictions[i] <- if (!is.null(fit)) {
-      predict(fit, newx = X_test, s = "lambda.min", type = "response")[1]
-    } else NA
+  # Use pre-computed predictions if available, otherwise compute
+  if (!is.null(base_predictions)) {
+    cv_predictions <- base_predictions$predictions
+    y <- base_predictions$y_true
+  } else {
+    bp <- run_base_loocv_predictions(model_df, candidate_features, cfg)
+    cv_predictions <- bp$predictions
+    y <- bp$y_true
   }
 
   # Define induction groups
@@ -2856,6 +3195,689 @@ assess_induction_independence <- function(model_df, candidate_features, cfg) {
 }
 
 # ==============================================================================
+# ETIOLOGY STRATIFIED ANALYSIS (Analysis 8)
+# ==============================================================================
+
+#' Run stratified analysis within each etiology group
+#'
+#' Within-etiology LOOCV — tests if network signal predicts outcomes
+#' within each etiology category independently. Mirrors the induction
+#' stratified analysis but for disease etiology.
+#'
+#' @param model_df Prepared model data
+#' @param cfg Configuration
+#' @param output_dir Output directory
+#' @return Etiology stratified results
+run_etiology_stratified_analysis <- function(model_df, cfg, output_dir) {
+  results <- list()
+
+  # Ensure etiology_merged column exists
+  if (!"etiology_merged" %in% names(model_df)) {
+    if ("etiology_category" %in% names(model_df)) {
+      model_df$etiology_merged <- ifelse(
+        as.character(model_df$etiology_category) %in% c("PKD", "Other"),
+        "Other_PKD", as.character(model_df$etiology_category)
+      )
+    } else {
+      log_warning("  No etiology data available for stratification")
+      return(list(error = "No etiology data"))
+    }
+  }
+
+  etiology_groups <- c("Immune-Reactive", "Hypertension", "Diabetes", "Other_PKD")
+
+  for (group in etiology_groups) {
+    group_df <- model_df %>% dplyr::filter(etiology_merged == group)
+    n_group <- nrow(group_df)
+    n_events <- sum(group_df$outcome == "NonStable")
+
+    log_message(sprintf("  %s: n=%d, events=%d", group, n_group, n_events))
+
+    if (n_group < 10 || n_events < 3) {
+      log_message(sprintf("    Skipping %s (insufficient samples)", group))
+      results[[group]] <- list(error = "Insufficient samples", n = n_group, events = n_events)
+      next
+    }
+
+    # Network features only
+    network_features <- c(
+      "density", "density_resid", "modularity_resid", "mean_degree_resid",
+      "degree_entropy_resid", "global_clust_coef", "giant_comp_frac"
+    )
+    available <- network_features[network_features %in% names(group_df)]
+
+    # Filter by NA and variance
+    available <- available[sapply(available, function(f) {
+      mean(is.na(group_df[[f]])) <= 0.30 && var(group_df[[f]], na.rm = TRUE) > 0
+    })]
+
+    # EPV: relaxed to EPV=3 for small groups (justified by elastic net regularization)
+    max_features <- max(2, floor(min(n_events, n_group - n_events) / 3))
+    if (length(available) > max_features) {
+      univariate_p <- sapply(available, function(f) {
+        tryCatch({
+          wilcox.test(group_df[[f]] ~ group_df$outcome)$p.value
+        }, error = function(e) 1)
+      })
+      available <- available[order(univariate_p)][1:max_features]
+    }
+
+    if (length(available) < 2) {
+      log_message(sprintf("    Insufficient features for %s", group))
+      results[[group]] <- list(error = "Insufficient features", n = n_group, events = n_events)
+      next
+    }
+
+    log_message(sprintf("    Features: %s", paste(available, collapse = ", ")))
+
+    # Simple LOOCV within group
+    X <- group_df %>% dplyr::select(dplyr::all_of(available)) %>% as.matrix()
+    y <- as.integer(group_df$outcome == "NonStable")
+
+    # Impute NAs
+    for (j in 1:ncol(X)) {
+      X[is.na(X[, j]), j] <- median(X[, j], na.rm = TRUE)
+    }
+
+    cv_predictions <- numeric(nrow(X))
+    for (i in 1:nrow(X)) {
+      set.seed(PREDICTION_SEED + i)
+      fit <- tryCatch({
+        glmnet::cv.glmnet(X[-i, , drop = FALSE], y[-i],
+                          family = "binomial", alpha = 0.5,
+                          nfolds = min(5, length(y) - 2))
+      }, error = function(e) NULL)
+
+      if (!is.null(fit)) {
+        cv_predictions[i] <- predict(fit, newx = X[i, , drop = FALSE],
+                                     s = "lambda.min", type = "response")[1]
+      } else {
+        cv_predictions[i] <- NA
+      }
+    }
+
+    valid <- !is.na(cv_predictions)
+    if (sum(valid) < 8) {
+      results[[group]] <- list(error = "Model fitting failed", n = n_group, events = n_events)
+      next
+    }
+
+    roc_obj <- tryCatch({
+      pROC::roc(y[valid], cv_predictions[valid], quiet = TRUE)
+    }, error = function(e) NULL)
+
+    if (is.null(roc_obj)) {
+      results[[group]] <- list(error = "ROC computation failed", n = n_group, events = n_events)
+      next
+    }
+
+    auc <- as.numeric(pROC::auc(roc_obj))
+    ci <- pROC::ci.auc(roc_obj)
+
+    log_message(sprintf("    AUC: %.3f (95%% CI: %.3f - %.3f)", auc, ci[1], ci[3]))
+
+    results[[group]] <- list(
+      n = n_group,
+      events = n_events,
+      features = available,
+      auc = auc,
+      ci_lower = ci[1],
+      ci_upper = ci[3],
+      roc_obj = roc_obj,
+      predictions = cv_predictions[valid],
+      y_true = y[valid]
+    )
+  }
+
+  results
+}
+
+# ==============================================================================
+# LEAVE-ONE-ETIOLOGY-OUT CV (Analysis 9)
+# ==============================================================================
+
+#' Leave-one-etiology-out cross-validation
+#'
+#' Train on all patients except those in one etiology group, then test on
+#' the held-out group. Tests if the prediction signal generalizes across
+#' disease etiologies.
+#'
+#' @param model_df Prepared model data
+#' @param cfg Configuration
+#' @param output_dir Output directory
+#' @return LOEO-CV results
+run_leave_etiology_out_cv <- function(model_df, cfg, output_dir) {
+  results <- list()
+
+  # Ensure etiology_merged column exists
+  if (!"etiology_merged" %in% names(model_df)) {
+    if ("etiology_category" %in% names(model_df)) {
+      model_df$etiology_merged <- ifelse(
+        as.character(model_df$etiology_category) %in% c("PKD", "Other"),
+        "Other_PKD", as.character(model_df$etiology_category)
+      )
+    } else {
+      log_warning("  No etiology data available for LOEO-CV")
+      return(list(error = "No etiology data"))
+    }
+  }
+
+  # Network features only (excluding induction and etiology)
+  network_features <- c(
+    "density", "density_resid", "modularity_resid", "mean_degree_resid",
+    "degree_entropy_resid", "global_clust_coef", "giant_comp_frac",
+    "mean_local_clust_resid", "mean_betweenness_resid"
+  )
+
+  available <- network_features[network_features %in% names(model_df)]
+  available <- available[sapply(available, function(f) {
+    mean(is.na(model_df[[f]])) <= 0.30 && var(model_df[[f]], na.rm = TRUE) > 0
+  })]
+
+  # EPV for full dataset
+  n_events <- min(sum(model_df$outcome == "Stable"), sum(model_df$outcome == "NonStable"))
+  max_features <- max(2, floor(n_events / 5))
+
+  if (length(available) > max_features) {
+    univariate_p <- sapply(available, function(f) {
+      tryCatch({
+        wilcox.test(model_df[[f]] ~ model_df$outcome)$p.value
+      }, error = function(e) 1)
+    })
+    available <- available[order(univariate_p)][1:max_features]
+  }
+
+  log_message(sprintf("  Using features: %s", paste(available, collapse = ", ")))
+
+  etiology_groups <- c("Immune-Reactive", "Hypertension", "Diabetes", "Other_PKD")
+
+  for (held_out in etiology_groups) {
+    train_df <- model_df %>% dplyr::filter(etiology_merged != held_out)
+    test_df  <- model_df %>% dplyr::filter(etiology_merged == held_out)
+
+    n_train <- nrow(train_df)
+    n_test  <- nrow(test_df)
+
+    log_message(sprintf("  Holding out %s: train=%d, test=%d", held_out, n_train, n_test))
+
+    if (n_test < 5 || n_train < 20) {
+      log_message(sprintf("    Skipping (insufficient samples)"))
+      results[[held_out]] <- list(error = "Insufficient samples")
+      next
+    }
+
+    # Prepare matrices
+    X_train <- train_df %>% dplyr::select(dplyr::all_of(available)) %>% as.matrix()
+    y_train <- as.integer(train_df$outcome == "NonStable")
+    X_test  <- test_df %>% dplyr::select(dplyr::all_of(available)) %>% as.matrix()
+    y_test  <- as.integer(test_df$outcome == "NonStable")
+
+    # Impute NAs using training medians
+    medians <- apply(X_train, 2, median, na.rm = TRUE)
+    for (j in 1:ncol(X_train)) {
+      X_train[is.na(X_train[, j]), j] <- medians[j]
+      X_test[is.na(X_test[, j]), j]   <- medians[j]
+    }
+
+    set.seed(PREDICTION_SEED)
+    fit <- tryCatch({
+      glmnet::cv.glmnet(X_train, y_train, family = "binomial", alpha = 0.5,
+                         nfolds = min(5, length(y_train) - 1))
+    }, error = function(e) NULL)
+
+    if (is.null(fit)) {
+      results[[held_out]] <- list(error = "Model fitting failed")
+      next
+    }
+
+    predictions <- predict(fit, newx = X_test, s = "lambda.min", type = "response")[, 1]
+
+    # ROC
+    roc_obj <- tryCatch({
+      pROC::roc(y_test, predictions, quiet = TRUE)
+    }, error = function(e) NULL)
+
+    if (is.null(roc_obj)) {
+      results[[held_out]] <- list(
+        error = "ROC failed (likely single class in test set)",
+        n_test = n_test,
+        predictions = predictions,
+        y_true = y_test
+      )
+      next
+    }
+
+    auc <- as.numeric(pROC::auc(roc_obj))
+    ci  <- pROC::ci.auc(roc_obj)
+
+    log_message(sprintf("    AUC: %.3f (95%% CI: %.3f - %.3f)", auc, ci[1], ci[3]))
+
+    results[[held_out]] <- list(
+      n_test = n_test,
+      auc = auc,
+      ci_lower = ci[1],
+      ci_upper = ci[3],
+      roc_obj = roc_obj,
+      predictions = predictions,
+      y_true = y_test
+    )
+  }
+
+  # Calculate overall LOEO performance
+  all_preds <- c()
+  all_y <- c()
+  for (g in etiology_groups) {
+    if (!is.null(results[[g]]) && !"error" %in% names(results[[g]])) {
+      all_preds <- c(all_preds, results[[g]]$predictions)
+      all_y     <- c(all_y, results[[g]]$y_true)
+    }
+  }
+
+  if (length(all_preds) > 10) {
+    overall_roc <- pROC::roc(all_y, all_preds, quiet = TRUE)
+    overall_auc <- as.numeric(pROC::auc(overall_roc))
+    overall_ci  <- pROC::ci.auc(overall_roc)
+
+    log_message(sprintf("  Overall LOEO-CV AUC: %.3f (95%% CI: %.3f - %.3f)",
+                        overall_auc, overall_ci[1], overall_ci[3]))
+
+    results$overall <- list(
+      auc = overall_auc,
+      ci_lower = overall_ci[1],
+      ci_upper = overall_ci[3],
+      roc_obj = overall_roc
+    )
+  }
+
+  results
+}
+
+# ==============================================================================
+# ETIOLOGY INDEPENDENCE ASSESSMENT (Analysis 10)
+# ==============================================================================
+
+#' Assess whether model predictions are independent of disease etiology
+#'
+#' Tests whether predicted probabilities differ across etiology groups
+#' (Kruskal-Wallis), controlling for actual outcome via partial correlation.
+#' Mirrors assess_induction_independence() for etiology.
+#'
+#' @param model_df Prepared model data
+#' @param candidate_features Candidate features
+#' @param cfg Configuration
+#' @param base_predictions Pre-computed LOOCV predictions (optional)
+#' @return List with independence test results
+assess_etiology_independence <- function(model_df, candidate_features, cfg,
+                                         base_predictions = NULL) {
+
+  # Use pre-computed predictions if available, otherwise compute
+  if (!is.null(base_predictions)) {
+    cv_predictions <- base_predictions$predictions
+    y <- base_predictions$y_true
+  } else {
+    bp <- run_base_loocv_predictions(model_df, candidate_features, cfg)
+    cv_predictions <- bp$predictions
+    y <- bp$y_true
+  }
+
+  # Ensure etiology_merged column exists
+  if (!"etiology_merged" %in% names(model_df)) {
+    if ("etiology_category" %in% names(model_df)) {
+      model_df$etiology_merged <- ifelse(
+        as.character(model_df$etiology_category) %in% c("PKD", "Other"),
+        "Other_PKD", as.character(model_df$etiology_category)
+      )
+    } else {
+      log_warning("  No etiology data available for independence test")
+      return(list(error = "No etiology data"))
+    }
+  }
+
+  etiology_group <- model_df$etiology_merged
+  valid <- !is.na(cv_predictions) & !is.na(etiology_group)
+
+  # Kruskal-Wallis test: predicted probabilities across etiology groups
+  kw_test <- kruskal.test(cv_predictions[valid] ~ factor(etiology_group[valid]))
+
+  # Per-group summaries
+  group_summary <- tapply(cv_predictions[valid], etiology_group[valid], function(x) {
+    c(mean = mean(x), median = median(x), sd = sd(x), n = length(x))
+  })
+
+  # Partial correlation: predictions vs etiology, controlling for outcome
+  resid_outcome <- residuals(lm(cv_predictions[valid] ~ y[valid]))
+  etio_numeric  <- as.numeric(factor(etiology_group[valid]))
+  partial_cor   <- cor.test(resid_outcome, etio_numeric, method = "spearman")
+
+  log_message(sprintf("  Kruskal-Wallis test: chi-sq = %.2f, p = %.4f",
+                      kw_test$statistic, kw_test$p.value))
+  for (g in names(group_summary)) {
+    s <- group_summary[[g]]
+    log_message(sprintf("    %s: mean = %.3f, median = %.3f, SD = %.3f (n=%d)",
+                        g, s["mean"], s["median"], s["sd"], s["n"]))
+  }
+  log_message(sprintf("  Partial correlation (controlling for outcome): rho = %.3f, p = %.4f",
+                      partial_cor$estimate, partial_cor$p.value))
+
+  list(
+    predictions = cv_predictions,
+    etiology_group = etiology_group,
+    y_true = y,
+    valid = valid,
+    kw_statistic = kw_test$statistic,
+    kw_p = kw_test$p.value,
+    group_summary = group_summary,
+    partial_rho = partial_cor$estimate,
+    partial_p = partial_cor$p.value
+  )
+}
+
+# ==============================================================================
+# COMPREHENSIVE CLINICAL CONFOUNDER ASSESSMENT (Analysis 11)
+# ==============================================================================
+
+#' Assess clinical confounding by comparing model variants
+#'
+#' Compares 6 model variants to quantify the incremental contribution of
+#' clinical factors (induction, etiology, age) vs network features. Uses
+#' DeLong tests for paired ROC comparison.
+#'
+#' Models:
+#' 1. Network-only (top EPV-constrained network metrics)
+#' 2. Network + Induction
+#' 3. Network + Etiology
+#' 4. Network + Age
+#' 5. Network + All Clinical
+#' 6. Clinical-only (induction + etiology + age)
+#'
+#' @param model_df Prepared model data
+#' @param candidate_features Candidate features
+#' @param cfg Configuration
+#' @param output_dir Output directory
+#' @return List with model comparison results
+assess_clinical_confounding <- function(model_df, candidate_features, cfg, output_dir) {
+
+  y <- as.integer(model_df$outcome == "NonStable")
+  n_events <- min(sum(y == 0), sum(y == 1))
+  max_network_features <- max(2, floor(n_events / 5))
+
+  # Select top network features by univariate association
+  network_only_candidates <- candidate_features[
+    !candidate_features %in% c("induction_campath", "induction_simulect",
+                                "etiology_hypertension", "etiology_diabetes",
+                                "etiology_immune_reactive", "age")
+  ]
+
+  network_only_available <- network_only_candidates[network_only_candidates %in% names(model_df)]
+  network_only_available <- network_only_available[sapply(network_only_available, function(f) {
+    mean(is.na(model_df[[f]])) <= 0.30 && var(model_df[[f]], na.rm = TRUE) > 0
+  })]
+
+  if (length(network_only_available) > max_network_features) {
+    univariate_p <- sapply(network_only_available, function(f) {
+      tryCatch(wilcox.test(model_df[[f]] ~ model_df$outcome)$p.value, error = function(e) 1)
+    })
+    network_only_available <- network_only_available[order(univariate_p)][1:max_network_features]
+  }
+
+  log_message(sprintf("  Network features selected: %s", paste(network_only_available, collapse = ", ")))
+
+  # Define clinical features
+  induction_features <- c("induction_campath", "induction_simulect")
+  etiology_features  <- c("etiology_hypertension", "etiology_diabetes", "etiology_immune_reactive")
+  age_feature        <- "age"
+
+  # Check availability
+  induction_avail <- all(induction_features %in% names(model_df))
+  etiology_avail  <- all(etiology_features %in% names(model_df))
+  age_avail       <- age_feature %in% names(model_df) && sum(!is.na(model_df$age)) > 10
+
+  # Define model variants
+  model_variants <- list(
+    "Network-only" = network_only_available
+  )
+
+  if (induction_avail) {
+    model_variants[["Network + Induction"]] <- c(network_only_available, induction_features)
+  }
+  if (etiology_avail) {
+    model_variants[["Network + Etiology"]] <- c(network_only_available, etiology_features)
+  }
+  if (age_avail) {
+    model_variants[["Network + Age"]] <- c(network_only_available, age_feature)
+  }
+  if (induction_avail && etiology_avail && age_avail) {
+    model_variants[["Network + All Clinical"]] <- c(
+      network_only_available, induction_features, etiology_features, age_feature
+    )
+    model_variants[["Clinical-only"]] <- c(induction_features, etiology_features, age_feature)
+  }
+
+  # Run LOOCV for each model variant
+  variant_results <- list()
+
+  for (variant_name in names(model_variants)) {
+    features <- model_variants[[variant_name]]
+    log_message(sprintf("  Running LOOCV for: %s (%d features)", variant_name, length(features)))
+
+    cv_preds <- numeric(nrow(model_df))
+    for (i in 1:nrow(model_df)) {
+      train_idx <- setdiff(1:nrow(model_df), i)
+      X_train <- model_df[train_idx, features, drop = FALSE] %>% as.matrix()
+      X_test  <- model_df[i, features, drop = FALSE] %>% as.matrix()
+      y_train <- y[train_idx]
+
+      # Impute NAs
+      train_medians <- apply(X_train, 2, median, na.rm = TRUE)
+      for (j in 1:ncol(X_train)) {
+        X_train[is.na(X_train[, j]), j] <- train_medians[j]
+        X_test[is.na(X_test[, j]), j]   <- train_medians[j]
+      }
+
+      set.seed(PREDICTION_SEED + i)
+      fit <- tryCatch({
+        glmnet::cv.glmnet(X_train, y_train, family = "binomial", alpha = 0.5,
+                           nfolds = min(5, length(y_train) - 1))
+      }, error = function(e) NULL)
+
+      cv_preds[i] <- if (!is.null(fit)) {
+        predict(fit, newx = X_test, s = "lambda.min", type = "response")[1]
+      } else NA
+    }
+
+    valid <- !is.na(cv_preds)
+    roc_obj <- tryCatch({
+      pROC::roc(y[valid], cv_preds[valid], quiet = TRUE)
+    }, error = function(e) NULL)
+
+    if (!is.null(roc_obj)) {
+      auc <- as.numeric(pROC::auc(roc_obj))
+      ci  <- pROC::ci.auc(roc_obj)
+      log_message(sprintf("    AUC: %.3f (95%% CI: %.3f - %.3f)", auc, ci[1], ci[3]))
+
+      variant_results[[variant_name]] <- list(
+        features = features,
+        predictions = cv_preds,
+        valid = valid,
+        roc_obj = roc_obj,
+        auc = auc,
+        ci_lower = ci[1],
+        ci_upper = ci[3]
+      )
+    } else {
+      log_warning(sprintf("    ROC failed for %s", variant_name))
+      variant_results[[variant_name]] <- list(error = "ROC failed")
+    }
+  }
+
+  # DeLong tests: compare each model to Network-only
+  delong_results <- list()
+  if (!is.null(variant_results[["Network-only"]]) && !"error" %in% names(variant_results[["Network-only"]])) {
+    ref_roc <- variant_results[["Network-only"]]$roc_obj
+
+    for (variant_name in setdiff(names(variant_results), "Network-only")) {
+      if (!"error" %in% names(variant_results[[variant_name]])) {
+        comp_roc <- variant_results[[variant_name]]$roc_obj
+
+        delong <- tryCatch({
+          pROC::roc.test(ref_roc, comp_roc, method = "delong")
+        }, error = function(e) NULL)
+
+        if (!is.null(delong)) {
+          delong_results[[variant_name]] <- list(
+            z_statistic = delong$statistic,
+            p_value = delong$p.value
+          )
+          log_message(sprintf("    DeLong %s vs Network-only: z = %.2f, p = %.4f",
+                              variant_name, delong$statistic, delong$p.value))
+        }
+      }
+    }
+  }
+
+  # Create comparison summary
+  comparison_df <- data.frame(
+    Model = character(),
+    AUC = numeric(),
+    CI_Lower = numeric(),
+    CI_Upper = numeric(),
+    N_Features = integer(),
+    DeLong_p = numeric(),
+    stringsAsFactors = FALSE
+  )
+
+  for (variant_name in names(variant_results)) {
+    vr <- variant_results[[variant_name]]
+    if (!"error" %in% names(vr)) {
+      delong_p <- if (variant_name %in% names(delong_results)) {
+        delong_results[[variant_name]]$p_value
+      } else NA
+
+      comparison_df <- rbind(comparison_df, data.frame(
+        Model = variant_name,
+        AUC = vr$auc,
+        CI_Lower = vr$ci_lower,
+        CI_Upper = vr$ci_upper,
+        N_Features = length(vr$features),
+        DeLong_p = delong_p,
+        stringsAsFactors = FALSE
+      ))
+    }
+  }
+
+  log_message("  Clinical confounding comparison summary:")
+  for (i in 1:nrow(comparison_df)) {
+    dp_str <- if (is.na(comparison_df$DeLong_p[i])) "reference" else sprintf("p = %.4f", comparison_df$DeLong_p[i])
+    log_message(sprintf("    %s: AUC = %.3f (%.3f - %.3f), %d features, DeLong: %s",
+                        comparison_df$Model[i], comparison_df$AUC[i],
+                        comparison_df$CI_Lower[i], comparison_df$CI_Upper[i],
+                        comparison_df$N_Features[i], dp_str))
+  }
+
+  list(
+    variant_results = variant_results,
+    delong_results = delong_results,
+    comparison = comparison_df,
+    network_features = network_only_available
+  )
+}
+
+# ==============================================================================
+# AGE INDEPENDENCE ASSESSMENT (Analysis 12)
+# ==============================================================================
+
+#' Assess whether model predictions are independent of patient age
+#'
+#' Tests whether predicted probabilities correlate with age, including
+#' partial correlations controlling for outcome and induction (since age
+#' confounds induction assignment: younger patients → Campath).
+#'
+#' @param model_df Prepared model data
+#' @param candidate_features Candidate features
+#' @param cfg Configuration
+#' @param base_predictions Pre-computed LOOCV predictions (optional)
+#' @return List with age independence test results
+assess_age_independence <- function(model_df, candidate_features, cfg,
+                                    base_predictions = NULL) {
+
+  # Check age data availability
+  if (!"age" %in% names(model_df) || sum(!is.na(model_df$age)) < 10) {
+    log_warning("  Insufficient age data for independence test")
+    return(list(error = "Insufficient age data"))
+  }
+
+  # Use pre-computed predictions if available, otherwise compute
+  if (!is.null(base_predictions)) {
+    cv_predictions <- base_predictions$predictions
+    y <- base_predictions$y_true
+  } else {
+    bp <- run_base_loocv_predictions(model_df, candidate_features, cfg)
+    cv_predictions <- bp$predictions
+    y <- bp$y_true
+  }
+
+  valid <- !is.na(cv_predictions) & !is.na(model_df$age)
+
+  # Pearson and Spearman correlation with age
+  cor_pearson  <- cor.test(cv_predictions[valid], model_df$age[valid], method = "pearson")
+  cor_spearman <- cor.test(cv_predictions[valid], model_df$age[valid], method = "spearman")
+
+  # Linear model: predicted_prob ~ age
+  lm_fit     <- lm(cv_predictions[valid] ~ model_df$age[valid])
+  lm_summary <- summary(lm_fit)
+
+  log_message(sprintf("  Pearson r = %.3f (p = %.4f)", cor_pearson$estimate, cor_pearson$p.value))
+  log_message(sprintf("  Spearman rho = %.3f (p = %.4f)", cor_spearman$estimate, cor_spearman$p.value))
+  log_message(sprintf("  R-squared (pred ~ age) = %.4f", lm_summary$r.squared))
+
+  # Partial correlation: predictions vs age, controlling for outcome
+  resid_outcome_pred <- residuals(lm(cv_predictions[valid] ~ y[valid]))
+  resid_outcome_age  <- residuals(lm(model_df$age[valid] ~ y[valid]))
+  partial_cor_outcome <- cor.test(resid_outcome_pred, resid_outcome_age, method = "spearman")
+
+  log_message(sprintf("  Partial correlation (controlling for outcome): rho = %.3f, p = %.4f",
+                      partial_cor_outcome$estimate, partial_cor_outcome$p.value))
+
+  # Partial correlation: predictions vs age, controlling for outcome AND induction
+  partial_cor_full <- tryCatch({
+    induction_group <- dplyr::case_when(
+      model_df$induction_campath[valid] == 1  ~ 1,
+      model_df$induction_simulect[valid] == 1 ~ 2,
+      TRUE ~ 3
+    )
+    resid_full_pred <- residuals(lm(cv_predictions[valid] ~ y[valid] + induction_group))
+    resid_full_age  <- residuals(lm(model_df$age[valid] ~ y[valid] + induction_group))
+    cor.test(resid_full_pred, resid_full_age, method = "spearman")
+  }, error = function(e) {
+    log_warning(sprintf("  Full partial correlation failed: %s", e$message))
+    NULL
+  })
+
+  if (!is.null(partial_cor_full)) {
+    log_message(sprintf("  Partial correlation (controlling for outcome + induction): rho = %.3f, p = %.4f",
+                        partial_cor_full$estimate, partial_cor_full$p.value))
+  }
+
+  list(
+    predictions = cv_predictions,
+    age = model_df$age,
+    y_true = y,
+    valid = valid,
+    pearson_r = cor_pearson$estimate,
+    pearson_p = cor_pearson$p.value,
+    spearman_rho = cor_spearman$estimate,
+    spearman_p = cor_spearman$p.value,
+    r_squared = lm_summary$r.squared,
+    lm_slope = coef(lm_fit)[2],
+    lm_slope_p = lm_summary$coefficients[2, 4],
+    partial_rho_outcome = partial_cor_outcome$estimate,
+    partial_p_outcome = partial_cor_outcome$p.value,
+    partial_rho_full = if (!is.null(partial_cor_full)) partial_cor_full$estimate else NA,
+    partial_p_full = if (!is.null(partial_cor_full)) partial_cor_full$p.value else NA
+  )
+}
+
+# ==============================================================================
 # SIZE AND INDUCTION INDEPENDENCE PLOTS
 # ==============================================================================
 
@@ -2890,7 +3912,7 @@ generate_independence_plots <- function(results, output_dir, cfg) {
                                  ggplot2::aes(x = log_n_nodes, y = predicted_prob)) +
         ggplot2::geom_point(ggplot2::aes(color = outcome), alpha = 0.6, size = 2) +
         ggplot2::geom_smooth(method = "lm", se = TRUE, color = "grey30",
-                             linewidth = 0.7, linetype = "dashed") +
+                             linewidth = 0.7, linetype = "dashed", formula = y ~ x) +
         ggplot2::annotate("text", x = Inf, y = Inf, hjust = 1.1, vjust = 1.5,
                           label = sprintf("r = %.3f, p = %.3f\nR\u00b2 = %.4f",
                                           si$pearson_r, si$pearson_p, si$r_squared),
@@ -2971,23 +3993,70 @@ generate_independence_plots <- function(results, output_dir, cfg) {
   }
 
   # ==========================================================================
-  # Plot 3: Combined independence summary panel
+  # Plot 3: Combined independence summary panel (expanded with etiology + age)
   # ==========================================================================
-  if (!is.null(results$size_independence) && !is.null(results$induction_independence)) {
-    tryCatch({
-      si <- results$size_independence
-      ii <- results$induction_independence
+  tryCatch({
+    test_rows <- list()
 
-      summary_df <- data.frame(
-        Test = c("Prediction ~ Network Size",
-                 "Prediction ~ Induction Type",
+    # Size independence
+    if (!is.null(results$size_independence) && is.numeric(results$size_independence$pearson_r)) {
+      si <- results$size_independence
+      test_rows <- c(test_rows, list(data.frame(
+        Test = "Prediction ~ Network Size",
+        Statistic = sprintf("r = %.3f", si$pearson_r),
+        P_Value = si$pearson_p,
+        stringsAsFactors = FALSE
+      )))
+    }
+
+    # Induction independence
+    if (!is.null(results$induction_independence) && is.numeric(results$induction_independence$kw_p)) {
+      ii <- results$induction_independence
+      test_rows <- c(test_rows, list(data.frame(
+        Test = c("Prediction ~ Induction Type",
                  "Prediction ~ Induction\n(controlling for outcome)"),
-        Statistic = c(sprintf("r = %.3f", si$pearson_r),
-                      sprintf("\u03c7\u00b2 = %.2f", ii$kw_statistic),
+        Statistic = c(sprintf("\u03c7\u00b2 = %.2f", ii$kw_statistic),
                       sprintf("\u03c1 = %.3f", ii$partial_rho)),
-        P_Value = c(si$pearson_p, ii$kw_p, ii$partial_p),
-        Significant = c(si$pearson_p < 0.05, ii$kw_p < 0.05, ii$partial_p < 0.05)
-      )
+        P_Value = c(ii$kw_p, ii$partial_p),
+        stringsAsFactors = FALSE
+      )))
+    }
+
+    # Etiology independence
+    if (!is.null(results$etiology_independence) && is.numeric(results$etiology_independence$kw_p)) {
+      ei <- results$etiology_independence
+      test_rows <- c(test_rows, list(data.frame(
+        Test = c("Prediction ~ Etiology",
+                 "Prediction ~ Etiology\n(controlling for outcome)"),
+        Statistic = c(sprintf("\u03c7\u00b2 = %.2f", ei$kw_statistic),
+                      sprintf("\u03c1 = %.3f", ei$partial_rho)),
+        P_Value = c(ei$kw_p, ei$partial_p),
+        stringsAsFactors = FALSE
+      )))
+    }
+
+    # Age independence
+    if (!is.null(results$age_independence) && is.numeric(results$age_independence$pearson_r)) {
+      ai <- results$age_independence
+      test_rows <- c(test_rows, list(data.frame(
+        Test = "Prediction ~ Age",
+        Statistic = sprintf("r = %.3f", ai$pearson_r),
+        P_Value = ai$pearson_p,
+        stringsAsFactors = FALSE
+      )))
+      if (!is.na(ai$partial_rho_full)) {
+        test_rows <- c(test_rows, list(data.frame(
+          Test = "Prediction ~ Age\n(controlling for outcome + induction)",
+          Statistic = sprintf("\u03c1 = %.3f", ai$partial_rho_full),
+          P_Value = ai$partial_p_full,
+          stringsAsFactors = FALSE
+        )))
+      }
+    }
+
+    if (length(test_rows) > 0) {
+      summary_df <- do.call(rbind, test_rows)
+      summary_df$Significant <- summary_df$P_Value < 0.05
       summary_df$Test <- factor(summary_df$Test, levels = rev(summary_df$Test))
 
       p_summary <- ggplot2::ggplot(summary_df,
@@ -2996,7 +4065,7 @@ generate_independence_plots <- function(results, output_dir, cfg) {
         ggplot2::geom_vline(xintercept = 0.05, linetype = "dashed", color = "grey40",
                             linewidth = 0.5) +
         ggplot2::geom_text(ggplot2::aes(label = sprintf("%s\np = %.3f", Statistic, P_Value)),
-                           hjust = -0.1, size = 3.2) +
+                           hjust = -0.1, size = 3.0) +
         ggplot2::scale_fill_manual(values = c("TRUE" = "#0072B2", "FALSE" = "#D55E00"),
                                     labels = c("TRUE" = "Not significant", "FALSE" = "Significant"),
                                     name = "") +
@@ -3012,12 +4081,166 @@ generate_independence_plots <- function(results, output_dir, cfg) {
           plot.subtitle = ggplot2::element_blank()
         )
 
+      # Adjust height based on number of rows
+      plot_height <- max(4, 1.5 + nrow(summary_df) * 0.6)
       save_plot(file.path(output_dir, "independence_summary.pdf"), p_summary,
-                width = 7, height = 4)
+                width = 8, height = plot_height)
       log_message("  Saved independence summary plot")
+    }
+  }, error = function(e) {
+    log_warning(sprintf("  Independence summary plot failed: %s", e$message))
+  })
+
+  # ==========================================================================
+  # Plot 4: Etiology independence boxplot
+  # ==========================================================================
+  if (!is.null(results$etiology_independence) && is.numeric(results$etiology_independence$kw_p)) {
+    tryCatch({
+      ei <- results$etiology_independence
+      valid <- ei$valid
+
+      plot_df <- data.frame(
+        predicted_prob  = ei$predictions[valid],
+        etiology_group  = factor(ei$etiology_group[valid]),
+        outcome         = factor(ifelse(ei$y_true[valid] == 1, "Non-Stable", "Stable"),
+                                 levels = c("Stable", "Non-Stable"))
+      )
+
+      etio_cols <- tryCatch(get_colors("etiology", cfg), error = function(e) NULL)
+      if (is.null(etio_cols)) {
+        etio_cols <- c("Immune-Reactive" = "#D55E00", "Hypertension" = "#0072B2",
+                       "Diabetes" = "#E69F00", "Other_PKD" = "#999999", "PKD" = "#56B4E9")
+      }
+      # Ensure Other_PKD has a color
+      if (!"Other_PKD" %in% names(etio_cols)) {
+        etio_cols["Other_PKD"] <- "#999999"
+      }
+
+      p_etio <- ggplot2::ggplot(plot_df,
+                                 ggplot2::aes(x = etiology_group, y = predicted_prob,
+                                             fill = etiology_group)) +
+        ggplot2::geom_boxplot(alpha = 0.5, outlier.shape = NA, width = 0.6) +
+        ggplot2::geom_jitter(ggplot2::aes(shape = outcome), width = 0.15,
+                             alpha = 0.7, size = 2) +
+        ggplot2::scale_fill_manual(values = etio_cols, guide = "none") +
+        ggplot2::scale_shape_manual(values = c("Stable" = 16, "Non-Stable" = 17)) +
+        ggplot2::annotate("text", x = Inf, y = Inf, hjust = 1.1, vjust = 1.5,
+                          label = sprintf("Kruskal-Wallis p = %.3f", ei$kw_p),
+                          size = 3.2, color = "grey30") +
+        ggplot2::labs(
+          x = "Disease Etiology",
+          y = "Predicted Probability",
+          shape = "Actual Outcome"
+        ) +
+        theme_tcr() +
+        ggplot2::theme(
+          legend.position = "bottom",
+          plot.title = ggplot2::element_blank(),
+          plot.subtitle = ggplot2::element_blank(),
+          axis.text.x = ggplot2::element_text(angle = 30, hjust = 1)
+        )
+
+      save_plot(file.path(output_dir, "etiology_independence_boxplot.pdf"), p_etio,
+                width = 7, height = 5)
+      log_message("  Saved etiology independence boxplot")
 
     }, error = function(e) {
-      log_warning(sprintf("  Independence summary plot failed: %s", e$message))
+      log_warning(sprintf("  Etiology independence plot failed: %s", e$message))
+    })
+  }
+
+  # ==========================================================================
+  # Plot 5: Age independence scatter
+  # ==========================================================================
+  if (!is.null(results$age_independence) && is.numeric(results$age_independence$pearson_r)) {
+    tryCatch({
+      ai <- results$age_independence
+      valid <- ai$valid
+
+      plot_df <- data.frame(
+        predicted_prob = ai$predictions[valid],
+        age            = ai$age[valid],
+        outcome        = factor(ifelse(ai$y_true[valid] == 1, "Non-Stable", "Stable"),
+                                levels = c("Stable", "Non-Stable"))
+      )
+
+      outcome_cols <- get_colors("binary_outcome", cfg)
+
+      p_age <- ggplot2::ggplot(plot_df,
+                                ggplot2::aes(x = age, y = predicted_prob)) +
+        ggplot2::geom_point(ggplot2::aes(color = outcome), alpha = 0.6, size = 2) +
+        ggplot2::geom_smooth(method = "lm", se = TRUE, color = "grey30",
+                             linewidth = 0.7, linetype = "dashed", formula = y ~ x) +
+        ggplot2::annotate("text", x = Inf, y = Inf, hjust = 1.1, vjust = 1.5,
+                          label = sprintf("r = %.3f, p = %.3f\nR\u00b2 = %.4f",
+                                          ai$pearson_r, ai$pearson_p, ai$r_squared),
+                          size = 3.2, color = "grey30") +
+        ggplot2::scale_color_manual(values = outcome_cols) +
+        ggplot2::labs(
+          x = "Patient Age (years)",
+          y = "Predicted Probability",
+          color = "Actual Outcome"
+        ) +
+        theme_tcr() +
+        ggplot2::theme(
+          legend.position = "bottom",
+          plot.title = ggplot2::element_blank(),
+          plot.subtitle = ggplot2::element_blank()
+        )
+
+      save_plot(file.path(output_dir, "age_independence_scatter.pdf"), p_age,
+                width = 6, height = 5)
+      log_message("  Saved age independence scatter plot")
+
+    }, error = function(e) {
+      log_warning(sprintf("  Age independence plot failed: %s", e$message))
+    })
+  }
+
+  # ==========================================================================
+  # Plot 6: Clinical confounding forest plot (AUC comparison)
+  # ==========================================================================
+  if (!is.null(results$clinical_confounding) && !is.null(results$clinical_confounding$comparison)) {
+    tryCatch({
+      comp <- results$clinical_confounding$comparison
+
+      # Order models for display
+      model_order <- c("Clinical-only", "Network + All Clinical", "Network + Age",
+                       "Network + Etiology", "Network + Induction", "Network-only")
+      comp$Model <- factor(comp$Model, levels = intersect(model_order, comp$Model))
+
+      # Add DeLong significance labels
+      comp$DeLong_label <- ifelse(is.na(comp$DeLong_p), "reference",
+                                   ifelse(comp$DeLong_p < 0.05, sprintf("p = %.3f *", comp$DeLong_p),
+                                          sprintf("p = %.3f", comp$DeLong_p)))
+
+      p_conf <- ggplot2::ggplot(comp, ggplot2::aes(x = AUC, y = Model)) +
+        ggplot2::geom_vline(xintercept = 0.5, linetype = "dotted", color = "grey60") +
+        ggplot2::geom_errorbarh(ggplot2::aes(xmin = CI_Lower, xmax = CI_Upper),
+                                height = 0.2, linewidth = 0.5) +
+        ggplot2::geom_point(size = 3, color = "#0072B2") +
+        ggplot2::geom_text(ggplot2::aes(label = sprintf("%.3f", AUC)),
+                           hjust = -0.3, size = 3.2) +
+        ggplot2::geom_text(ggplot2::aes(label = DeLong_label, x = CI_Upper),
+                           hjust = -0.15, size = 2.8, color = "grey40") +
+        ggplot2::scale_x_continuous(limits = c(0.3, 1.0),
+                                     expand = ggplot2::expansion(mult = c(0, 0.25))) +
+        ggplot2::labs(
+          x = "LOOCV AUC",
+          y = ""
+        ) +
+        theme_tcr() +
+        ggplot2::theme(
+          plot.title = ggplot2::element_blank(),
+          plot.subtitle = ggplot2::element_blank()
+        )
+
+      save_plot(file.path(output_dir, "clinical_confounding_forest.pdf"), p_conf,
+                width = 8, height = 5)
+      log_message("  Saved clinical confounding forest plot")
+
+    }, error = function(e) {
+      log_warning(sprintf("  Clinical confounding forest plot failed: %s", e$message))
     })
   }
 }

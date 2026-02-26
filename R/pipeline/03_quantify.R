@@ -55,20 +55,54 @@ run_quantify <- function(cfg, network_results = NULL, force = FALSE) {
     res_candidates <- resolution_cfg$candidates %||% c(0.5, 0.75, 1.0, 1.25, 1.5, 2.0)
     res_n_boot <- resolution_cfg$n_bootstrap %||% 50
     res_max_nets <- resolution_cfg$max_networks %||% 30
+    res_seed <- cfg$modeling$random_seed %||% 42
+    res_cache_path <- file.path(metrics_dir, "louvain_resolution_optimization.rds")
 
-    log_message("  Running Louvain resolution optimization...")
-    resolution_result <- optimize_louvain_resolution(
-      network_files,
-      resolution_candidates = res_candidates,
-      n_bootstrap = res_n_boot,
-      max_networks = res_max_nets,
-      seed = cfg$modeling$random_seed %||% 42
-    )
-    optimal_resolution <- resolution_result$optimal_resolution
+    # Check for valid cached resolution optimization result
+    cached_valid <- FALSE
+    if (!force && file.exists(res_cache_path)) {
+      cached_result <- tryCatch(readRDS(res_cache_path), error = function(e) NULL)
+      if (!is.null(cached_result) && !is.null(cached_result$optimal_resolution) &&
+          !is.null(cached_result$stability_summary)) {
+        # Verify parameters match current config
+        cached_candidates <- sort(cached_result$stability_summary$resolution)
+        config_candidates <- sort(res_candidates)
+        candidates_match <- length(cached_candidates) == length(config_candidates) &&
+          all(abs(cached_candidates - config_candidates) < 1e-6)
+        bootstrap_match <- identical(as.integer(cached_result$n_bootstrap),
+                                     as.integer(res_n_boot))
 
-    # Save resolution optimization results
-    saveRDS(resolution_result,
-            file.path(metrics_dir, "louvain_resolution_optimization.rds"))
+        if (candidates_match && bootstrap_match) {
+          cached_valid <- TRUE
+          resolution_result <- cached_result
+          optimal_resolution <- cached_result$optimal_resolution
+          log_message(sprintf(
+            "  Reusing cached resolution optimization: %.2f (mean NMI = %.4f, %d networks, %d bootstraps)",
+            optimal_resolution,
+            max(cached_result$stability_summary$mean_nmi),
+            cached_result$n_graphs_tested,
+            cached_result$n_bootstrap
+          ))
+        } else {
+          log_message("  Cached resolution optimization found but parameters differ — re-running")
+        }
+      }
+    }
+
+    if (!cached_valid) {
+      log_message("  Running Louvain resolution optimization...")
+      resolution_result <- optimize_louvain_resolution(
+        network_files,
+        resolution_candidates = res_candidates,
+        n_bootstrap = res_n_boot,
+        max_networks = res_max_nets,
+        seed = res_seed
+      )
+      optimal_resolution <- resolution_result$optimal_resolution
+
+      # Save resolution optimization results
+      saveRDS(resolution_result, res_cache_path)
+    }
   } else {
     optimal_resolution <- cfg$network$community_resolution %||% 1.0
     log_message(sprintf("  Using fixed Louvain resolution: %.2f", optimal_resolution))

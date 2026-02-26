@@ -289,6 +289,15 @@ log_message("══════════════════════�
     list()
   })
 
+  # 1b2. Baseline PBMC forest plot (Cohen's d, T0 PBMC only)
+  log_message("[2b/19] Generating baseline PBMC effect size forest plot...")
+  figures$baseline_pbmc_forest <- tryCatch({
+    generate_baseline_pbmc_forest_plot(plot_df, dirs$clinical_outcome, cfg)
+  }, error = function(e) {
+    log_warning(sprintf("Baseline PBMC forest plot failed: %s", e$message))
+    list()
+  })
+
   # 1c. Tissue-stratified outcome panels (top metrics by tissue)
   log_message("[3/19] Generating tissue-stratified outcome panels...")
   figures$outcome_tissue <- tryCatch({
@@ -356,7 +365,7 @@ log_message("══════════════════════�
   # 8. Prediction figures (if results available)
   log_message("[13/19] Generating prediction figures...")
   figures$predictions <- generate_prediction_figures_single(
-    plot_df, prediction_results, dirs$predictions
+    plot_df, prediction_results, dirs$predictions, cfg = cfg
   )
 
   # 9. Induction therapy analysis figures
@@ -857,6 +866,171 @@ generate_outcome_forest_plot <- function(plot_df, output_dir, cfg) {
 
 
 # ==============================================================================
+# 1B2. BASELINE PBMC EFFECT SIZE FOREST PLOT
+# ==============================================================================
+
+#' Generate forest plot of effect sizes for PBMC baseline (T0) samples
+#'
+#' Computes Cohen's d (Non-Stable vs Stable) with 95% CIs for all
+#' residualized network metrics using only peripheral blood samples
+#' at the pre-transplant timepoint (T0). Metrics are ranked by magnitude
+#' with direction of effect indicated by color.
+#'
+#' @param plot_df Plotting dataframe with status_3mo, tissue, timepoint, and _resid metrics
+#' @param output_dir Output directory
+#' @param cfg Configuration list
+#' @return List of figure paths
+generate_baseline_pbmc_forest_plot <- function(plot_df, output_dir, cfg) {
+
+  set.seed(VISUALIZATION_SEED)
+  figures <- list()
+
+  log_message("  Generating baseline PBMC forest plot (Non-Stable vs Stable, T0 PBMC only)...")
+
+  # Filter to PBMC at T0
+  pbmc_t0 <- plot_df %>%
+    dplyr::filter(tissue == "PBMC", timepoint == 0)
+
+  if (nrow(pbmc_t0) < 10) {
+    log_warning("  Insufficient PBMC T0 data for baseline forest plot")
+    return(figures)
+  }
+
+  # Identify all residualized metrics available
+  resid_cols <- grep("_resid$", names(pbmc_t0), value = TRUE)
+  resid_cols <- setdiff(resid_cols, c("log_n_nodes", "log_n_edges"))
+
+  if (length(resid_cols) == 0) {
+    log_warning("No residualized metrics found for baseline PBMC forest plot")
+    return(figures)
+  }
+
+  # Create binary outcome: Non-Stable vs Stable
+  pbmc_t0_binary <- pbmc_t0 %>%
+    dplyr::mutate(
+      outcome_binary = ifelse(status_3mo == "Stable", "Stable", "Non-Stable")
+    )
+
+  forest_rows <- list()
+
+  for (metric in resid_cols) {
+    tryCatch({
+      # At T0 PBMC, each patient has one observation — no patient-level averaging needed
+      metric_df <- pbmc_t0_binary %>%
+        dplyr::select(sample_id, outcome_binary, dplyr::all_of(metric)) %>%
+        dplyr::filter(!is.na(.data[[metric]]))
+
+      stable_vals <- metric_df[[metric]][metric_df$outcome_binary == "Stable"]
+      non_stable_vals <- metric_df[[metric]][metric_df$outcome_binary == "Non-Stable"]
+
+      if (length(stable_vals) < 3 || length(non_stable_vals) < 3) next
+
+      # Cohen's d with CI (Non-Stable minus Stable)
+      d_result <- cohens_d_ci(non_stable_vals, stable_vals)
+
+      # Wilcoxon rank-sum test (two-group comparison at baseline)
+      wilcox_p <- tryCatch({
+        wilcox.test(non_stable_vals, stable_vals, exact = FALSE)$p.value
+      }, error = function(e) NA)
+
+      # Clean metric name
+      metric_clean <- gsub("_resid$", "", metric)
+      metric_clean <- gsub("_", " ", metric_clean)
+
+      forest_rows[[length(forest_rows) + 1]] <- data.frame(
+        metric = metric,
+        metric_clean = metric_clean,
+        d = d_result$d,
+        ci_lower = d_result$ci_lower,
+        ci_upper = d_result$ci_upper,
+        n_stable = d_result$n2,
+        n_non_stable = d_result$n1,
+        wilcox_p = wilcox_p,
+        stringsAsFactors = FALSE
+      )
+    }, error = function(e) {
+      log_warning(sprintf("Baseline PBMC forest: skipping %s: %s", metric, e$message))
+    })
+  }
+
+  if (length(forest_rows) == 0) {
+    log_warning("No metrics with valid effect sizes for baseline PBMC forest plot")
+    return(figures)
+  }
+
+  forest_df <- dplyr::bind_rows(forest_rows) %>%
+    dplyr::mutate(
+      # BH correction across all metrics tested
+      p_adj = p.adjust(wilcox_p, method = "BH"),
+      abs_d = abs(d),
+      effect_size = interpret_cohens_d(d),
+      direction = ifelse(d > 0, "Non-Stable > Stable", "Stable > Non-Stable"),
+      sig_star = dplyr::case_when(
+        is.na(p_adj) ~ "",
+        p_adj < 0.001 ~ "***",
+        p_adj < 0.01 ~ "**",
+        p_adj < 0.05 ~ "*",
+        p_adj < 0.1 ~ "\u2020",
+        TRUE ~ ""
+      ),
+      metric_label = paste0(metric_clean, " ", sig_star)
+    ) %>%
+    dplyr::arrange(d)
+
+  # Order factor by effect size
+  forest_df$metric_label <- factor(forest_df$metric_label,
+                                    levels = forest_df$metric_label)
+
+  # Sample size annotation
+  n_stable <- forest_df$n_stable[1]
+  n_non_stable <- forest_df$n_non_stable[1]
+
+  # Direction colors
+  dir_colors <- c("Non-Stable > Stable" = "#D55E00", "Stable > Non-Stable" = "#0072B2")
+
+  p_forest <- ggplot2::ggplot(forest_df,
+                               ggplot2::aes(x = metric_label, y = d,
+                                            ymin = ci_lower, ymax = ci_upper,
+                                            color = direction)) +
+    ggplot2::geom_hline(yintercept = 0, linetype = "solid", color = "gray40", linewidth = 0.5) +
+    ggplot2::geom_hline(yintercept = c(-0.2, 0.2), linetype = "dotted",
+                         color = "gray60", linewidth = 0.3) +
+    ggplot2::geom_hline(yintercept = c(-0.5, 0.5), linetype = "dashed",
+                         color = "gray60", linewidth = 0.3) +
+    ggplot2::geom_hline(yintercept = c(-0.8, 0.8), linetype = "dashed",
+                         color = "gray40", linewidth = 0.4) +
+    ggplot2::geom_pointrange(size = 0.6, fatten = 2.5) +
+    ggplot2::coord_flip() +
+    ggplot2::scale_color_manual(values = dir_colors, name = "Direction") +
+    ggplot2::labs(
+      title = "Effect Sizes: Non-Stable vs Stable (PBMC, Pre-Transplant)",
+      subtitle = sprintf(
+        "Cohen's d with 95%% CI | n: Stable=%d, Non-Stable=%d | Dashed lines at |d| = 0.2, 0.5, 0.8 | BH-adjusted Wilcoxon",
+        n_stable, n_non_stable
+      ),
+      x = NULL,
+      y = "Cohen's d (Non-Stable \u2212 Stable)"
+    ) +
+    theme_tcr() +
+    ggplot2::theme(
+      axis.text.y = ggplot2::element_text(size = 9),
+      legend.position = "bottom"
+    )
+
+  path_forest <- file.path(output_dir, "baseline_pbmc_forest_plot_effect_sizes.pdf")
+  save_plot(path_forest, p_forest, width = 10, height = max(6, nrow(forest_df) * 0.35))
+  figures$baseline_pbmc_forest <- path_forest
+
+  # Save the effect size data
+  write.csv(forest_df, file.path(output_dir, "baseline_pbmc_forest_effect_sizes.csv"), row.names = FALSE)
+  log_message(sprintf("  Baseline PBMC forest plot saved with %d metrics (Stable=%d, Non-Stable=%d)",
+                       nrow(forest_df), n_stable, n_non_stable))
+
+  figures
+}
+
+
+# ==============================================================================
 # 1C. OUTCOME TISSUE-STRATIFIED PANEL
 # ==============================================================================
 
@@ -1178,7 +1352,7 @@ generate_temporal_figures_single <- function(plot_df, stat_results, output_dir) 
                                                          color = status_3mo)) +
         ggplot2::geom_line(ggplot2::aes(group = sample_id), alpha = 0.15) +
         ggplot2::geom_smooth(ggplot2::aes(group = status_3mo), method = "loess",
-                             se = TRUE, linewidth = 1.5) +
+                             formula = y ~ x, se = TRUE, linewidth = 1.5) +
         ggplot2::scale_color_manual(values = OUTCOME_COLORS) +
         ggplot2::facet_wrap(~tissue) +
         ggplot2::labs(
@@ -1829,7 +2003,7 @@ generate_drtc_figures_single <- function(plot_df, stat_results, output_dir, cfg 
 
         p <- ggplot2::ggplot(valid_data, ggplot2::aes(x = .data[[drtc_col]], y = .data[[metric]])) +
           ggplot2::geom_point(ggplot2::aes(color = status_3mo), alpha = 0.6, size = 2) +
-          ggplot2::geom_smooth(method = "lm", color = "black", linetype = "dashed", se = TRUE) +
+          ggplot2::geom_smooth(method = "lm", formula = y ~ x, color = "black", linetype = "dashed", se = TRUE) +
           ggplot2::scale_color_manual(values = OUTCOME_COLORS) +
           ggplot2::facet_wrap(~tissue) +
           ggplot2::labs(
@@ -2190,7 +2364,7 @@ generate_hla_figures_single <- function(plot_df, stat_results, output_dir) {
 
           p <- ggplot2::ggplot(hla_df, ggplot2::aes(x = hla_numeric, y = .data[[metric]])) +
             ggplot2::geom_point(ggplot2::aes(color = status_3mo), alpha = 0.6, size = 2) +
-            ggplot2::geom_smooth(method = "lm", color = "black", linetype = "dashed") +
+            ggplot2::geom_smooth(method = "lm", formula = y ~ x, color = "black", linetype = "dashed") +
             ggplot2::scale_color_manual(values = OUTCOME_COLORS) +
             ggplot2::facet_wrap(~tissue) +
             ggplot2::labs(
@@ -2708,7 +2882,7 @@ generate_size_analysis_figures <- function(plot_df, output_dir) {
 
       p <- ggplot2::ggplot(plot_df, ggplot2::aes(x = n_nodes, y = .data[[metric]])) +
         ggplot2::geom_point(ggplot2::aes(color = status_3mo), alpha = 0.5, size = 2) +
-        ggplot2::geom_smooth(method = "loess", color = "black", se = TRUE) +
+        ggplot2::geom_smooth(method = "loess", formula = y ~ x, color = "black", se = TRUE) +
         ggplot2::scale_x_log10() +
         ggplot2::scale_color_manual(values = OUTCOME_COLORS) +
         ggplot2::labs(
@@ -2901,7 +3075,7 @@ generate_correlation_figures <- function(plot_df, output_dir) {
   # DRTC metrics
   drtc_metrics <- c("CD8_DRTC_fraction", "CD8_DRTC_connectivity",
                     "CD4_DRTC_fraction", "CD4_DRTC_connectivity",
-                    "mix_drtc_drtc", "mix_drtc_nond", "DRTC_assortativity")
+                    "mix_drtc_drtc", "mix_drtc_nond", "assortativity_drtc")
 
   # Size-adjusted residuals
   resid_metrics <- c("modularity_resid", "density_resid", "mean_degree_resid",
@@ -3141,7 +3315,7 @@ generate_correlation_figures <- function(plot_df, output_dir) {
 
         p <- ggplot2::ggplot(plot_df, ggplot2::aes(x = .data[[pair[1]]], y = .data[[pair[2]]])) +
           ggplot2::geom_point(ggplot2::aes(color = status_3mo), alpha = 0.5, size = 2) +
-          ggplot2::geom_smooth(method = "lm", color = "black", linetype = "dashed", se = TRUE) +
+          ggplot2::geom_smooth(method = "lm", formula = y ~ x, color = "black", linetype = "dashed", se = TRUE) +
           ggplot2::scale_color_manual(values = OUTCOME_COLORS) +
           ggplot2::facet_wrap(~tissue) +
           ggplot2::labs(
@@ -3288,7 +3462,7 @@ generate_correlation_figures <- function(plot_df, output_dir) {
 #' @param prediction_results Results from prediction models
 #' @param output_dir Output directory
 #' @return List of figure paths
-generate_prediction_figures_single <- function(plot_df, prediction_results, output_dir) {
+generate_prediction_figures_single <- function(plot_df, prediction_results, output_dir, cfg = NULL) {
 
   set.seed(VISUALIZATION_SEED)
 
@@ -3348,7 +3522,22 @@ generate_prediction_figures_single <- function(plot_df, prediction_results, outp
       specificity = eval_data$specificity,
       brier_score = eval_data$brier_score,
       optimal_threshold = eval_data$optimal_threshold,
-      importance = if (!is.null(model_data$coefficients)) model_data$coefficients else NULL,
+      importance = if (!is.null(model_data$coefficients)) {
+        # Ensure importance data.frame always has feature, coefficient, importance columns
+        coefs <- model_data$coefficients
+        if (is.numeric(coefs) && !is.data.frame(coefs)) {
+          data.frame(feature = names(coefs), coefficient = as.numeric(coefs),
+                     importance = abs(as.numeric(coefs)), stringsAsFactors = FALSE)
+        } else if (is.data.frame(coefs)) {
+          # Already a data.frame (e.g., from elastic net) — ensure importance column exists
+          if (!"importance" %in% names(coefs) && "coefficient" %in% names(coefs)) {
+            coefs$importance <- abs(coefs$coefficient)
+          }
+          coefs
+        } else {
+          NULL
+        }
+      } else NULL,
       calibration = calibration_df,
       patient_predictions = patient_preds,
       features_used = orig_features,
@@ -3603,7 +3792,7 @@ generate_prediction_figures_single <- function(plot_df, prediction_results, outp
         p <- ggplot2::ggplot(cal_df, ggplot2::aes(x = mean_predicted, y = mean_actual)) +
           ggplot2::geom_abline(intercept = 0, slope = 1, linetype = "dashed", color = "gray50") +
           ggplot2::geom_point(ggplot2::aes(size = n), color = get_colors("model", cfg)["Combined"], alpha = 0.7) +
-          ggplot2::geom_smooth(method = "loess", se = TRUE, color = get_colors("model", cfg)["Network-Only"]) +
+          ggplot2::geom_smooth(method = "loess", formula = y ~ x, se = TRUE, color = get_colors("model", cfg)["Network-Only"]) +
           ggplot2::scale_size_continuous(range = c(2, 8)) +
           ggplot2::labs(
             title = "Model Calibration Plot",
@@ -4665,7 +4854,7 @@ generate_clinical_parameter_figures <- function(plot_df, output_dir, cfg) {
   # Use ALL available residual-corrected metrics plus DRTC fractions
   resid_cols <- grep("_resid$", names(plot_df), value = TRUE)
   drtc_cols <- intersect(c(
-                           "mix_drtc_drtc", "mix_drtc_nond", "DRTC_assortativity"),
+                           "mix_drtc_drtc", "mix_drtc_nond", "assortativity_drtc"),
                          names(plot_df))
   available_metrics <- c(resid_cols, drtc_cols)
   available_metrics <- available_metrics[sapply(available_metrics, function(m)
@@ -4962,14 +5151,14 @@ generate_clinical_parameter_figures <- function(plot_df, output_dir, cfg) {
                              ggplot2::aes(x = age, y = patient_mean,
                                           color = status_3mo)) +
           ggplot2::geom_point(alpha = 0.5, size = 2) +
-          ggplot2::geom_smooth(method = "lm", se = TRUE, color = "grey30",
+          ggplot2::geom_smooth(method = "lm", formula = y ~ x, se = TRUE, color = "grey30",
                                linetype = "dashed", linewidth = 0.8) +
           ggplot2::scale_color_manual(values = get_colors("binary_outcome", cfg))
       } else {
         p <- ggplot2::ggplot(patient_age_df,
                              ggplot2::aes(x = age, y = patient_mean)) +
           ggplot2::geom_point(alpha = 0.5, size = 2) +
-          ggplot2::geom_smooth(method = "lm", se = TRUE, color = "grey30",
+          ggplot2::geom_smooth(method = "lm", formula = y ~ x, se = TRUE, color = "grey30",
                                linetype = "dashed", linewidth = 0.8)
       }
 
@@ -5125,6 +5314,11 @@ generate_clinical_parameter_figures <- function(plot_df, output_dir, cfg) {
       # =====================================================================
       # Significance heatmap: -log10(BH-adjusted p) with star overlays
       # =====================================================================
+      # Guard: need at least 2 rows and 2 columns with non-zero variance
+      row_vars <- apply(neglogp_mat, 1, var, na.rm = TRUE)
+      valid_rows <- !is.na(row_vars) & row_vars > 0
+      can_scale_rows <- sum(valid_rows) >= 2 && n_vars >= 2
+
       path_sig <- file.path(output_dir, "clinical_params_summary_heatmap.pdf")
       grDevices::pdf(path_sig,
                      width = max(8, n_vars * 1.2 + 3),
@@ -5133,16 +5327,17 @@ generate_clinical_parameter_figures <- function(plot_df, output_dir, cfg) {
         pheatmap::pheatmap(
           neglogp_mat,
           color = viridis::viridis(100, option = "D"),
-          scale = "row",
-          cluster_rows = TRUE,
-          cluster_cols = TRUE,
+          scale = if (can_scale_rows) "row" else "none",
+          cluster_rows = n_metrics >= 3,
+          cluster_cols = n_vars >= 3,
           display_numbers = sig_mat,
           number_color = "black",
           fontsize_number = 10,
           fontsize_row = 8,
           fontsize_col = 9,
-          main = sprintf("Clinical Variable Associations with Network Metrics (%s)\n[-log10(p_adj), Z-scored by metric, stars = BH significance]",
-                         tissue_label),
+          main = sprintf("Clinical Variable Associations with Network Metrics (%s)\n[-log10(p_adj)%s, stars = BH significance]",
+                         tissue_label,
+                         if (can_scale_rows) ", Z-scored by metric" else ""),
           angle_col = 45
         )
       }, error = function(e) {
@@ -5163,8 +5358,8 @@ generate_clinical_parameter_figures <- function(plot_df, output_dir, cfg) {
           eta2_mat,
           color = viridis::viridis(100, option = "D"),
           scale = "none",
-          cluster_rows = TRUE,
-          cluster_cols = TRUE,
+          cluster_rows = n_metrics >= 3,
+          cluster_cols = n_vars >= 3,
           display_numbers = sig_mat,
           number_color = "black",
           fontsize_number = 10,
@@ -5187,20 +5382,25 @@ generate_clinical_parameter_figures <- function(plot_df, output_dir, cfg) {
       grDevices::pdf(path_zscore,
                      width = max(8, n_vars * 1.2 + 3),
                      height = max(6, n_metrics * 0.4 + 2))
+      # Recheck row variance on eta2 matrix
+      eta2_row_vars <- apply(eta2_mat, 1, var, na.rm = TRUE)
+      can_scale_eta2 <- sum(!is.na(eta2_row_vars) & eta2_row_vars > 0) >= 2 && n_vars >= 2
+
       tryCatch({
         pheatmap::pheatmap(
           eta2_mat,
           color = viridis::viridis(100, option = "D"),
-          scale = "row",
-          cluster_rows = TRUE,
-          cluster_cols = TRUE,
+          scale = if (can_scale_eta2) "row" else "none",
+          cluster_rows = n_metrics >= 3,
+          cluster_cols = n_vars >= 3,
           display_numbers = sig_mat,
           number_color = "black",
           fontsize_number = 10,
           fontsize_row = 8,
           fontsize_col = 9,
-          main = sprintf("Effect Sizes: All Clinical Variables vs Network Metrics (%s)\n[Z-scored by metric, stars = BH significance]",
-                         tissue_label),
+          main = sprintf("Effect Sizes: All Clinical Variables vs Network Metrics (%s)\n[%s, stars = BH significance]",
+                         tissue_label,
+                         if (can_scale_eta2) "Z-scored by metric" else "Raw eta-sq"),
           angle_col = 45
         )
       }, error = function(e) {
@@ -5417,11 +5617,17 @@ generate_bimodal_investigation <- function(plot_df, prediction_results, output_d
       if (nrow(age_df) >= 10) {
         binary_cols <- get_colors("binary_outcome", cfg)
 
+        # Convert numeric actual_outcome to factor for discrete scale
+        age_df <- age_df %>%
+          dplyr::mutate(outcome_label = factor(
+            ifelse(actual_outcome == 1, "Non-Stable", "Stable"),
+            levels = c("Stable", "Non-Stable")))
+
         p <- ggplot2::ggplot(age_df,
                              ggplot2::aes(x = age, y = predicted_prob,
-                                          color = actual_outcome)) +
+                                          color = outcome_label)) +
           ggplot2::geom_point(size = 3, alpha = 0.7) +
-          ggplot2::geom_smooth(method = "lm", se = TRUE, color = "grey30",
+          ggplot2::geom_smooth(method = "lm", formula = y ~ x, se = TRUE, color = "grey30",
                                linetype = "dashed", linewidth = 0.8) +
           ggplot2::geom_hline(yintercept = prediction_results$optimal_threshold,
                               linetype = "dashed", color = "grey50") +
@@ -5756,6 +5962,12 @@ generate_representative_network_figures <- function(plot_df, cfg, output_dir) {
   # 2. Setup for network visualization
   # ===========================================================================
 
+  # Cache directory for pre-computed layouts and visualization data.
+  # Layout computation (FR, KK, DrL) is the dominant cost; caching avoids
+  # redundant re-computation when the underlying network files haven't changed.
+  viz_cache_dir <- file.path(output_dir, ".cache")
+  dir.create(viz_cache_dir, recursive = TRUE, showWarnings = FALSE)
+
   # Define network directory
   network_dir <- file.path(cfg$paths$processed_dir, "Networks")
 
@@ -5888,6 +6100,70 @@ generate_representative_network_figures <- function(plot_df, cfg, output_dir) {
     layout
   }
 
+  # Helper: load or compute visualization data (subgraph + layout + metrics)
+  # for a single network file.  Cache is keyed on the network file's
+
+  # modification time and the target node count, so it auto-invalidates
+  # when the network is rebuilt or the visualization target changes.
+  load_or_compute_viz <- function(network_file, target_nodes, force_exact = FALSE) {
+    g <- load_network_graph(network_file)
+    if (is.null(g)) return(NULL)
+
+    net_mtime <- as.numeric(file.mtime(network_file))
+    cache_key <- sprintf("%s_%d_%s",
+                         tools::file_path_sans_ext(basename(network_file)),
+                         target_nodes, force_exact)
+    cache_file <- file.path(viz_cache_dir, paste0(cache_key, ".rds"))
+
+    # Try loading from cache
+    if (file.exists(cache_file)) {
+      cached <- tryCatch(readRDS(cache_file), error = function(e) NULL)
+      if (!is.null(cached) && !is.null(cached$mtime) &&
+          isTRUE(abs(cached$mtime - net_mtime) < 1)) {
+        # Rebuild the igraph objects from edge lists (igraph objects
+        # survive serialisation but we verify vertex count as a sanity check)
+        if (!is.null(cached$g_viz) &&
+            igraph::vcount(cached$g_viz) == cached$viz_data$n_viz) {
+          log_message(sprintf("      Loaded cached layout for %s", basename(network_file)))
+          return(cached)
+        }
+      }
+    }
+
+    # Compute from scratch
+    viz_data <- prepare_viz_network(g, max_nodes = target_nodes,
+                                    force_exact = force_exact)
+    layout <- compute_layout(viz_data$g_viz)
+
+    modularity_val <- tryCatch({
+      igraph::modularity(igraph::cluster_louvain(g))
+    }, error = function(e) NA)
+    density_val <- igraph::edge_density(g)
+    n_communities <- tryCatch({
+      length(unique(igraph::membership(igraph::cluster_louvain(g))))
+    }, error = function(e) NA)
+
+    result <- list(
+      g_full = g,
+      g_viz = viz_data$g_viz,
+      layout = layout,
+      viz_data = viz_data,
+      metrics = list(
+        n_nodes = viz_data$full_n_nodes,
+        n_edges = viz_data$full_n_edges,
+        density = density_val,
+        modularity = modularity_val,
+        n_communities = n_communities
+      ),
+      mtime = net_mtime
+    )
+
+    # Save to cache (igraph objects serialise fine with saveRDS)
+    tryCatch(saveRDS(result, cache_file), error = function(e) NULL)
+
+    result
+  }
+
   # Helper function to plot a single network with improved visibility
 
   # Uses consistent solid outcome-based coloring for proper comparison
@@ -5986,34 +6262,24 @@ generate_representative_network_figures <- function(plot_df, cfg, output_dir) {
       network_file <- file.path(network_dir, sprintf("%s_tp00_%s_Network.rds", patient_id, tissue_type))
 
       tryCatch({
-        g <- load_network_graph(network_file)
-        if (is.null(g)) {
+        # Use cached layout + viz data when available
+        net_result <- load_or_compute_viz(network_file, target_nodes = 10000)
+        if (is.null(net_result)) {
           log_warning(sprintf("Could not load network for %s %s", patient_id, tissue_type))
           next
         }
 
-        # Prepare visualization subset
-        viz_data <- prepare_viz_network(g, max_nodes = 10000)
-        g_viz <- viz_data$g_viz
+        g_viz <- net_result$g_viz
+        layout <- net_result$layout
+        viz_data <- net_result$viz_data
+        modularity_val <- net_result$metrics$modularity
+        density_val <- net_result$metrics$density
+        n_communities <- net_result$metrics$n_communities
 
         if (viz_data$full_n_nodes > 10000) {
           log_message(sprintf("    %s %s: %d nodes -> %d for visualization",
                               patient_id, tissue_type, viz_data$full_n_nodes, viz_data$n_viz))
         }
-
-        # Compute layout
-        layout <- compute_layout(g_viz)
-
-        # Calculate metrics from FULL network
-        modularity_val <- tryCatch({
-          comm <- igraph::cluster_louvain(g)
-          igraph::modularity(comm)
-        }, error = function(e) NA)
-
-        density_val <- igraph::edge_density(g)
-        n_communities <- tryCatch({
-          length(unique(igraph::membership(igraph::cluster_louvain(g))))
-        }, error = function(e) NA)
 
         # Create figure
         fig_path <- file.path(output_dir, sprintf("network_%s_%s_%s.pdf",
@@ -6119,26 +6385,32 @@ generate_representative_network_figures <- function(plot_df, cfg, output_dir) {
     if (is.null(tissue_targets[[tissue_type]])) next
     target_nodes <- tissue_targets[[tissue_type]]
 
-    tissue_networks <- list()
-    tissue_metrics <- list()
-    tissue_viz_data <- list()
+    tissue_viz_results <- list()
 
     for (outcome in c("Stable", "Borderline", "Reject")) {
-      key <- paste0(outcome, "_", tissue_type)
-      if (!key %in% names(all_networks)) next
+      if (!outcome %in% names(representative_patients)) next
 
-      tissue_networks[[outcome]] <- all_networks[[key]]
-      tissue_metrics[[outcome]] <- all_metrics[[key]]
-      tissue_viz_data[[outcome]] <- prepare_viz_network(
-        all_networks[[key]], max_nodes = target_nodes, force_exact = TRUE
-      )
-      log_message(sprintf("      %s: %d nodes -> %d nodes for visualization",
-                          key, all_metrics[[key]]$n_nodes, tissue_viz_data[[outcome]]$n_viz))
+      patient_id <- representative_patients[[outcome]]$sample_id
+      network_file <- file.path(network_dir, sprintf("%s_tp00_%s_Network.rds", patient_id, tissue_type))
+      if (!file.exists(network_file)) next
+
+      # Use cached layout + viz data with tissue-specific target
+      net_result <- load_or_compute_viz(network_file, target_nodes = target_nodes,
+                                         force_exact = TRUE)
+      if (!is.null(net_result)) {
+        net_result$metrics$outcome <- outcome
+        net_result$metrics$tissue <- tissue_type
+        net_result$metrics$patient_id <- patient_id
+        tissue_viz_results[[outcome]] <- net_result
+        log_message(sprintf("      %s_%s: %d nodes -> %d nodes for visualization",
+                            outcome, tissue_type, net_result$metrics$n_nodes,
+                            net_result$viz_data$n_viz))
+      }
     }
 
-    if (length(tissue_networks) < 2) next
+    if (length(tissue_viz_results) < 2) next
 
-    viz_node_counts <- sapply(tissue_viz_data, function(x) x$n_viz)
+    viz_node_counts <- sapply(tissue_viz_results, function(x) x$viz_data$n_viz)
     log_message(sprintf("    %s visualization node counts: %s",
                         tissue_type, paste(names(viz_node_counts), "=", viz_node_counts, collapse = ", ")))
 
@@ -6146,17 +6418,15 @@ generate_representative_network_figures <- function(plot_df, cfg, output_dir) {
     comparison_path <- file.path(output_dir, sprintf("network_comparison_%s.pdf", tolower(tissue_type)))
 
     pdf(comparison_path, width = 18, height = 7)
-    par(mfrow = c(1, length(tissue_networks)), mar = c(1, 1, 4, 1), bg = "white")
+    par(mfrow = c(1, length(tissue_viz_results)), mar = c(1, 1, 4, 1), bg = "white")
 
     for (outcome in c("Stable", "Borderline", "Reject")) {
-      if (!outcome %in% names(tissue_networks)) next
+      if (!outcome %in% names(tissue_viz_results)) next
 
-      viz_data <- tissue_viz_data[[outcome]]
-      g_viz <- viz_data$g_viz
-      metrics <- tissue_metrics[[outcome]]
-
-      # Compute layout
-      layout <- compute_layout(g_viz)
+      nr <- tissue_viz_results[[outcome]]
+      g_viz <- nr$g_viz
+      layout <- nr$layout
+      metrics <- nr$metrics
 
       # Plot with enhanced visibility (solid colors, low edge alpha)
       plot_network_enhanced(g_viz, layout, outcome)
@@ -6194,6 +6464,7 @@ generate_representative_network_figures <- function(plot_df, cfg, output_dir) {
   if (length(representative_patients) >= 2) {
 
     # Compile metrics table for all 3 patients x 2 tissues
+    # Reuses cached network data (layout + metrics) when available
     metrics_table <- do.call(rbind, lapply(names(representative_patients), function(outcome) {
       patient_id <- representative_patients[[outcome]]$sample_id
 
@@ -6202,20 +6473,19 @@ generate_representative_network_figures <- function(plot_df, cfg, output_dir) {
         if (!file.exists(network_file)) return(NULL)
 
         tryCatch({
-          g <- load_network_graph(network_file)
-          if (is.null(g)) return(NULL)
+          net_result <- load_or_compute_viz(network_file, target_nodes = 10000)
+          if (is.null(net_result)) return(NULL)
+          g <- net_result$g_full
 
           data.frame(
             Outcome = outcome,
             Tissue = tissue_type,
             Patient = patient_id,
-            Nodes = igraph::vcount(g),
-            Edges = igraph::ecount(g),
-            Density = round(igraph::edge_density(g), 4),
+            Nodes = net_result$metrics$n_nodes,
+            Edges = net_result$metrics$n_edges,
+            Density = round(net_result$metrics$density, 4),
             Mean_Degree = round(mean(igraph::degree(g)), 2),
-            Modularity = round(tryCatch({
-              igraph::modularity(igraph::cluster_louvain(g))
-            }, error = function(e) NA), 3),
+            Modularity = round(net_result$metrics$modularity, 3),
             stringsAsFactors = FALSE
           )
         }, error = function(e) NULL)
@@ -6455,7 +6725,7 @@ generate_benchmarking_figures <- function(benchmark_results, output_dir) {
         ggplot2::geom_errorbar(ggplot2::aes(ymin = pmax(0, observed_rate - 1.96*se),
                                              ymax = pmin(1, observed_rate + 1.96*se)),
                                width = 0.02, alpha = 0.5) +
-        ggplot2::geom_smooth(method = "loess", se = TRUE, color = get_colors("model", cfg)["Network-Only"], alpha = 0.3) +
+        ggplot2::geom_smooth(method = "loess", formula = y ~ x, se = TRUE, color = get_colors("model", cfg)["Network-Only"], alpha = 0.3) +
         ggplot2::scale_x_continuous(limits = c(0, 1)) +
         ggplot2::scale_y_continuous(limits = c(0, 1)) +
         ggplot2::labs(
@@ -7466,8 +7736,8 @@ generate_network_clinical_pca <- function(unified_df, cfg, output_dir = NULL,
       ggplot2::scale_fill_manual(values = outcome_colors) +
       ggplot2::labs(
         title = "Principal Component Scores by Outcome",
-        subtitle = sprintf("Mixed-model: PC1 p=%.3f, PC2 p=%.3f",
-                           mixed_p_pc1, mixed_p_pc2),
+        subtitle = sprintf("PC1 %s, PC2 %s",
+                           format_test_p(mixed_p_pc1), format_test_p(mixed_p_pc2)),
         x = "Outcome",
         y = "PC Score"
       ) +
@@ -8144,99 +8414,100 @@ generate_network_clinical_pca <- function(unified_df, cfg, output_dir = NULL,
   # ---------------------------------------------------------------------------
   # 14e. PERMANOVA — Formal statistical test of group separation
   # ---------------------------------------------------------------------------
-  # Tests whether outcome, tissue, and timepoint significantly explain
-  # variation in the PCA-derived distance matrix.  Uses vegan::adonis2 if
-  # available; otherwise falls back to a simpler MANOVA-like approach.
+  # Tests whether each clinical factor individually explains significant
+  # variation in the PCA-derived distance matrix.  Uses vegan::adonis2
+  # with 9999 permutations.  BH correction applied across all univariate tests.
+  #
+  # CACHING: PERMANOVA with 9999 permutations is computationally expensive.
+  # Results are cached to an .rds file keyed by a fingerprint of the input
+  # data (dimensions, column sums, sample labels).  On subsequent runs the
+  # cache is reused if the fingerprint matches, avoiding redundant computation.
   tryCatch({
     permanova_results <- list()
 
     if (requireNamespace("vegan", quietly = TRUE)) {
+
+      # --- Build data fingerprint for PERMANOVA cache validation ---
+      # Captures matrix dimensions, column-level checksums, and sample identity
+      # so any change in input data (new samples, different metrics, re-scaling)
+      # automatically invalidates the cache.
+      permanova_cache_path <- file.path(summary_dir, "permanova_cache.rds")
+      permanova_fingerprint <- list(
+        n_rows       = nrow(pca_matrix_scaled),
+        n_cols       = ncol(pca_matrix_scaled),
+        col_names    = sort(colnames(pca_matrix_scaled)),
+        col_sums     = round(colSums(pca_matrix_scaled, na.rm = TRUE), 6),
+        sample_ids   = sort(pca_df$sample_label),
+        clinical_cols = sort(intersect(
+          c("outcome", "tissue", "timepoint", "etiology_category", "donor_type",
+            "prior_transplant", "pre_tx_dsa", "pra_class_i_cat", "pra_class_ii_cat",
+            "race", "hla_mismatch_cat", "induction", "age"),
+          names(pca_df)
+        ))
+      )
+
+      # Check for valid cached PERMANOVA results
+      permanova_cached <- FALSE
+      if (file.exists(permanova_cache_path)) {
+        cached <- tryCatch(readRDS(permanova_cache_path), error = function(e) NULL)
+        if (!is.null(cached) && !is.null(cached$fingerprint) &&
+            !is.null(cached$permanova_results)) {
+          fp <- cached$fingerprint
+          fp_match <- identical(fp$n_rows, permanova_fingerprint$n_rows) &&
+            identical(fp$n_cols, permanova_fingerprint$n_cols) &&
+            identical(fp$col_names, permanova_fingerprint$col_names) &&
+            identical(fp$sample_ids, permanova_fingerprint$sample_ids) &&
+            identical(fp$clinical_cols, permanova_fingerprint$clinical_cols) &&
+            isTRUE(all(abs(fp$col_sums - permanova_fingerprint$col_sums) < 1e-4))
+
+          if (fp_match) {
+            permanova_cached <- TRUE
+            permanova_results <- cached$permanova_results
+            log_message(sprintf(
+              "  Reusing cached PERMANOVA results (%d tests, %d samples)",
+              length(permanova_results), fp$n_rows
+            ))
+          } else {
+            log_message("  Cached PERMANOVA found but data fingerprint differs — re-running")
+          }
+        }
+      }
+
+      if (!permanova_cached) {
       # Use Euclidean distance on scaled PCA matrix
       dist_mat <- dist(pca_matrix_scaled, method = "euclidean")
 
-      # Build predictors data frame matching distance matrix row order
-      pred_df <- pca_df[, c("outcome", "tissue", "timepoint"), drop = FALSE]
-      pred_df$timepoint_f <- factor(pred_df$timepoint)
-
-      # Test each factor individually and combined
-      # Outcome
-      if (length(unique(pred_df$outcome)) >= 2) {
-        perm_outcome <- vegan::adonis2(dist_mat ~ outcome,
-                                        data = pred_df, permutations = 999)
-        permanova_results$outcome <- list(
-          R2 = perm_outcome$R2[1],
-          F_stat = perm_outcome$F[1],
-          p_value = perm_outcome$`Pr(>F)`[1]
-        )
-      }
-
-      # Tissue
-      if (length(unique(pred_df$tissue)) >= 2) {
-        perm_tissue <- vegan::adonis2(dist_mat ~ tissue,
-                                       data = pred_df, permutations = 999)
-        permanova_results$tissue <- list(
-          R2 = perm_tissue$R2[1],
-          F_stat = perm_tissue$F[1],
-          p_value = perm_tissue$`Pr(>F)`[1]
-        )
-      }
-
-      # Timepoint
-      if (length(unique(pred_df$timepoint_f)) >= 2) {
-        perm_timepoint <- vegan::adonis2(dist_mat ~ timepoint_f,
-                                          data = pred_df, permutations = 999)
-        permanova_results$timepoint <- list(
-          R2 = perm_timepoint$R2[1],
-          F_stat = perm_timepoint$F[1],
-          p_value = perm_timepoint$`Pr(>F)`[1]
-        )
-      }
-
-      # Combined model (outcome + tissue + timepoint)
-      has_all <- length(unique(pred_df$outcome)) >= 2 &&
-        length(unique(pred_df$tissue)) >= 2 &&
-        length(unique(pred_df$timepoint_f)) >= 2
-      if (has_all) {
-        perm_full <- vegan::adonis2(dist_mat ~ outcome + tissue + timepoint_f,
-                                     data = pred_df, permutations = 999)
-        n_terms <- nrow(perm_full) - 2  # exclude Residual and Total
-        for (t_idx in seq_len(n_terms)) {
-          term_name <- rownames(perm_full)[t_idx]
-          permanova_results[[paste0("full_", term_name)]] <- list(
-            R2 = perm_full$R2[t_idx],
-            F_stat = perm_full$F[t_idx],
-            p_value = perm_full$`Pr(>F)`[t_idx]
-          )
-        }
-      }
-
-      # Induction (if available)
-      if (has_induction && "induction" %in% names(pca_df)) {
-        ind_valid <- !is.na(pca_df$induction) & pca_df$induction != ""
-        if (sum(ind_valid) >= 20 &&
-            length(unique(pca_df$induction[ind_valid])) >= 2) {
-          dist_ind <- dist(pca_matrix_scaled[ind_valid, ], method = "euclidean")
-          pred_ind <- data.frame(induction = pca_df$induction[ind_valid])
-          perm_ind <- vegan::adonis2(dist_ind ~ induction,
-                                      data = pred_ind, permutations = 999)
-          permanova_results$induction <- list(
-            R2 = perm_ind$R2[1],
-            F_stat = perm_ind$F[1],
-            p_value = perm_ind$`Pr(>F)`[1]
-          )
-        }
-      }
-
-      # Clinical parameter PERMANOVA tests (SupplementalTable2 variables)
-      clinical_permanova_vars <- list(
+      # Exhaustive list of univariate PERMANOVA tests — all available clinical factors
+      univariate_permanova_vars <- list(
+        list(col = "outcome",           name = "outcome"),
+        list(col = "tissue",            name = "tissue"),
         list(col = "etiology_category", name = "etiology"),
-        list(col = "donor_type", name = "donor_type"),
-        list(col = "prior_transplant", name = "prior_transplant"),
-        list(col = "pre_tx_dsa", name = "pre_tx_dsa"),
-        list(col = "pra_class_i_cat", name = "pra_class_i")
+        list(col = "donor_type",        name = "living_donor"),
+        list(col = "prior_transplant",  name = "prior_transplant"),
+        list(col = "pre_tx_dsa",        name = "pre_tx_dsa"),
+        list(col = "pra_class_i_cat",   name = "pra_class_i"),
+        list(col = "pra_class_ii_cat",  name = "pra_class_ii"),
+        list(col = "race",              name = "race"),
+        list(col = "hla_mismatch_cat",  name = "hla_mismatch"),
+        list(col = "induction",         name = "induction"),
+        list(col = "age",               name = "age")
       )
 
-      for (cpv in clinical_permanova_vars) {
+      # Also add timepoint as factor
+      if ("timepoint" %in% names(pca_df) &&
+          length(unique(pca_df$timepoint)) >= 2) {
+        pred_tp <- data.frame(timepoint_f = factor(pca_df$timepoint))
+        perm_tp <- vegan::adonis2(dist_mat ~ timepoint_f,
+                                   data = pred_tp, permutations = 9999)
+        permanova_results$timepoint <- list(
+          R2 = perm_tp$R2[1],
+          F_stat = perm_tp$F[1],
+          p_value = perm_tp$`Pr(>F)`[1]
+        )
+      }
+
+      # Run univariate PERMANOVA for each clinical variable
+      for (cpv in univariate_permanova_vars) {
         if (cpv$col %in% names(pca_df)) {
           cpv_valid <- !is.na(pca_df[[cpv$col]]) & pca_df[[cpv$col]] != ""
           n_groups <- length(unique(pca_df[[cpv$col]][cpv_valid]))
@@ -8245,7 +8516,7 @@ generate_network_clinical_pca <- function(unified_df, cfg, output_dir = NULL,
               dist_cpv <- dist(pca_matrix_scaled[cpv_valid, ], method = "euclidean")
               pred_cpv <- data.frame(var = pca_df[[cpv$col]][cpv_valid])
               perm_cpv <- vegan::adonis2(dist_cpv ~ var,
-                                          data = pred_cpv, permutations = 999)
+                                          data = pred_cpv, permutations = 9999)
               permanova_results[[cpv$name]] <- list(
                 R2 = perm_cpv$R2[1],
                 F_stat = perm_cpv$F[1],
@@ -8256,25 +8527,72 @@ generate_network_clinical_pca <- function(unified_df, cfg, output_dir = NULL,
         }
       }
 
-      # Create PERMANOVA summary bar chart
+      # Combined model (outcome + tissue + timepoint) — kept for backwards compat
+      pred_df <- pca_df[, c("outcome", "tissue", "timepoint"), drop = FALSE]
+      pred_df$timepoint_f <- factor(pred_df$timepoint)
+      has_all <- length(unique(pred_df$outcome)) >= 2 &&
+        length(unique(pred_df$tissue)) >= 2 &&
+        length(unique(pred_df$timepoint_f)) >= 2
+      if (has_all) {
+        perm_full <- vegan::adonis2(dist_mat ~ outcome + tissue + timepoint_f,
+                                     data = pred_df, permutations = 9999,
+                                     by = "margin")
+        n_terms <- nrow(perm_full) - 2
+        for (t_idx in seq_len(n_terms)) {
+          term_name <- rownames(perm_full)[t_idx]
+          permanova_results[[paste0("full_", term_name)]] <- list(
+            R2 = perm_full$R2[t_idx],
+            F_stat = perm_full$F[t_idx],
+            p_value = perm_full$`Pr(>F)`[t_idx]
+          )
+        }
+      }
+
+      # Save PERMANOVA cache
+      saveRDS(list(fingerprint = permanova_fingerprint,
+                   permanova_results = permanova_results),
+              permanova_cache_path)
+      log_message(sprintf("  PERMANOVA computed and cached (%d tests)", length(permanova_results)))
+      } # end if (!permanova_cached)
+
+      # Create PERMANOVA summary bar chart with BH correction
       if (length(permanova_results) >= 2) {
-        # Filter to individual-factor results only (not full_*)
+        # Proper label mapping for clinical variables (handles acronyms)
+        permanova_label_map <- c(
+          outcome        = "Outcome",
+          timepoint      = "Timepoint",
+          tissue         = "Tissue",
+          etiology       = "Etiology",
+          living_donor   = "Living Donor",
+          prior_transplant = "Prior Transplant",
+          pre_tx_dsa     = "Pre-Tx DSA",
+          pra_class_i    = "PRA Class I",
+          pra_class_ii   = "PRA Class II",
+          race           = "Race",
+          hla_mismatch   = "HLA Mismatch",
+          induction      = "Induction",
+          age            = "Age"
+        )
+
         individual_names <- setdiff(names(permanova_results),
                                      grep("^full_", names(permanova_results), value = TRUE))
         perm_df <- purrr::map_dfr(individual_names, function(nm) {
           r <- permanova_results[[nm]]
           tibble::tibble(
-            Factor = tools::toTitleCase(nm),
+            Factor = if (nm %in% names(permanova_label_map)) permanova_label_map[[nm]]
+                     else tools::toTitleCase(gsub("_", " ", nm)),
             R2 = r$R2,
             F_stat = r$F_stat,
             p_value = r$p_value
           )
         }) %>%
           dplyr::mutate(
+            p_adj = p.adjust(p_value, method = "BH"),
             sig_label = dplyr::case_when(
-              p_value < 0.001 ~ "***",
-              p_value < 0.01  ~ "**",
-              p_value < 0.05  ~ "*",
+              p_adj < 0.001 ~ "***",
+              p_adj < 0.01  ~ "**",
+              p_adj < 0.05  ~ "*",
+              p_adj < 0.1   ~ "\u2020",
               TRUE ~ "ns"
             ),
             Factor = factor(Factor, levels = Factor[order(R2)])
@@ -8282,27 +8600,29 @@ generate_network_clinical_pca <- function(unified_df, cfg, output_dir = NULL,
 
         p_permanova <- ggplot2::ggplot(perm_df,
                                          ggplot2::aes(x = R2 * 100, y = Factor)) +
-          ggplot2::geom_col(ggplot2::aes(fill = p_value < 0.05),
+          ggplot2::geom_col(ggplot2::aes(fill = p_adj < 0.05),
                              alpha = 0.85, width = 0.6) +
           ggplot2::geom_text(ggplot2::aes(
-            label = sprintf("R\u00B2=%.1f%%, F=%.1f, p=%s %s",
+            label = sprintf("R\u00B2=%.1f%%, F=%.1f, p=%s, q=%s %s",
                             R2 * 100, F_stat,
                             ifelse(p_value < 0.001, "<0.001",
                                    sprintf("%.3f", p_value)),
+                            ifelse(p_adj < 0.001, "<0.001",
+                                   sprintf("%.3f", p_adj)),
                             sig_label)
-          ), hjust = -0.05, size = 3.2) +
+          ), hjust = -0.05, size = 2.8) +
           ggplot2::scale_fill_manual(
             values = c("TRUE" = "#0072B2", "FALSE" = "#999999"),
-            labels = c("TRUE" = "p < 0.05", "FALSE" = "Not sig."),
-            name = "Significance"
+            labels = c("TRUE" = "q < 0.05", "FALSE" = "Not sig."),
+            name = "Significance (BH-adjusted)"
           ) +
           ggplot2::scale_x_continuous(
-            limits = c(0, max(perm_df$R2 * 100) * 2.5),
+            limits = c(0, max(perm_df$R2 * 100) * 1.5),
             expand = c(0, 0)
           ) +
           ggplot2::labs(
-            title = "PERMANOVA: Variance Explained by Clinical Factors",
-            subtitle = sprintf("999 permutations on Euclidean distance | %s metrics | n = %d samples",
+            title = "PERMANOVA: Variance Explained by Clinical Factors (Univariate)",
+            subtitle = sprintf("9999 permutations, Euclidean distance | %s metrics | n = %d samples | BH-adjusted",
                                metric_type, nrow(pca_df)),
             x = expression("Variance Explained (R"^2*" %)"),
             y = "Factor"
@@ -8310,17 +8630,18 @@ generate_network_clinical_pca <- function(unified_df, cfg, output_dir = NULL,
           theme_tcr()
 
         path <- file.path(summary_dir, "pca_permanova_summary.pdf")
-        save_plot(path, p_permanova, width = 10, height = max(4, length(individual_names) * 1.2))
+        save_plot(path, p_permanova, width = 11,
+                  height = max(5, length(individual_names) * 0.8))
         results$figures$permanova <- path
 
         # Save PERMANOVA results CSV
-        write.csv(perm_df %>% dplyr::select(-sig_label),
+        write.csv(perm_df %>% dplyr::select(Factor, R2, F_stat, p_value, p_adj),
                   file.path(summary_dir, "pca_permanova_results.csv"),
                   row.names = FALSE)
-        log_message(sprintf("  PERMANOVA: %s",
-                            paste(sprintf("%s R\u00B2=%.1f%% p=%.3f",
+        log_message(sprintf("  PERMANOVA (univariate, 9999 perms, BH): %s",
+                            paste(sprintf("%s R\u00B2=%.1f%% q=%.3f",
                                           perm_df$Factor, perm_df$R2 * 100,
-                                          perm_df$p_value), collapse = " | ")))
+                                          perm_df$p_adj), collapse = " | ")))
       }
     } else {
       log_message("  vegan package not available - skipping PERMANOVA")
@@ -8557,9 +8878,9 @@ generate_network_clinical_pca <- function(unified_df, cfg, output_dir = NULL,
           ggplot2::scale_fill_manual(values = outcome_colors) +
           ggplot2::labs(
             title = sprintf("%s Score by Outcome: %s", pc_name, tiss),
-            subtitle = sprintf("%s metrics | %.1f%% variance explained | Mixed p = %.3f | n = %d",
+            subtitle = sprintf("%s metrics | %.1f%% variance explained | %s | n = %d",
                                metric_type, var_explained[pc_i],
-                               mixed_p_single, nrow(pc_data)),
+                               format_test_p(mixed_p_single), nrow(pc_data)),
             x = "Clinical Outcome",
             y = sprintf("%s Score", pc_name)
           ) +
@@ -8658,9 +8979,9 @@ generate_network_clinical_pca <- function(unified_df, cfg, output_dir = NULL,
           ggplot2::scale_fill_manual(values = tissue_colors) +
           ggplot2::labs(
             title = sprintf("%s Score by Tissue", pc_name),
-            subtitle = sprintf("%s metrics | %.1f%% variance explained | Mixed p = %.3f | n = %d",
+            subtitle = sprintf("%s metrics | %.1f%% variance explained | %s | n = %d",
                                metric_type, var_explained[pc_i],
-                               mixed_p_tissue_single, nrow(pc_tissue_data)),
+                               format_test_p(mixed_p_tissue_single), nrow(pc_tissue_data)),
             x = "Tissue",
             y = sprintf("%s Score", pc_name)
           ) +
@@ -8779,9 +9100,9 @@ generate_network_clinical_pca <- function(unified_df, cfg, output_dir = NULL,
             ggplot2::scale_fill_manual(values = ind_color_map) +
             ggplot2::labs(
               title = sprintf("%s Score by Induction Therapy", pc_name),
-              subtitle = sprintf("%s metrics | %.1f%% variance | Mixed p = %.3f | n = %d",
+              subtitle = sprintf("%s metrics | %.1f%% variance | %s | n = %d",
                                  metric_type, var_explained[pc_i],
-                                 mixed_p_ind, nrow(pc_ind_data)),
+                                 format_test_p(mixed_p_ind), nrow(pc_ind_data)),
               x = "Induction Therapy",
               y = sprintf("%s Score", pc_name)
             ) +
@@ -8874,9 +9195,9 @@ generate_network_clinical_pca <- function(unified_df, cfg, output_dir = NULL,
               ggplot2::scale_fill_manual(values = ind_color_map) +
               ggplot2::labs(
                 title = sprintf("%s Score by Induction: %s", pc_name, tiss),
-                subtitle = sprintf("%s metrics | %.1f%% var | Mixed p = %.3f | n = %d",
+                subtitle = sprintf("%s metrics | %.1f%% var | %s | n = %d",
                                    metric_type, var_explained[pc_i],
-                                   mixed_p_ti, nrow(pc_ti_data)),
+                                   format_test_p(mixed_p_ti), nrow(pc_ti_data)),
                 x = "Induction Therapy",
                 y = sprintf("%s Score", pc_name)
               ) +
@@ -9081,7 +9402,7 @@ generate_network_clinical_pca <- function(unified_df, cfg, output_dir = NULL,
           mixed_p_pc <- tryCatch({
             compute_mixed_p(scores_valid, pc, cov$col)
           }, error = function(e) NA_real_)
-          if (!is.na(mixed_p_pc)) sprintf("p = %.4f", mixed_p_pc) else ""
+          if (!is.na(mixed_p_pc)) format_test_p(mixed_p_pc, "%.4f") else ""
         })
 
         # Create facet labels with p-values
@@ -9231,53 +9552,116 @@ generate_network_clinical_pca <- function(unified_df, cfg, output_dir = NULL,
   # ---------------------------------------------------------------------------
   # Quantify which clinical variables are the dominant contributors to the
   # PCA variation using PERMANOVA R2 decomposition and variable importance.
+  #
+  # CACHING: The combined marginal PERMANOVA is cached alongside the
+  # univariate PERMANOVA using the same data fingerprint.
   tryCatch({
     driver_results <- list()
 
-    # a) Combined PERMANOVA with all clinical variables
+    # a) Combined PERMANOVA with all available clinical variables
+    #    Uses marginal (Type III-like) decomposition so each variable's R2
+    #    is adjusted for all others.  9999 permutations for stable p-values.
+    #    BH correction applied across all variables tested.
     if (requireNamespace("vegan", quietly = TRUE)) {
       # Recompute distance matrix (may not be in scope from earlier tryCatch)
       dist_mat <- dist(pca_matrix_scaled, method = "euclidean")
 
-      # Build predictor dataframe with all available clinical variables
+      # Exhaustive list of clinical variables available in SupplementalTable2
       driver_vars <- list(
-        list(col = "outcome", label = "Outcome"),
-        list(col = "tissue", label = "Tissue"),
-        list(col = "etiology_category", label = "Etiology"),
-        list(col = "donor_type", label = "Donor Type"),
-        list(col = "prior_transplant", label = "Prior Transplant"),
-        list(col = "pre_tx_dsa", label = "Pre-Tx DSA"),
-        list(col = "pra_class_i_cat", label = "PRA Class I")
+        list(col = "outcome",           label = "Outcome",          type = "categorical"),
+        list(col = "tissue",            label = "Tissue",           type = "categorical"),
+        list(col = "etiology_category", label = "Etiology",         type = "categorical"),
+        list(col = "donor_type",        label = "Living Donor",     type = "categorical"),
+        list(col = "prior_transplant",  label = "Prior Transplant", type = "categorical"),
+        list(col = "pre_tx_dsa",        label = "Pre-Tx DSA",       type = "categorical"),
+        list(col = "pra_class_i_cat",   label = "PRA Class I",      type = "categorical"),
+        list(col = "pra_class_ii_cat",  label = "PRA Class II",     type = "categorical"),
+        list(col = "race",              label = "Race",             type = "categorical"),
+        list(col = "hla_mismatch_cat",  label = "HLA Mismatch",    type = "categorical"),
+        list(col = "induction",         label = "Induction",        type = "categorical"),
+        list(col = "age",               label = "Age",              type = "continuous")
       )
 
-      # Filter to variables with >=2 groups and sufficient data
+      # Build predictor dataframe — handle NAs per-variable rather than
+      # requiring all(valid) which silently drops variables with any NA.
+      # Strategy: identify rows complete across ALL candidate variables,
+      # then run the combined model on that complete subset.
       pred_combined <- data.frame(row.names = seq_len(nrow(pca_df)))
       valid_driver_labels <- c()
+      per_var_valid <- rep(TRUE, nrow(pca_df))
 
       for (dv in driver_vars) {
         if (dv$col %in% names(pca_df)) {
           vals <- pca_df[[dv$col]]
           valid <- !is.na(vals) & vals != ""
           n_groups <- length(unique(vals[valid]))
-          if (all(valid) && n_groups >= 2) {
+          # Require >=2 groups and >=90% non-missing (don't include nearly-empty variables)
+          if (sum(valid) >= 0.90 * nrow(pca_df) && n_groups >= 2) {
             pred_combined[[dv$label]] <- vals
             valid_driver_labels <- c(valid_driver_labels, dv$label)
+            per_var_valid <- per_var_valid & valid
+          } else if (n_groups >= 2) {
+            log_message(sprintf("    PERMANOVA: skipping %s (%.0f%% complete, %d groups)",
+                                dv$label, 100 * mean(valid), n_groups))
           }
         }
       }
 
-      if (length(valid_driver_labels) >= 2) {
-        # Run combined PERMANOVA (marginal = Type III-like)
-        formula_str <- paste("dist_mat ~",
+      # Restrict to complete cases across all included variables
+      complete_idx <- per_var_valid
+      n_complete <- sum(complete_idx)
+      log_message(sprintf("    PERMANOVA: %d/%d samples complete for %d variables",
+                          n_complete, nrow(pca_df), length(valid_driver_labels)))
+
+      if (length(valid_driver_labels) >= 2 && n_complete >= 30) {
+
+        # --- Check for cached combined PERMANOVA results ---
+        driver_cache_path <- file.path(summary_dir, "permanova_driver_cache.rds")
+        driver_cached <- FALSE
+        if (exists("permanova_fingerprint") && file.exists(driver_cache_path)) {
+          cached_drv <- tryCatch(readRDS(driver_cache_path), error = function(e) NULL)
+          if (!is.null(cached_drv) && !is.null(cached_drv$driver_results) &&
+              !is.null(cached_drv$fingerprint)) {
+            fp <- cached_drv$fingerprint
+            fp_match <- identical(fp$n_rows, permanova_fingerprint$n_rows) &&
+              identical(fp$n_cols, permanova_fingerprint$n_cols) &&
+              identical(fp$col_names, permanova_fingerprint$col_names) &&
+              identical(fp$sample_ids, permanova_fingerprint$sample_ids) &&
+              identical(fp$clinical_cols, permanova_fingerprint$clinical_cols) &&
+              isTRUE(all(abs(fp$col_sums - permanova_fingerprint$col_sums) < 1e-4)) &&
+              identical(sort(cached_drv$valid_driver_labels), sort(valid_driver_labels)) &&
+              identical(cached_drv$n_complete, n_complete)
+
+            if (fp_match) {
+              driver_cached <- TRUE
+              driver_results <- cached_drv$driver_results
+              log_message(sprintf(
+                "  Reusing cached combined PERMANOVA driver results (%d variables, %d samples)",
+                length(driver_results), n_complete
+              ))
+            } else {
+              log_message("  Cached driver PERMANOVA found but data differs — re-running")
+            }
+          }
+        }
+
+        if (!driver_cached) {
+        dist_mat_complete <- dist(pca_matrix_scaled[complete_idx, ], method = "euclidean")
+        pred_complete <- pred_combined[complete_idx, , drop = FALSE]
+
+        # Run combined PERMANOVA (marginal = Type III-like, 9999 permutations)
+        formula_str <- paste("dist_mat_complete ~",
                              paste(paste0("`", valid_driver_labels, "`"),
                                    collapse = " + "))
         perm_combined <- vegan::adonis2(as.formula(formula_str),
-                                         data = pred_combined,
-                                         permutations = 999, by = "margin")
+                                         data = pred_complete,
+                                         permutations = 9999, by = "margin")
 
         # Extract per-variable R2
         n_terms <- length(valid_driver_labels)
+        raw_p_values <- numeric(n_terms)
         for (i in seq_len(n_terms)) {
+          raw_p_values[i] <- perm_combined$`Pr(>F)`[i]
           driver_results[[valid_driver_labels[i]]] <- list(
             R2 = perm_combined$R2[i],
             F_stat = perm_combined$F[i],
@@ -9285,17 +9669,36 @@ generate_network_clinical_pca <- function(unified_df, cfg, output_dir = NULL,
           )
         }
 
+        # BH correction across all variables tested
+        p_adj <- p.adjust(raw_p_values, method = "BH")
+        for (i in seq_len(n_terms)) {
+          driver_results[[valid_driver_labels[i]]]$p_adj <- p_adj[i]
+        }
+
+        # Save combined driver PERMANOVA cache
+        if (exists("permanova_fingerprint")) {
+          saveRDS(list(fingerprint = permanova_fingerprint,
+                       driver_results = driver_results,
+                       valid_driver_labels = valid_driver_labels,
+                       n_complete = n_complete),
+                  driver_cache_path)
+          log_message(sprintf("  Combined PERMANOVA computed and cached (%d variables)",
+                              length(driver_results)))
+        }
+        } # end if (!driver_cached)
+
         # Create driver comparison bar chart
         driver_df <- purrr::map_dfr(names(driver_results), function(nm) {
           r <- driver_results[[nm]]
           tibble::tibble(Variable = nm, R2 = r$R2, F_stat = r$F_stat,
-                         p_value = r$p_value)
+                         p_value = r$p_value, p_adj = r$p_adj)
         }) %>%
           dplyr::mutate(
             sig_label = dplyr::case_when(
-              p_value < 0.001 ~ "***",
-              p_value < 0.01  ~ "**",
-              p_value < 0.05  ~ "*",
+              p_adj < 0.001 ~ "***",
+              p_adj < 0.01  ~ "**",
+              p_adj < 0.05  ~ "*",
+              p_adj < 0.1   ~ "\u2020",
               TRUE ~ "ns"
             ),
             Variable = factor(Variable, levels = Variable[order(R2)])
@@ -9303,38 +9706,49 @@ generate_network_clinical_pca <- function(unified_df, cfg, output_dir = NULL,
 
         p_driver <- ggplot2::ggplot(driver_df,
                                     ggplot2::aes(x = R2 * 100, y = Variable)) +
-          ggplot2::geom_col(ggplot2::aes(fill = p_value < 0.05),
+          ggplot2::geom_col(ggplot2::aes(fill = p_adj < 0.05),
                             alpha = 0.85, width = 0.6) +
           ggplot2::geom_text(ggplot2::aes(
-            label = sprintf("R\u00B2=%.1f%%, p=%s %s",
+            label = sprintf("R\u00B2=%.1f%%, p=%s, q=%s %s",
                             R2 * 100,
                             ifelse(p_value < 0.001, "<0.001",
                                    sprintf("%.3f", p_value)),
+                            ifelse(p_adj < 0.001, "<0.001",
+                                   sprintf("%.3f", p_adj)),
                             sig_label)
-          ), hjust = -0.05, size = 3.2) +
+          ), hjust = -0.05, size = 3.0) +
           ggplot2::scale_fill_manual(
             values = c("TRUE" = "#0072B2", "FALSE" = "#999999"),
-            labels = c("TRUE" = "p < 0.05", "FALSE" = "Not sig."),
-            name = "Significance"
+            labels = c("TRUE" = "q < 0.05", "FALSE" = "Not sig."),
+            name = "Significance (BH-adjusted)"
           ) +
           ggplot2::scale_x_continuous(
-            limits = c(0, max(driver_df$R2 * 100) * 2.5),
+            limits = c(0, max(driver_df$R2 * 100) * 3.5),
             expand = c(0, 0)
           ) +
           ggplot2::labs(
             title = "Clinical Drivers of Network Topology Variation",
-            subtitle = sprintf("Combined PERMANOVA (marginal R\u00B2) | %s metrics | n = %d",
-                               metric_type, nrow(pca_df)),
+            subtitle = sprintf("Combined PERMANOVA (marginal R\u00B2, 9999 permutations) | %s metrics | n = %d",
+                               metric_type, n_complete),
             x = expression("Marginal Variance Explained (R"^2*" %)"),
             y = "Clinical Variable"
           ) +
           theme_tcr()
 
         path <- file.path(summary_dir, "pca_clinical_driver_permanova.pdf")
-        save_plot(path, p_driver, width = 10,
-                  height = max(4, length(valid_driver_labels) * 1.0))
+        save_plot(path, p_driver, width = 11,
+                  height = max(5, length(valid_driver_labels) * 0.8))
         results$figures$clinical_driver_permanova <- path
-        log_message("  Saved clinical driver PERMANOVA analysis")
+
+        # Save full PERMANOVA results CSV (raw + adjusted p-values)
+        write.csv(driver_df %>% dplyr::select(Variable, R2, F_stat, p_value, p_adj, sig_label),
+                  file.path(summary_dir, "pca_clinical_driver_permanova_results.csv"),
+                  row.names = FALSE)
+
+        log_message(sprintf("  PERMANOVA (9999 perms, BH-adjusted): %s",
+                            paste(sprintf("%s R\u00B2=%.1f%% q=%.3f",
+                                          driver_df$Variable, driver_df$R2 * 100,
+                                          driver_df$p_adj), collapse = " | ")))
       }
     }
 
@@ -9357,12 +9771,6 @@ generate_network_clinical_pca <- function(unified_df, cfg, output_dir = NULL,
             vi_predictors <- c(vi_predictors, dv$label)
           }
         }
-      }
-
-      # Add age if available
-      if ("age" %in% names(pca_df) && !all(is.na(pca_df$age))) {
-        vi_df[["Age"]] <- pca_df$age
-        vi_predictors <- c(vi_predictors, "Age")
       }
 
       if (length(vi_predictors) >= 2) {
@@ -9476,19 +9884,52 @@ generate_network_clinical_pca <- function(unified_df, cfg, output_dir = NULL,
     if (requireNamespace("vegan", quietly = TRUE)) {
       n_pcs_decomp <- min(5, ncol(pca_result$rotation))
       pc_decomp_vars <- list(
-        list(col = "outcome", label = "Outcome", type = "categorical"),
-        list(col = "tissue", label = "Tissue", type = "categorical"),
-        list(col = "etiology_category", label = "Etiology", type = "categorical"),
-        list(col = "donor_type", label = "Donor Type", type = "categorical"),
-        list(col = "prior_transplant", label = "Prior Transplant", type = "categorical"),
-        list(col = "pre_tx_dsa", label = "Pre-Tx DSA", type = "categorical"),
-        list(col = "pra_class_i_cat", label = "PRA Class I", type = "categorical"),
-        list(col = "age", label = "Age", type = "continuous"),
-        list(col = "induction", label = "Induction", type = "categorical")
+        list(col = "outcome",           label = "Outcome",          type = "categorical"),
+        list(col = "tissue",            label = "Tissue",           type = "categorical"),
+        list(col = "etiology_category", label = "Etiology",         type = "categorical"),
+        list(col = "donor_type",        label = "Living Donor",     type = "categorical"),
+        list(col = "prior_transplant",  label = "Prior Transplant", type = "categorical"),
+        list(col = "pre_tx_dsa",        label = "Pre-Tx DSA",       type = "categorical"),
+        list(col = "pra_class_i_cat",   label = "PRA Class I",      type = "categorical"),
+        list(col = "pra_class_ii_cat",  label = "PRA Class II",     type = "categorical"),
+        list(col = "race",              label = "Race",             type = "categorical"),
+        list(col = "hla_mismatch_cat",  label = "HLA Mismatch",    type = "categorical"),
+        list(col = "induction",         label = "Induction",        type = "categorical"),
+        list(col = "age",               label = "Age",              type = "continuous")
       )
 
       decomp_records <- list()
 
+      # --- Check for cached per-PC decomposition results ---
+      perpc_cache_path <- file.path(summary_dir, "permanova_perpc_cache.rds")
+      perpc_cached <- FALSE
+      if (exists("permanova_fingerprint") && file.exists(perpc_cache_path)) {
+        cached_perpc <- tryCatch(readRDS(perpc_cache_path), error = function(e) NULL)
+        if (!is.null(cached_perpc) && !is.null(cached_perpc$decomp_records) &&
+            !is.null(cached_perpc$fingerprint)) {
+          fp <- cached_perpc$fingerprint
+          fp_match <- identical(fp$n_rows, permanova_fingerprint$n_rows) &&
+            identical(fp$n_cols, permanova_fingerprint$n_cols) &&
+            identical(fp$col_names, permanova_fingerprint$col_names) &&
+            identical(fp$sample_ids, permanova_fingerprint$sample_ids) &&
+            identical(fp$clinical_cols, permanova_fingerprint$clinical_cols) &&
+            isTRUE(all(abs(fp$col_sums - permanova_fingerprint$col_sums) < 1e-4)) &&
+            identical(cached_perpc$n_pcs, n_pcs_decomp)
+
+          if (fp_match) {
+            perpc_cached <- TRUE
+            decomp_records <- cached_perpc$decomp_records
+            log_message(sprintf(
+              "  Reusing cached per-PC PERMANOVA decomposition (%d records, %d PCs)",
+              length(decomp_records), n_pcs_decomp
+            ))
+          } else {
+            log_message("  Cached per-PC PERMANOVA found but data differs — re-running")
+          }
+        }
+      }
+
+      if (!perpc_cached) {
       for (pc_i in seq_len(n_pcs_decomp)) {
         pc_name <- paste0("PC", pc_i)
         if (!pc_name %in% names(scores)) next
@@ -9507,13 +9948,8 @@ generate_network_clinical_pca <- function(unified_df, cfg, output_dir = NULL,
           tryCatch({
             pc_dist <- dist(matrix(pc_scores[valid], ncol = 1))
             pred_df <- data.frame(var = vals[valid])
-            if (dv$type == "continuous") {
-              perm_res <- vegan::adonis2(pc_dist ~ var, data = pred_df,
-                                          permutations = 999)
-            } else {
-              perm_res <- vegan::adonis2(pc_dist ~ var, data = pred_df,
-                                          permutations = 999)
-            }
+            perm_res <- vegan::adonis2(pc_dist ~ var, data = pred_df,
+                                        permutations = 9999)
             perm_r2 <- perm_res$R2[1]
             perm_p <- perm_res$`Pr(>F)`[1]
           }, error = function(e) NULL)
@@ -9556,6 +9992,17 @@ generate_network_clinical_pca <- function(unified_df, cfg, output_dir = NULL,
           )
         }
       }
+
+      # Save per-PC PERMANOVA cache
+      if (exists("permanova_fingerprint")) {
+        saveRDS(list(fingerprint = permanova_fingerprint,
+                     decomp_records = decomp_records,
+                     n_pcs = n_pcs_decomp),
+                perpc_cache_path)
+        log_message(sprintf("  Per-PC PERMANOVA computed and cached (%d records)",
+                            length(decomp_records)))
+      }
+      } # end if (!perpc_cached)
 
       if (length(decomp_records) > 0) {
         decomp_df <- dplyr::bind_rows(decomp_records) %>%
@@ -9757,6 +10204,285 @@ generate_network_clinical_pca <- function(unified_df, cfg, output_dir = NULL,
       }
     }
   }, error = function(e) log_warning(sprintf("Per-PC decomposition failed: %s", e$message)))
+
+  # ---------------------------------------------------------------------------
+  # 14g-vi. METRIC-LEVEL CLINICAL DRIVER SPECIFICITY
+  # ---------------------------------------------------------------------------
+  # For each residualized metric, test which clinical factors significantly
+  # explain variation using individual univariate PERMANOVA on the metric
+  # distance matrix.  This directly answers: "Is modularity_resid driven by
+  # etiology, outcome, or PRA sensitization?" — without PCA indirection.
+  #
+  # Produces:
+  #   1. Heatmap of eta² (effect size) for metric × clinical factor
+  #   2. Specificity classification: each metric assigned to its dominant driver
+  #   3. CSV with full results
+  tryCatch({
+    if (requireNamespace("vegan", quietly = TRUE)) {
+
+      # Use the same driver_vars as the combined PERMANOVA (defined above)
+      specificity_vars <- list(
+        list(col = "outcome",           label = "Outcome",          type = "categorical"),
+        list(col = "tissue",            label = "Tissue",           type = "categorical"),
+        list(col = "etiology_category", label = "Etiology",         type = "categorical"),
+        list(col = "donor_type",        label = "Living Donor",     type = "categorical"),
+        list(col = "prior_transplant",  label = "Prior Transplant", type = "categorical"),
+        list(col = "pre_tx_dsa",        label = "Pre-Tx DSA",       type = "categorical"),
+        list(col = "pra_class_i_cat",   label = "PRA Class I",      type = "categorical"),
+        list(col = "pra_class_ii_cat",  label = "PRA Class II",     type = "categorical"),
+        list(col = "race",              label = "Race",             type = "categorical"),
+        list(col = "hla_mismatch_cat",  label = "HLA Mismatch",    type = "categorical"),
+        list(col = "induction",         label = "Induction",        type = "categorical"),
+        list(col = "age",               label = "Age",              type = "continuous")
+      )
+
+      # Filter to variables actually available in pca_df with >=2 groups
+      valid_spec_vars <- list()
+      for (sv in specificity_vars) {
+        if (sv$col %in% names(pca_df)) {
+          vals <- pca_df[[sv$col]]
+          valid <- !is.na(vals) & vals != ""
+          if (sum(valid) >= 10 && length(unique(vals[valid])) >= 2) {
+            valid_spec_vars[[length(valid_spec_vars) + 1]] <- sv
+          }
+        }
+      }
+
+      # Identify residualized metrics used in PCA
+      resid_in_pca <- pca_metrics_used
+
+      if (length(valid_spec_vars) >= 2 && length(resid_in_pca) >= 3) {
+
+        spec_records <- list()
+
+        # --- Check for cached per-metric specificity results ---
+        metric_spec_cache_path <- file.path(summary_dir, "permanova_metric_spec_cache.rds")
+        metric_spec_cached <- FALSE
+        if (exists("permanova_fingerprint") && file.exists(metric_spec_cache_path)) {
+          cached_spec <- tryCatch(readRDS(metric_spec_cache_path), error = function(e) NULL)
+          if (!is.null(cached_spec) && !is.null(cached_spec$spec_records) &&
+              !is.null(cached_spec$fingerprint)) {
+            fp <- cached_spec$fingerprint
+            fp_match <- identical(fp$n_rows, permanova_fingerprint$n_rows) &&
+              identical(fp$n_cols, permanova_fingerprint$n_cols) &&
+              identical(fp$col_names, permanova_fingerprint$col_names) &&
+              identical(fp$sample_ids, permanova_fingerprint$sample_ids) &&
+              identical(fp$clinical_cols, permanova_fingerprint$clinical_cols) &&
+              isTRUE(all(abs(fp$col_sums - permanova_fingerprint$col_sums) < 1e-4)) &&
+              identical(sort(cached_spec$metrics_used), sort(resid_in_pca))
+
+            if (fp_match) {
+              metric_spec_cached <- TRUE
+              spec_records <- cached_spec$spec_records
+              log_message(sprintf(
+                "  Reusing cached per-metric PERMANOVA specificity (%d records)",
+                length(spec_records)
+              ))
+            } else {
+              log_message("  Cached metric specificity PERMANOVA found but data differs — re-running")
+            }
+          }
+        }
+
+        if (!metric_spec_cached) {
+        for (metric in resid_in_pca) {
+          metric_vals <- pca_df[[metric]]
+
+          for (sv in valid_spec_vars) {
+            clin_vals <- pca_df[[sv$col]]
+            valid_idx <- !is.na(metric_vals) & !is.na(clin_vals) & clin_vals != ""
+            if (sum(valid_idx) < 10) next
+
+            tryCatch({
+              # Univariate PERMANOVA: Euclidean distance on single metric
+              met_dist <- dist(matrix(metric_vals[valid_idx], ncol = 1))
+              pred <- data.frame(var = clin_vals[valid_idx])
+              perm_res <- vegan::adonis2(met_dist ~ var, data = pred,
+                                          permutations = 9999)
+              r2 <- perm_res$R2[1]
+              f_val <- perm_res$F[1]
+              p_val <- perm_res$`Pr(>F)`[1]
+
+              # Also compute eta-squared from KW (or R² from lm for continuous)
+              if (sv$type == "categorical") {
+                kw <- kruskal.test(metric_vals[valid_idx] ~ factor(clin_vals[valid_idx]))
+                n_obs <- sum(valid_idx)
+                n_grp <- length(unique(clin_vals[valid_idx]))
+                eta_sq <- (kw$statistic - n_grp + 1) / (n_obs - n_grp)
+                eta_sq <- max(0, eta_sq)
+              } else {
+                fit <- lm(metric_vals[valid_idx] ~ as.numeric(clin_vals[valid_idx]))
+                eta_sq <- summary(fit)$r.squared
+              }
+
+              spec_records[[length(spec_records) + 1]] <- data.frame(
+                metric = metric,
+                clinical_var = sv$label,
+                PERMANOVA_R2 = r2,
+                PERMANOVA_F = f_val,
+                PERMANOVA_p = p_val,
+                eta_sq = eta_sq,
+                n = sum(valid_idx),
+                stringsAsFactors = FALSE
+              )
+            }, error = function(e) NULL)
+          }
+        }
+
+        # Save per-metric PERMANOVA cache
+        if (exists("permanova_fingerprint")) {
+          saveRDS(list(fingerprint = permanova_fingerprint,
+                       spec_records = spec_records,
+                       metrics_used = resid_in_pca),
+                  metric_spec_cache_path)
+          log_message(sprintf("  Per-metric PERMANOVA computed and cached (%d records)",
+                              length(spec_records)))
+        }
+        } # end if (!metric_spec_cached)
+
+        if (length(spec_records) > 0) {
+          spec_df <- dplyr::bind_rows(spec_records) %>%
+            dplyr::mutate(
+              # BH correction across ALL tests (metrics x variables)
+              p_adj = p.adjust(PERMANOVA_p, method = "BH"),
+              sig_label = dplyr::case_when(
+                p_adj < 0.001 ~ "***",
+                p_adj < 0.01  ~ "**",
+                p_adj < 0.05  ~ "*",
+                TRUE ~ ""
+              ),
+              metric_clean = gsub("_resid$", "", metric),
+              metric_clean = gsub("_", " ", metric_clean)
+            )
+
+          # --- HEATMAP: eta² for each metric × clinical variable ---
+          # Order metrics by max eta² across any variable (most driven at top)
+          metric_order <- spec_df %>%
+            dplyr::group_by(metric_clean) %>%
+            dplyr::summarise(max_eta = max(eta_sq, na.rm = TRUE), .groups = "drop") %>%
+            dplyr::arrange(dplyr::desc(max_eta))
+
+          spec_df$metric_clean <- factor(spec_df$metric_clean,
+                                          levels = rev(metric_order$metric_clean))
+
+          p_spec_heat <- ggplot2::ggplot(spec_df,
+                                          ggplot2::aes(x = clinical_var,
+                                                       y = metric_clean,
+                                                       fill = eta_sq * 100)) +
+            ggplot2::geom_tile(color = "white", linewidth = 0.5) +
+            ggplot2::geom_text(ggplot2::aes(
+              label = ifelse(sig_label != "",
+                             sprintf("%.1f%%\n%s", eta_sq * 100, sig_label),
+                             "")
+            ), size = 2.2, color = "black", lineheight = 0.8) +
+            ggplot2::scale_fill_viridis_c(
+              option = "D", name = expression(eta^2 * " (%)"),
+              limits = c(0, NA)
+            ) +
+            ggplot2::labs(
+              title = "Metric-Level Clinical Driver Specificity",
+              subtitle = sprintf("Per-metric univariate PERMANOVA (9999 perms) | BH-adjusted | n = %d",
+                                 nrow(pca_df)),
+              x = "Clinical Variable",
+              y = "Network Metric"
+            ) +
+            theme_tcr() +
+            ggplot2::theme(
+              axis.text.x = ggplot2::element_text(angle = 45, hjust = 1, size = 8),
+              axis.text.y = ggplot2::element_text(size = 7)
+            )
+
+          path_heat <- file.path(summary_dir, "pca_metric_clinical_specificity_heatmap.pdf")
+          save_plot(path_heat, p_spec_heat,
+                    width = max(10, length(valid_spec_vars) * 1.2),
+                    height = max(8, length(resid_in_pca) * 0.4))
+          results$figures$metric_specificity_heatmap <- path_heat
+
+          # --- DOMINANT DRIVER ASSIGNMENT ---
+          # For each metric, identify which clinical factor has the largest
+          # significant eta² — this is the metric's "dominant driver".
+          dominant <- spec_df %>%
+            dplyr::filter(p_adj < 0.05) %>%
+            dplyr::group_by(metric, metric_clean) %>%
+            dplyr::slice_max(order_by = eta_sq, n = 1, with_ties = FALSE) %>%
+            dplyr::ungroup() %>%
+            dplyr::select(metric, metric_clean, dominant_driver = clinical_var,
+                          driver_eta_sq = eta_sq, driver_p_adj = p_adj)
+
+          # Metrics with no significant driver
+          all_metrics_clean <- unique(spec_df$metric_clean)
+          undriven <- setdiff(levels(spec_df$metric_clean),
+                              as.character(dominant$metric_clean))
+          if (length(undriven) > 0) {
+            dominant <- dplyr::bind_rows(dominant,
+              data.frame(metric = NA, metric_clean = undriven,
+                         dominant_driver = "None", driver_eta_sq = 0,
+                         driver_p_adj = NA, stringsAsFactors = FALSE))
+          }
+
+          # Bar chart: count of metrics per dominant driver
+          driver_counts <- dominant %>%
+            dplyr::count(dominant_driver, name = "n_metrics") %>%
+            dplyr::arrange(dplyr::desc(n_metrics))
+
+          driver_color_map <- c(
+            "Outcome" = "#D55E00", "Etiology" = "#009E73",
+            "PRA Class I" = "#CC79A7", "PRA Class II" = "#E69F00",
+            "Induction" = "#0072B2", "Tissue" = "#56B4E9",
+            "Living Donor" = "#F0E442", "Prior Transplant" = "#999999",
+            "Pre-Tx DSA" = "#661100", "Race" = "#AA4499",
+            "HLA Mismatch" = "#332288", "Age" = "#88CCEE",
+            "None" = "#BBBBBB"
+          )
+          avail_colors <- driver_color_map[intersect(names(driver_color_map),
+                                                      driver_counts$dominant_driver)]
+
+          p_dom <- ggplot2::ggplot(driver_counts,
+                                   ggplot2::aes(x = n_metrics,
+                                                y = reorder(dominant_driver, n_metrics),
+                                                fill = dominant_driver)) +
+            ggplot2::geom_col(alpha = 0.85, width = 0.6, show.legend = FALSE) +
+            ggplot2::geom_text(ggplot2::aes(
+              label = sprintf("%d metrics", n_metrics)
+            ), hjust = -0.1, size = 3.5) +
+            ggplot2::scale_fill_manual(values = avail_colors, na.value = "#BBBBBB") +
+            ggplot2::scale_x_continuous(
+              limits = c(0, max(driver_counts$n_metrics) * 1.4),
+              expand = c(0, 0)
+            ) +
+            ggplot2::labs(
+              title = "Dominant Clinical Driver per Network Metric",
+              subtitle = "Assigned by largest significant (q<0.05) effect size per metric",
+              x = "Number of Metrics",
+              y = "Dominant Clinical Driver"
+            ) +
+            theme_tcr()
+
+          path_dom <- file.path(summary_dir, "pca_metric_dominant_drivers.pdf")
+          save_plot(path_dom, p_dom, width = 9,
+                    height = max(4, nrow(driver_counts) * 0.8))
+          results$figures$metric_dominant_drivers <- path_dom
+
+          # Save full specificity results
+          write.csv(spec_df %>%
+                      dplyr::select(metric, metric_clean, clinical_var,
+                                    PERMANOVA_R2, PERMANOVA_F, PERMANOVA_p,
+                                    p_adj, eta_sq, n),
+                    file.path(summary_dir, "pca_metric_clinical_specificity.csv"),
+                    row.names = FALSE)
+
+          # Save dominant driver assignments
+          write.csv(dominant,
+                    file.path(summary_dir, "pca_metric_dominant_driver_assignments.csv"),
+                    row.names = FALSE)
+
+          log_message(sprintf("  Metric specificity: %d metrics x %d clinical vars, %d significant associations",
+                              length(resid_in_pca), length(valid_spec_vars),
+                              sum(spec_df$p_adj < 0.05)))
+        }
+      }
+    }
+  }, error = function(e) log_warning(sprintf("Metric specificity analysis failed: %s", e$message)))
 
   # ---------------------------------------------------------------------------
   # 14h. COMPREHENSIVE PCA SUMMARY DASHBOARD — Multi-panel overview
@@ -10635,7 +11361,7 @@ generate_viral_figures_single <- function(plot_df, cfg, stat_results = NULL, out
 
         p <- ggplot2::ggplot(valid_data, ggplot2::aes(x = EBV_viral_fraction, y = .data[[drtc_col]])) +
           ggplot2::geom_point(ggplot2::aes(color = status_3mo), alpha = 0.6, size = 2) +
-          ggplot2::geom_smooth(method = "lm", color = "black", linetype = "dashed", se = TRUE) +
+          ggplot2::geom_smooth(method = "lm", formula = y ~ x, color = "black", linetype = "dashed", se = TRUE) +
           ggplot2::scale_color_manual(values = OUTCOME_COLORS) +
           ggplot2::facet_wrap(~tissue) +
           ggplot2::labs(
@@ -10719,7 +11445,7 @@ generate_viral_figures_single <- function(plot_df, cfg, stat_results = NULL, out
 
         p <- ggplot2::ggplot(valid_data, ggplot2::aes(x = .data[[viral_col]], y = .data[[metric]])) +
           ggplot2::geom_point(ggplot2::aes(color = status_3mo), alpha = 0.6, size = 2) +
-          ggplot2::geom_smooth(method = "lm", color = "black", linetype = "dashed", se = TRUE) +
+          ggplot2::geom_smooth(method = "lm", formula = y ~ x, color = "black", linetype = "dashed", se = TRUE) +
           ggplot2::scale_color_manual(values = OUTCOME_COLORS) +
           ggplot2::facet_wrap(~tissue) +
           ggplot2::labs(

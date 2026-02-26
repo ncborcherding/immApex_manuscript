@@ -1241,21 +1241,39 @@ apply_cross_metric_bh <- function(results, p_field = "mixed_p_value",
 #' @return Numeric p-value or NA
 compute_mixed_p <- function(df, metric, group_var,
                             covariates = c("tissue", "timepoint", "log_n_nodes"),
-                            random_effect = "sample_id") {
-  tryCatch({
-    # Filter available covariates
-    available_covs <- intersect(covariates, colnames(df))
-    re_col <- intersect(random_effect, colnames(df))
+                            random_effect = "sample_id",
+                            fallback = TRUE) {
+  # Validate required columns
+  if (!metric %in% colnames(df) || !group_var %in% colnames(df)) {
+    return(NA_real_)
+  }
 
-    if (length(re_col) == 0 || !metric %in% colnames(df) || !group_var %in% colnames(df)) {
-      return(NA_real_)
-    }
+  # Remove rows with NA in metric or group_var
+  valid_df <- df[!is.na(df[[metric]]) & !is.na(df[[group_var]]), , drop = FALSE]
+  if (nrow(valid_df) < 5 || length(unique(valid_df[[group_var]])) < 2) {
+    return(NA_real_)
+  }
+
+  # Try mixed model first
+  mixed_p <- tryCatch({
+    available_covs <- intersect(covariates, colnames(valid_df))
+    re_col <- intersect(random_effect, colnames(valid_df))
+
+    if (length(re_col) == 0) return(NA_real_)
+
+    # Drop covariates that have fewer than 2 unique non-NA levels
+    available_covs <- Filter(function(cv) {
+      length(unique(na.omit(valid_df[[cv]]))) >= 2
+    }, available_covs)
+
+    # Verify random effect has > 1 level
+    if (length(unique(na.omit(valid_df[[re_col]]))) < 2) return(NA_real_)
 
     # Build formula
     fixed_terms <- paste(c(group_var, available_covs), collapse = " + ")
     formula_str <- sprintf("%s ~ %s + (1|%s)", metric, fixed_terms, re_col)
 
-    model <- safe_lmer(as.formula(formula_str), df, REML = TRUE)
+    model <- safe_lmer(as.formula(formula_str), valid_df, REML = TRUE)
     if (is.null(model)) return(NA_real_)
 
     anova_result <- safe_anova(model, type = 3)
@@ -1271,6 +1289,39 @@ compute_mixed_p <- function(df, metric, group_var,
 
     as.numeric(anova_result[group_var, p_col])
   }, error = function(e) NA_real_)
+
+  # If mixed model succeeded, return the result
+  if (!is.na(mixed_p)) {
+    attr(mixed_p, "test") <- "mixed"
+    return(mixed_p)
+  }
+
+  # Fallback to Kruskal-Wallis when mixed model fails
+  if (fallback) {
+    kw_p <- tryCatch({
+      kw <- kruskal.test(valid_df[[metric]] ~ factor(valid_df[[group_var]]))
+      kw$p.value
+    }, error = function(e) NA_real_)
+    attr(kw_p, "test") <- "kw"
+    return(kw_p)
+  }
+
+  NA_real_
+}
+
+#' Format p-value label from compute_mixed_p result
+#'
+#' Uses the "test" attribute to label as "Mixed-model p" or "KW p".
+#' Returns "p = NA" when the value is NA.
+#'
+#' @param p_val Result from compute_mixed_p (with optional "test" attribute)
+#' @param fmt sprintf format for the p-value (default "%.3f")
+#' @return Character string like "Mixed-model p = 0.042" or "KW p = 0.123"
+format_test_p <- function(p_val, fmt = "%.3f") {
+  if (is.na(p_val)) return("p = NA")
+  test_type <- attr(p_val, "test")
+  label <- if (identical(test_type, "kw")) "KW p" else "Mixed-model p"
+  sprintf(paste0(label, " = ", fmt), p_val)
 }
 
 #' Run Wilcoxon test with effect size
