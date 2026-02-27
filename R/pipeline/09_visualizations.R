@@ -372,7 +372,16 @@ log_message("══════════════════════�
   log_message("[14/19] Generating induction therapy figures...")
   figures$induction <- generate_induction_figures(plot_df, dirs$induction)
 
-  # 10. Clinical parameter stratification figures (SupplementalTable2)
+  # 10. Tissue effect size panel (Figure 3A: raw vs residualized Cohen's d)
+  log_message("[14a/19] Generating tissue effect size panel (Figure 3A)...")
+  figures$tissue_effect_size <- tryCatch({
+    generate_tissue_effect_size_panel(dirs$tissue, cfg)
+  }, error = function(e) {
+    log_warning(sprintf("Tissue effect size panel failed: %s", e$message))
+    list()
+  })
+
+  # 10b. Clinical parameter stratification figures (SupplementalTable2)
   if ("etiology_category" %in% names(plot_df)) {
     log_message("[14b/19] Generating clinical parameter figures...")
     dirs$clinical_params <- file.path(cfg$paths$viz_dir, "clinical_params")
@@ -4764,6 +4773,138 @@ generate_induction_figures <- function(plot_df, output_dir) {
 
 
 # ==============================================================================
+# TISSUE EFFECT SIZE PANEL (Figure 3A)
+# ==============================================================================
+
+#' Generate tissue effect size panel comparing raw vs residualized Cohen's d
+#'
+#' Creates a paired lollipop chart showing Cohen's d for each metric,
+#' comparing raw tissue differences versus size-corrected (residualized)
+#' tissue differences. Demonstrates that raw tissue effects collapse after
+#' size correction.
+#'
+#' @param output_dir Output directory for tissue figures
+#' @param cfg Configuration list (unused, kept for API consistency)
+#' @return List with path to the generated figure
+generate_tissue_effect_size_panel <- function(output_dir, cfg = NULL) {
+
+  figures <- list()
+
+  es_path <- "output/Summaries/StatisticalTests/effect_sizes_summary.csv"
+  if (!file.exists(es_path)) {
+    log_message("  Effect sizes file not found — skipping tissue effect size panel")
+    return(figures)
+  }
+
+  es_df <- read.csv(es_path, stringsAsFactors = FALSE)
+
+  # Keep only tissue analysis rows
+
+  es_df <- es_df[es_df$analysis == "tissue", ]
+
+  # Exclude pure size metrics and temporal overlap metrics (no residualized counterparts)
+  exclude_metrics <- c("n_nodes", "n_edges", "log_n_nodes", "log_n_edges",
+                       "node_turnover", "node_retention", "edge_jaccard",
+                       "assortativity_drtc")
+
+  # Separate raw and residualized metrics
+  resid_rows <- grepl("_resid$", es_df$metric)
+  raw_df <- es_df[!resid_rows, ]
+  resid_df <- es_df[resid_rows, ]
+
+  # Remove excluded metrics from raw
+  raw_df <- raw_df[!raw_df$metric %in% exclude_metrics, ]
+
+  # Build base metric name for matching
+  resid_df$base_metric <- sub("_resid$", "", resid_df$metric)
+
+  # Only keep metrics that have BOTH a raw and residualized version
+  paired_metrics <- intersect(raw_df$metric, resid_df$base_metric)
+  raw_df <- raw_df[raw_df$metric %in% paired_metrics, ]
+  resid_df <- resid_df[resid_df$base_metric %in% paired_metrics, ]
+
+  if (nrow(raw_df) == 0 || nrow(resid_df) == 0) {
+    log_message("  No paired raw/residualized metrics — skipping tissue effect size panel")
+    return(figures)
+  }
+
+  # Clean metric names for display
+  clean_name <- function(x) {
+    x <- gsub("_resid$", "", x)
+    x <- gsub("_", " ", tools::toTitleCase(x))
+    x
+  }
+
+  # Build combined data frame for plotting
+  plot_data <- rbind(
+    data.frame(
+      metric = raw_df$metric,
+      metric_label = clean_name(raw_df$metric),
+      cohens_d = raw_df$value,
+      type = "Raw",
+      stringsAsFactors = FALSE
+    ),
+    data.frame(
+      metric = resid_df$base_metric,
+      metric_label = clean_name(resid_df$base_metric),
+      cohens_d = resid_df$value,
+      type = "Size-Corrected (Residualized)",
+      stringsAsFactors = FALSE
+    )
+  )
+
+  # Order metrics by absolute raw Cohen's d (largest at top)
+  raw_order <- raw_df[order(abs(raw_df$value), decreasing = FALSE), "metric"]
+  plot_data$metric_label <- factor(plot_data$metric_label,
+                                   levels = clean_name(raw_order))
+
+  # Define colors
+  type_colors <- c("Raw" = "#E64B35", "Size-Corrected (Residualized)" = "#4DBBD5")
+
+  p <- ggplot2::ggplot(plot_data,
+                        ggplot2::aes(x = cohens_d,
+                                     y = metric_label,
+                                     color = type)) +
+    ggplot2::geom_vline(xintercept = 0, linewidth = 0.6, color = "grey30") +
+    ggplot2::geom_vline(xintercept = c(-0.2, 0.2), linetype = "dashed",
+                        color = "grey70", linewidth = 0.3) +
+    ggplot2::geom_vline(xintercept = c(-0.5, 0.5), linetype = "dashed",
+                        color = "grey60", linewidth = 0.3) +
+    ggplot2::geom_vline(xintercept = c(-0.8, 0.8), linetype = "dashed",
+                        color = "grey50", linewidth = 0.3) +
+    ggplot2::geom_segment(ggplot2::aes(x = 0, xend = cohens_d,
+                                       y = metric_label, yend = metric_label),
+                          linewidth = 0.6, alpha = 0.7) +
+    ggplot2::geom_point(size = 3, alpha = 0.9) +
+    ggplot2::scale_color_manual(values = type_colors, name = NULL) +
+    ggplot2::annotate("text", x = 0.2, y = 0.5, label = "small",
+                      size = 2.5, color = "grey50", hjust = 0, fontface = "italic") +
+    ggplot2::annotate("text", x = 0.5, y = 0.5, label = "medium",
+                      size = 2.5, color = "grey50", hjust = 0, fontface = "italic") +
+    ggplot2::annotate("text", x = 0.8, y = 0.5, label = "large",
+                      size = 2.5, color = "grey50", hjust = 0, fontface = "italic") +
+    ggplot2::labs(
+      title = "Tissue-Specific Network Topology: PBMC vs Kidney Biopsy",
+      x = "Cohen's d",
+      y = NULL
+    ) +
+    theme_tcr() +
+    ggplot2::theme(
+      legend.position = "top",
+      panel.grid.major.y = ggplot2::element_line(color = "grey92")
+    )
+
+  dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
+  path <- file.path(output_dir, "tissue_effect_size_panel.pdf")
+  save_plot(path, p, width = 8, height = 10)
+  figures$tissue_effect_size <- path
+
+  log_message(sprintf("  Saved tissue effect size panel: %s", path))
+  figures
+}
+
+
+# ==============================================================================
 # CLINICAL PARAMETER STRATIFICATION FIGURES
 # ==============================================================================
 
@@ -4815,6 +4956,511 @@ generate_clinical_parameter_figures <- function(plot_df, output_dir, cfg) {
 }
 
 
+#' Generate clinical bubble/dot matrix plot
+#'
+#' Creates a bubble matrix summarizing associations between clinical variables
+#' (columns) and network metrics (rows). Bubble size = effect size (eta-squared
+#' or rho-squared); bubble color = -log10(p-value) on viridis gradient; star
+#' overlay = significance markers.
+#'
+#' Two versions: raw-p (stars from raw p) and BH-adjusted (stars from p_adj).
+#'
+#' @param summary_df Data frame from cross-variable summary block with columns:
+#'   clinical_var, metric, p_value, p_adj, eta2, sig_star, metric_clean
+#' @param output_dir Output directory for PDFs
+#' @param tissue_label Tissue label for titles ("Combined", "PBMC", or "Kidney")
+#' @return Named list of file paths
+#' @keywords internal
+generate_clinical_bubble_matrix <- function(summary_df, output_dir, tissue_label) {
+
+  results <- list()
+  if (is.null(summary_df) || nrow(summary_df) == 0) return(results)
+
+  # Compute raw -log10(p) and raw significance stars
+  summary_df <- summary_df %>%
+    dplyr::mutate(
+      neg_log10_p_raw = -log10(pmax(p_value, 1e-20)),
+      sig_star_raw = dplyr::case_when(
+        p_value < 0.001 ~ "***",
+        p_value < 0.01  ~ "**",
+        p_value < 0.05  ~ "*",
+        TRUE ~ ""
+      )
+    )
+
+  # Assign metric categories (consistent with PCA loading annotation)
+  summary_df <- summary_df %>%
+    dplyr::mutate(
+      metric_base = gsub("_resid$", "", metric),
+      metric_category = dplyr::case_when(
+        grepl("^(CD4|CD8)_DRTC|assortativity_drtc|mix_drtc", metric_base)
+          ~ "Donor-Reactive T Cells",
+        grepl("modularity|n_communities|max_kcore|mean_kcore|frac_in_max_core",
+              metric_base) ~ "Community Structure",
+        grepl("density|mean_degree|giant_comp_frac", metric_base)
+          ~ "Network Topology",
+        grepl("global_clust|mean_local_clust|clust|clustering", metric_base)
+          ~ "Clustering",
+        grepl("degree_entropy|degree_cv|sd_degree|degree_variance",
+              metric_base) ~ "Degree Distribution",
+        grepl("mean_strength|sd_strength|mean_edge_weight|strength_variance|strength_cv",
+              metric_base) ~ "Edge Weights",
+        grepl("betweenness|global_efficiency|constraint", metric_base)
+          ~ "Centrality",
+        grepl("avg_path_length|diameter|n_components", metric_base)
+          ~ "Path/Distance",
+        TRUE ~ "Other"
+      ),
+      metric_category = factor(metric_category, levels = c(
+        "Network Topology", "Degree Distribution", "Clustering",
+        "Community Structure", "Edge Weights", "Centrality",
+        "Path/Distance", "Donor-Reactive T Cells", "Other"
+      ))
+    )
+
+  # X-axis (columns): fixed clinical variable order
+  preferred_order <- c(
+    "Clinical Outcome (3mo)",
+    "Induction Therapy",
+    "Etiology of Renal Disease",
+    "PRA Class I",
+    "PRA Class II",
+    "Pre-Transplant DSA",
+    "Donor Type (Living vs Deceased)",
+    "Prior Transplant",
+    "Age"
+  )
+  # Keep only labels present in data; append any unexpected ones at end
+  present <- unique(as.character(summary_df$clinical_var))
+  var_order <- c(
+    intersect(preferred_order, present),
+    setdiff(present, preferred_order)
+  )
+
+  # Y-axis (rows): metrics grouped by category, then by mean eta2 within category
+  metric_order <- summary_df %>%
+    dplyr::group_by(metric_clean, metric_category) %>%
+    dplyr::summarise(mean_eta2 = mean(eta2, na.rm = TRUE), .groups = "drop") %>%
+    dplyr::arrange(metric_category, dplyr::desc(mean_eta2)) %>%
+    dplyr::pull(metric_clean)
+  # Reverse so highest-signal metrics are at top of plot
+  metric_order <- rev(metric_order)
+
+  summary_df <- summary_df %>%
+    dplyr::mutate(
+      clinical_var = factor(clinical_var, levels = var_order),
+      metric_clean = factor(metric_clean, levels = metric_order)
+    )
+
+  # Horizontal separator positions between metric categories (since metrics are rows)
+  cat_positions <- summary_df %>%
+    dplyr::distinct(metric_clean, metric_category) %>%
+    dplyr::mutate(y_pos = as.numeric(metric_clean)) %>%
+    dplyr::group_by(metric_category) %>%
+    dplyr::summarise(max_y = max(y_pos), .groups = "drop") %>%
+    dplyr::arrange(max_y)
+  separator_y <- utils::head(cat_positions$max_y, -1) + 0.5
+
+  # Category midpoints for right-side labels
+  cat_midpoints <- summary_df %>%
+    dplyr::distinct(metric_clean, metric_category) %>%
+    dplyr::mutate(y_pos = as.numeric(metric_clean)) %>%
+    dplyr::group_by(metric_category) %>%
+    dplyr::summarise(mid_y = mean(y_pos), .groups = "drop")
+
+  n_clinical <- length(var_order)
+
+  # Internal helper to build the transposed bubble plot
+  .build_bubble <- function(df, color_col, star_col, color_label, subtitle_text) {
+    p <- ggplot2::ggplot(df, ggplot2::aes(
+      x = clinical_var, y = metric_clean
+    )) +
+      ggplot2::geom_point(
+        ggplot2::aes(size = eta2, color = .data[[color_col]]),
+        alpha = 0.85
+      ) +
+      ggplot2::geom_text(
+        ggplot2::aes(label = .data[[star_col]]),
+        size = 3, color = "black", fontface = "bold", vjust = 0.35
+      ) +
+      ggplot2::geom_hline(
+        yintercept = separator_y,
+        linetype = "dashed", color = "grey70", linewidth = 0.4
+      ) +
+      ggplot2::annotate(
+        "text",
+        x = n_clinical + 0.7,
+        y = cat_midpoints$mid_y,
+        label = cat_midpoints$metric_category,
+        size = 2.3, fontface = "italic", color = "grey40",
+        hjust = 0
+      ) +
+      ggplot2::scale_size_continuous(
+        name = expression(eta^2 ~ "/" ~ rho^2),
+        range = c(1, 10),
+        limits = c(0, max(df$eta2, na.rm = TRUE)),
+        breaks = scales::pretty_breaks(n = 4)
+      ) +
+      ggplot2::scale_color_viridis_c(
+        option = "D", name = color_label, limits = c(0, NA)
+      ) +
+      ggplot2::labs(
+        title = sprintf("Clinical Variable Associations with Network Metrics (%s)",
+                        tissue_label),
+        subtitle = subtitle_text,
+        x = NULL, y = NULL
+      ) +
+      theme_tcr() +
+      ggplot2::theme(
+        axis.text.x = ggplot2::element_text(angle = 45, hjust = 1, size = 9),
+        axis.text.y = ggplot2::element_text(size = 7),
+        legend.position = "right",
+        panel.grid.major = ggplot2::element_line(color = "grey95"),
+        panel.grid.minor = ggplot2::element_blank(),
+        plot.margin = ggplot2::margin(t = 5, r = 80, b = 5, l = 5)
+      ) +
+      ggplot2::coord_cartesian(clip = "off") +
+      ggplot2::guides(
+        size = ggplot2::guide_legend(order = 1),
+        color = ggplot2::guide_colorbar(order = 2)
+      )
+    p
+  }
+
+  # Version 1: Raw p-value coloring with raw-p significance stars
+  tryCatch({
+    p_raw <- .build_bubble(
+      summary_df,
+      color_col = "neg_log10_p_raw",
+      star_col = "sig_star_raw",
+      color_label = expression("-log"[10] * "(p"[raw] * ")"),
+      subtitle_text = "Bubble color & stars = raw mixed-model p"
+    )
+    path_raw <- file.path(output_dir, "clinical_bubble_matrix_raw_p.pdf")
+    save_plot(path_raw, p_raw, width = 8, height = 12)
+    results$bubble_matrix_raw_p <- path_raw
+    log_message(sprintf("  Saved bubble matrix (raw p): %s", path_raw))
+  }, error = function(e) {
+    log_warning(sprintf("Bubble matrix (raw p) failed: %s", e$message))
+  })
+
+  # Version 2: BH-adjusted p-value coloring with BH significance stars
+  tryCatch({
+    p_bh <- .build_bubble(
+      summary_df,
+      color_col = "neg_log10_p",
+      star_col = "sig_star",
+      color_label = expression("-log"[10] * "(p"[adj] * ")"),
+      subtitle_text = "Bubble color & stars = BH-adjusted significance"
+    )
+    path_bh <- file.path(output_dir, "clinical_bubble_matrix_bhp.pdf")
+    save_plot(path_bh, p_bh, width = 8, height = 12)
+    results$bubble_matrix_bhp <- path_bh
+    log_message(sprintf("  Saved bubble matrix (BH p): %s", path_bh))
+  }, error = function(e) {
+    log_warning(sprintf("Bubble matrix (BH p) failed: %s", e$message))
+  })
+
+  results
+}
+
+
+#' Age–induction confounding sub-analysis
+#'
+#' Documents the age–induction confound without modifying existing models.
+#' Produces: (1) age × induction boxplot, (2) comparison bubble matrix of
+#' unadjusted vs age-adjusted induction p-values, (3) p-value scatter plot,
+#' and (4) summary CSV.
+#'
+#' @param plot_df Data frame (already filtered to tissue if applicable)
+#' @param output_dir Output directory for this analysis pass
+#' @param tissue_label Label for titles
+#' @param available_metrics Character vector of metric column names to test
+#' @return Named list of figure paths
+#' @keywords internal
+generate_age_induction_confound_analysis <- function(plot_df, output_dir,
+                                                      tissue_label,
+                                                      available_metrics) {
+  results <- list()
+  confound_dir <- file.path(output_dir, "confounding")
+  dir.create(confound_dir, recursive = TRUE, showWarnings = FALSE)
+
+  ind_df <- plot_df %>%
+    dplyr::filter(!is.na(induction), !is.na(age), induction != "")
+
+  if (nrow(ind_df) < 10 || length(unique(ind_df$induction)) < 2) {
+    log_message("  Skipping confounding analysis: insufficient induction/age data")
+    return(results)
+  }
+
+  # =========================================================================
+  # 1. Age x Induction boxplot
+  # =========================================================================
+  tryCatch({
+    # Use patient-level data (one row per patient) for ANOVA
+    # since age is a patient-level variable
+    patient_df <- ind_df %>%
+      dplyr::group_by(sample_id) %>%
+      dplyr::summarise(
+        age = dplyr::first(age),
+        induction = dplyr::first(induction),
+        .groups = "drop"
+      )
+
+    aov_p <- tryCatch({
+      aov_res <- stats::aov(age ~ induction, data = patient_df)
+      summary(aov_res)[[1]][["Pr(>F)"]][1]
+    }, error = function(e) NA_real_)
+
+    group_summary <- patient_df %>%
+      dplyr::group_by(induction) %>%
+      dplyr::summarise(
+        n = dplyr::n(),
+        mean_age = round(mean(age, na.rm = TRUE), 1),
+        .groups = "drop"
+      )
+    group_labels <- paste0(group_summary$induction,
+                           " (n=", group_summary$n,
+                           ", mean=", group_summary$mean_age, ")")
+
+    p_box <- ggplot2::ggplot(ind_df,
+                              ggplot2::aes(x = induction, y = age,
+                                           fill = induction)) +
+      ggplot2::geom_boxplot(alpha = 0.7, outlier.shape = NA) +
+      ggplot2::geom_jitter(width = 0.2, alpha = 0.3, size = 1.5) +
+      ggplot2::labs(
+        title = sprintf("Age Distribution by Induction Therapy (%s)", tissue_label),
+        subtitle = sprintf("ANOVA p = %.2e | %s",
+                           aov_p, paste(group_labels, collapse = " | ")),
+        x = "Induction Therapy", y = "Age (years)"
+      ) +
+      theme_tcr() +
+      ggplot2::theme(legend.position = "none")
+
+    path_box <- file.path(confound_dir, "age_by_induction.pdf")
+    save_plot(path_box, p_box, width = 8, height = 6)
+    results$confound_age_boxplot <- path_box
+    log_message(sprintf("  Saved confounding boxplot: %s", path_box))
+  }, error = function(e) {
+    log_warning(sprintf("  Confounding boxplot failed: %s", e$message))
+  })
+
+  # =========================================================================
+  # 2-3. Compute unadjusted vs age-adjusted p-values for induction
+  # =========================================================================
+  default_covs <- c("tissue", "timepoint", "log_n_nodes")
+  age_adj_covs <- c("tissue", "timepoint", "log_n_nodes", "age")
+
+  # For single-tissue splits, tissue covariate will be auto-dropped by compute_mixed_p
+  comparison_records <- list()
+
+  for (metric in available_metrics) {
+    metric_vals <- ind_df[[metric]]
+    if (all(is.na(metric_vals)) || sum(!is.na(metric_vals)) < 5) next
+
+    p_unadj <- tryCatch(
+      compute_mixed_p(ind_df, metric, "induction", covariates = default_covs),
+      error = function(e) NA_real_
+    )
+    p_adj <- tryCatch(
+      compute_mixed_p(ind_df, metric, "induction", covariates = age_adj_covs),
+      error = function(e) NA_real_
+    )
+
+    # Effect size (eta-squared from KW — same for both since KW doesn't use covariates)
+    eta2 <- tryCatch({
+      n_groups <- length(unique(ind_df$induction))
+      kw <- kruskal.test(metric_vals ~ factor(ind_df$induction))
+      max(0, (kw$statistic - n_groups + 1) / (sum(!is.na(metric_vals)) - n_groups))
+    }, error = function(e) NA_real_)
+
+    comparison_records[[length(comparison_records) + 1]] <- data.frame(
+      metric = metric,
+      metric_clean = gsub("_", " ",
+                          tools::toTitleCase(gsub("_resid$", "", metric))),
+      p_unadjusted = p_unadj,
+      p_age_adjusted = p_adj,
+      eta2 = ifelse(is.na(eta2), 0, eta2),
+      stringsAsFactors = FALSE
+    )
+  }
+
+  if (length(comparison_records) == 0) {
+    log_message("  No metrics available for confounding comparison")
+    return(results)
+  }
+
+  comp_df <- dplyr::bind_rows(comparison_records) %>%
+    dplyr::mutate(
+      neg_log10_unadj = -log10(pmax(p_unadjusted, 1e-20)),
+      neg_log10_adj = -log10(pmax(p_age_adjusted, 1e-20)),
+      p_change = dplyr::case_when(
+        is.na(p_unadjusted) | is.na(p_age_adjusted) ~ "NA",
+        p_age_adjusted > p_unadjusted * 1.5 ~ "Attenuated",
+        p_age_adjusted < p_unadjusted / 1.5 ~ "Strengthened",
+        TRUE ~ "Stable"
+      ),
+      sig_unadj = dplyr::case_when(
+        p_unadjusted < 0.001 ~ "***",
+        p_unadjusted < 0.01  ~ "**",
+        p_unadjusted < 0.05  ~ "*",
+        TRUE ~ ""
+      ),
+      sig_adj = dplyr::case_when(
+        p_age_adjusted < 0.001 ~ "***",
+        p_age_adjusted < 0.01  ~ "**",
+        p_age_adjusted < 0.05  ~ "*",
+        TRUE ~ ""
+      )
+    )
+
+  # =========================================================================
+  # 2. Comparison bubble matrix (unadjusted vs age-adjusted)
+  # =========================================================================
+  tryCatch({
+    # Reshape to long format for bubble plot
+    bubble_long <- comp_df %>%
+      tidyr::pivot_longer(
+        cols = c(neg_log10_unadj, neg_log10_adj),
+        names_to = "model",
+        values_to = "neg_log10_p"
+      ) %>%
+      dplyr::mutate(
+        model = factor(
+          ifelse(model == "neg_log10_unadj", "Unadjusted", "Age-Adjusted"),
+          levels = c("Unadjusted", "Age-Adjusted")
+        ),
+        sig_label = ifelse(model == "Unadjusted", sig_unadj, sig_adj),
+        metric_clean = factor(metric_clean,
+                               levels = rev(comp_df$metric_clean[
+                                 order(comp_df$neg_log10_unadj)]))
+      )
+
+    p_comp <- ggplot2::ggplot(bubble_long,
+                               ggplot2::aes(x = model, y = metric_clean)) +
+      ggplot2::geom_point(
+        ggplot2::aes(size = eta2, color = neg_log10_p), alpha = 0.85
+      ) +
+      ggplot2::geom_text(
+        ggplot2::aes(label = sig_label),
+        size = 3, color = "black", fontface = "bold", vjust = 0.35
+      ) +
+      ggplot2::scale_size_continuous(
+        name = expression(eta^2),
+        range = c(1, 10),
+        limits = c(0, max(bubble_long$eta2, na.rm = TRUE)),
+        breaks = scales::pretty_breaks(n = 4)
+      ) +
+      ggplot2::scale_color_viridis_c(
+        option = "D",
+        name = expression("-log"[10] * "(p)"),
+        limits = c(0, NA)
+      ) +
+      ggplot2::labs(
+        title = sprintf("Induction Therapy: Unadjusted vs Age-Adjusted (%s)",
+                        tissue_label),
+        subtitle = "Does the induction signal persist after controlling for age?",
+        x = NULL, y = NULL
+      ) +
+      theme_tcr() +
+      ggplot2::theme(
+        axis.text.y = ggplot2::element_text(size = 7),
+        legend.position = "right",
+        panel.grid.major = ggplot2::element_line(color = "grey95")
+      )
+
+    path_comp <- file.path(confound_dir, "confound_comparison_matrix.pdf")
+    save_plot(path_comp, p_comp, width = 8, height = 10)
+    results$confound_comparison <- path_comp
+    log_message(sprintf("  Saved confounding comparison matrix: %s", path_comp))
+  }, error = function(e) {
+    log_warning(sprintf("  Confounding comparison matrix failed: %s", e$message))
+  })
+
+  # =========================================================================
+  # 3. P-value scatter: unadjusted vs age-adjusted
+  # =========================================================================
+  tryCatch({
+    scatter_df <- comp_df %>%
+      dplyr::filter(!is.na(p_unadjusted), !is.na(p_age_adjusted))
+
+    # Label metrics that change significance category
+    scatter_df <- scatter_df %>%
+      dplyr::mutate(
+        label = dplyr::case_when(
+          (p_unadjusted < 0.05 & p_age_adjusted >= 0.05) ~ metric_clean,
+          (p_unadjusted >= 0.05 & p_age_adjusted < 0.05) ~ metric_clean,
+          neg_log10_unadj > quantile(neg_log10_unadj, 0.85) ~ metric_clean,
+          TRUE ~ ""
+        )
+      )
+
+    max_val <- max(c(scatter_df$neg_log10_unadj, scatter_df$neg_log10_adj),
+                   na.rm = TRUE) * 1.1
+
+    p_scatter <- ggplot2::ggplot(scatter_df,
+                                  ggplot2::aes(x = neg_log10_unadj,
+                                               y = neg_log10_adj)) +
+      ggplot2::geom_abline(slope = 1, intercept = 0, linetype = "dashed",
+                           color = "grey50") +
+      ggplot2::geom_hline(yintercept = -log10(0.05), linetype = "dotted",
+                          color = "red", alpha = 0.5) +
+      ggplot2::geom_vline(xintercept = -log10(0.05), linetype = "dotted",
+                          color = "red", alpha = 0.5) +
+      ggplot2::geom_point(
+        ggplot2::aes(size = eta2, color = p_change), alpha = 0.8
+      ) +
+      ggplot2::scale_color_manual(
+        name = "After age\nadjustment",
+        values = c("Attenuated" = "#E69F00", "Strengthened" = "#0072B2",
+                   "Stable" = "grey60", "NA" = "grey90")
+      ) +
+      ggplot2::scale_size_continuous(
+        name = expression(eta^2), range = c(2, 8),
+        breaks = scales::pretty_breaks(n = 3)
+      ) +
+      ggrepel::geom_text_repel(
+        ggplot2::aes(label = label), size = 2.5, max.overlaps = 15,
+        segment.color = "grey70"
+      ) +
+      ggplot2::coord_fixed(xlim = c(0, max_val), ylim = c(0, max_val)) +
+      ggplot2::labs(
+        title = sprintf("Induction Therapy P-values: Unadjusted vs Age-Adjusted (%s)",
+                        tissue_label),
+        subtitle = "Points below diagonal = signal attenuated after controlling for age",
+        x = expression("-log"[10] * "(p) — Unadjusted"),
+        y = expression("-log"[10] * "(p) — Age-Adjusted")
+      ) +
+      theme_tcr()
+
+    path_scatter <- file.path(confound_dir, "confound_pvalue_scatter.pdf")
+    save_plot(path_scatter, p_scatter, width = 8, height = 8)
+    results$confound_scatter <- path_scatter
+    log_message(sprintf("  Saved confounding p-value scatter: %s", path_scatter))
+  }, error = function(e) {
+    log_warning(sprintf("  Confounding scatter plot failed: %s", e$message))
+  })
+
+  # =========================================================================
+  # 4. Summary CSV
+  # =========================================================================
+  tryCatch({
+    csv_path <- file.path(confound_dir, "confound_analysis_summary.csv")
+    write.csv(
+      comp_df %>% dplyr::select(metric, metric_clean, p_unadjusted,
+                                 p_age_adjusted, eta2, p_change),
+      csv_path, row.names = FALSE
+    )
+    results$confound_csv <- csv_path
+    log_message(sprintf("  Saved confounding summary CSV: %s", csv_path))
+  }, error = function(e) {
+    log_warning(sprintf("  Confounding CSV failed: %s", e$message))
+  })
+
+  results
+}
+
+
 #' Core clinical parameter analysis helper
 #'
 #' Runs per-variable violin plots, pheatmap summaries with dendrograms,
@@ -4858,7 +5504,7 @@ generate_clinical_parameter_figures <- function(plot_df, output_dir, cfg) {
                          names(plot_df))
   available_metrics <- c(resid_cols, drtc_cols)
   available_metrics <- available_metrics[sapply(available_metrics, function(m)
-    sum(!is.na(plot_df[[m]])) >= 10)]
+    sum(!is.na(plot_df[[m]])) >= 5)]
 
   if (length(available_metrics) == 0) {
     log_message("  No network metrics available for clinical parameter analysis")
@@ -4876,9 +5522,9 @@ generate_clinical_parameter_figures <- function(plot_df, output_dir, cfg) {
       dplyr::filter(!is.na(.data[[cvar$col]]), .data[[cvar$col]] != "")
 
     n_groups <- length(unique(var_df[[cvar$col]]))
-    if (n_groups < cvar$min_groups || nrow(var_df) < 10) {
-      log_message(sprintf("    Skipping %s: %d groups, %d observations",
-                          cvar$col, n_groups, nrow(var_df)))
+    if (n_groups < cvar$min_groups || nrow(var_df) < 5) {
+      log_message(sprintf("    Skipping %s: %d groups, %d observations (tissue=%s)",
+                          cvar$col, n_groups, nrow(var_df), tissue_label))
       next
     }
 
@@ -4902,64 +5548,71 @@ generate_clinical_parameter_figures <- function(plot_df, output_dir, cfg) {
                               collapse = ", ")))
 
     for (metric in available_metrics) {
-      metric_df <- var_df %>% dplyr::filter(!is.na(.data[[metric]]))
-      if (nrow(metric_df) < 10) next
+      tryCatch({
+        metric_df <- var_df %>% dplyr::filter(!is.na(.data[[metric]]))
+        if (nrow(metric_df) < 5) next
 
-      # Mixed-effects test (accounts for repeated measures per patient)
-      mixed_p_cvar <- tryCatch({
-        compute_mixed_p(metric_df, metric, cvar$col)
-      }, error = function(e) NA_real_)
+        # Mixed-effects test (accounts for repeated measures per patient)
+        mixed_p_cvar <- tryCatch({
+          compute_mixed_p(metric_df, metric, cvar$col)
+        }, error = function(e) NA_real_)
 
-      test_label <- if (!is.na(mixed_p_cvar)) {
-        sprintf("Mixed-model p = %.4f", mixed_p_cvar)
-      } else {
-        ""
-      }
-
-      metric_label <- gsub("_", " ", tools::toTitleCase(metric))
-
-      p <- ggplot2::ggplot(metric_df,
-                           ggplot2::aes(x = .data[[cvar$col]],
-                                        y = .data[[metric]],
-                                        fill = .data[[cvar$col]])) +
-        ggplot2::geom_violin(alpha = 0.7, trim = FALSE) +
-        ggplot2::geom_boxplot(width = 0.15, fill = "white", alpha = 0.8,
-                              outlier.shape = NA) +
-        ggplot2::geom_jitter(width = 0.15, alpha = 0.3, size = 1.5) +
-        ggplot2::labs(
-          title = sprintf("%s by %s (%s)", metric_label, cvar$label, tissue_label),
-          subtitle = test_label,
-          x = cvar$label,
-          y = metric_label
-        ) +
-        theme_tcr() +
-        ggplot2::theme(legend.position = "none")
-
-      # Apply colors if available
-      if (!is.null(colors)) {
-        p <- p + ggplot2::scale_fill_manual(values = colors)
-      }
-
-      # Rotate x-axis labels if many groups
-      if (n_groups > 3) {
-        p <- p + ggplot2::theme(
-          axis.text.x = ggplot2::element_text(angle = 30, hjust = 1)
-        )
-      }
-
-      # Add pairwise comparisons (BH-corrected Wilcoxon on patient-level means)
-      if (requireNamespace("ggsignif", quietly = TRUE)) {
-        signif_layers <- add_bh_corrected_comparisons(
-          metric_df, metric, cvar$col
-        )
-        if (!is.null(signif_layers)) {
-          for (layer in signif_layers) p <- p + layer
+        test_label <- if (!is.na(mixed_p_cvar)) {
+          sprintf("Mixed-model p = %.4f", mixed_p_cvar)
+        } else {
+          ""
         }
-      }
 
-      path <- file.path(var_dir, sprintf("%s_%s.pdf", cvar$col, metric))
-      save_plot(path, p, width = 10, height = 7)
-      figures[[paste0(cvar$col, "_", metric)]] <- path
+        metric_label <- gsub("_resid$", "", metric)
+        metric_label <- gsub("_", " ", tools::toTitleCase(metric_label))
+
+        p <- ggplot2::ggplot(metric_df,
+                             ggplot2::aes(x = .data[[cvar$col]],
+                                          y = .data[[metric]],
+                                          fill = .data[[cvar$col]])) +
+          ggplot2::geom_violin(alpha = 0.7, trim = FALSE) +
+          ggplot2::geom_boxplot(width = 0.15, fill = "white", alpha = 0.8,
+                                outlier.shape = NA) +
+          ggplot2::geom_jitter(width = 0.15, alpha = 0.3, size = 1.5) +
+          ggplot2::labs(
+            title = sprintf("%s by %s (%s)", metric_label, cvar$label, tissue_label),
+            subtitle = test_label,
+            x = cvar$label,
+            y = metric_label
+          ) +
+          theme_tcr() +
+          ggplot2::theme(legend.position = "none")
+
+        # Apply colors if available
+        if (!is.null(colors)) {
+          p <- p + ggplot2::scale_fill_manual(values = colors)
+        }
+
+        # Rotate x-axis labels if many groups
+        if (n_groups > 3) {
+          p <- p + ggplot2::theme(
+            axis.text.x = ggplot2::element_text(angle = 30, hjust = 1)
+          )
+        }
+
+        # Add pairwise comparisons (BH-corrected Wilcoxon on patient-level means)
+        if (requireNamespace("ggsignif", quietly = TRUE)) {
+          signif_layers <- tryCatch(
+            add_bh_corrected_comparisons(metric_df, metric, cvar$col),
+            error = function(e) NULL
+          )
+          if (!is.null(signif_layers)) {
+            for (layer in signif_layers) p <- p + layer
+          }
+        }
+
+        path <- file.path(var_dir, sprintf("%s_%s.pdf", cvar$col, metric))
+        save_plot(path, p, width = 10, height = 7)
+        figures[[paste0(cvar$col, "_", metric)]] <- path
+      }, error = function(e) {
+        log_warning(sprintf("      Violin plot for %s x %s failed: %s",
+                            cvar$col, metric, e$message))
+      })
     }
 
     # =========================================================================
@@ -4991,6 +5644,8 @@ generate_clinical_parameter_figures <- function(plot_df, output_dir, cfg) {
         rownames(heatmap_data) <- group_means[[cvar$col]]
 
         heatmap_scaled <- scale(heatmap_data)
+        # Guard: replace Inf/NaN from zero-variance columns with 0
+        heatmap_scaled[!is.finite(heatmap_scaled)] <- 0
         clean_names <- gsub("_mean$", "", colnames(heatmap_scaled))
         clean_names <- gsub("_resid$", "", clean_names)
         clean_names <- gsub("_", " ", tools::toTitleCase(clean_names))
@@ -5062,7 +5717,7 @@ generate_clinical_parameter_figures <- function(plot_df, output_dir, cfg) {
             dplyr::distinct(sample_id, .keep_all = TRUE)
         }
 
-        if (nrow(patient_df) >= 10) {
+        if (nrow(patient_df) >= 5) {
           outcome_props <- patient_df %>%
             dplyr::count(.data[[cvar$col]], status_3mo) %>%
             dplyr::group_by(.data[[cvar$col]]) %>%
@@ -5118,7 +5773,7 @@ generate_clinical_parameter_figures <- function(plot_df, output_dir, cfg) {
 
     for (metric in available_metrics) {
       metric_df <- age_df %>% dplyr::filter(!is.na(.data[[metric]]))
-      if (nrow(metric_df) < 10) next
+      if (nrow(metric_df) < 5) next
 
       # Patient-level means to avoid pseudoreplication (same age across tissues/timepoints)
       patient_age_df <- metric_df %>%
@@ -5191,11 +5846,11 @@ generate_clinical_parameter_figures <- function(plot_df, output_dir, cfg) {
       var_df <- plot_df %>%
         dplyr::filter(!is.na(.data[[cvar$col]]), .data[[cvar$col]] != "")
       n_groups <- length(unique(var_df[[cvar$col]]))
-      if (nrow(var_df) < 10 || n_groups < 2) next
+      if (nrow(var_df) < 5 || n_groups < 2) next
 
       for (metric in available_metrics) {
         metric_vals <- var_df[[metric]]
-        if (all(is.na(metric_vals)) || sum(!is.na(metric_vals)) < 10) next
+        if (all(is.na(metric_vals)) || sum(!is.na(metric_vals)) < 5) next
 
         p_val <- tryCatch({
           compute_mixed_p(var_df, metric, cvar$col)
@@ -5229,7 +5884,7 @@ generate_clinical_parameter_figures <- function(plot_df, output_dir, cfg) {
             patient_mean = mean(.data[[metric]], na.rm = TRUE),
             .groups = "drop"
           )
-        if (nrow(patient_age_summary) < 10) next
+        if (nrow(patient_age_summary) < 5) next
         cor_res <- tryCatch(
           cor.test(patient_age_summary$age, patient_age_summary$patient_mean, method = "spearman"),
           error = function(e) NULL
@@ -5408,6 +6063,27 @@ generate_clinical_parameter_figures <- function(plot_df, output_dir, cfg) {
       })
       grDevices::dev.off()
       figures$effect_size_heatmap <- path_zscore
+
+      # =====================================================================
+      # Bubble matrix plots: effect size x significance for all combinations
+      # =====================================================================
+      tryCatch({
+        bubble_figs <- generate_clinical_bubble_matrix(summary_df, output_dir, tissue_label)
+        figures <- c(figures, bubble_figs)
+      }, error = function(e) {
+        log_warning(sprintf("Bubble matrix generation failed: %s", e$message))
+      })
+
+      # Age-induction confounding sub-analysis
+      if ("induction" %in% names(plot_df) && "age" %in% names(plot_df)) {
+        tryCatch({
+          confound_figs <- generate_age_induction_confound_analysis(
+            plot_df, output_dir, tissue_label, available_metrics)
+          figures <- c(figures, confound_figs)
+        }, error = function(e) {
+          log_warning(sprintf("Confounding sub-analysis failed: %s", e$message))
+        })
+      }
 
       # Save CSV summary
       write.csv(summary_df %>% dplyr::select(clinical_var, metric, p_value,
