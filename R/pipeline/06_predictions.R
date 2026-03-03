@@ -1728,6 +1728,16 @@ run_robustness_analysis <- function(cfg, unified_df) {
   n_valid_preds <- sum(base_preds$valid)
   log_message(sprintf("  Base predictions computed: %d/%d valid", n_valid_preds, length(base_preds$predictions)))
 
+  # Correct prediction direction: ensure higher = NonStable (consistent with main pipeline)
+  # pROC auto-detects direction: if direction == ">" it means higher values correspond to
+  # controls (Stable), so we flip predictions to match the convention in evaluate_model()
+  bp_roc <- pROC::roc(base_preds$y_true[base_preds$valid],
+                       base_preds$predictions[base_preds$valid], quiet = TRUE)
+  if (bp_roc$direction == ">") {
+    log_message("  Correcting base prediction direction: flipping so higher = NonStable")
+    base_preds$predictions <- 1 - base_preds$predictions
+  }
+
   # ============================================================================
   # ANALYSIS 6: Size independence of predictions
   # ============================================================================
@@ -3055,6 +3065,16 @@ run_base_loocv_predictions <- function(model_df, candidate_features, cfg) {
     cv_predictions[i] <- if (!is.null(fit)) {
       predict(fit, newx = X_test, s = "lambda.min", type = "response")[1]
     } else NA
+  }
+
+  # Correct prediction direction: ensure higher = NonStable (event class, y=1)
+  # pROC direction ">" means controls (Stable) have higher scores → flip needed
+  valid_idx <- !is.na(cv_predictions)
+  if (sum(valid_idx) >= 5) {
+    dir_roc <- pROC::roc(y[valid_idx], cv_predictions[valid_idx], quiet = TRUE)
+    if (dir_roc$direction == ">") {
+      cv_predictions <- 1 - cv_predictions
+    }
   }
 
   list(
