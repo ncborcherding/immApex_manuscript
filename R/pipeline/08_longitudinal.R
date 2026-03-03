@@ -74,7 +74,7 @@ compute_patient_deltas <- function(unified_df, cfg) {
   tissues <- cfg$longitudinal$descriptive_tissues %||% c("PBMC", "Kidney")
 
   metrics <- get_longitudinal_metrics(unified_df)
-  all_metric_names <- metrics$all
+  all_metric_names <-  metrics$all[!metrics$all %in% metrics$raw]
 
   log_message(sprintf("    Computing deltas (tp%d - tp%d) for %d metrics",
                       followup_tp, baseline_tp, length(all_metric_names)))
@@ -1115,8 +1115,17 @@ evaluate_tcr_delta_ensemble <- function(cfg, unified_df, delta_data,
   all_delta_features <- available_delta_features
 
   if (length(univariate_results) > 0) {
-    delta_pvals <- sapply(univariate_results, function(x) x$wilcox_p)
-    delta_ranked <- names(sort(delta_pvals))
+    # Combined ranking: lowest p-value + strongest OR (furthest from 1.0)
+    # Use -log10(p) * |log(OR)| as composite score (higher = better)
+    delta_scores <- sapply(univariate_results, function(x) {
+      p <- x$wilcox_p
+      or_val <- x$odds_ratio
+      if (is.na(p) || is.na(or_val) || or_val == 0) return(0)
+      neg_log_p <- -log10(p)
+      abs_log_or <- abs(log(or_val))
+      neg_log_p * abs_log_or
+    })
+    delta_ranked <- names(sort(delta_scores, decreasing = TRUE))
 
     # EPV constraint: delta model is standalone (TCR is static), so
     # EPV budget applies only to delta features. Cap at 2 to keep simple.
@@ -1127,6 +1136,7 @@ evaluate_tcr_delta_ensemble <- function(cfg, unified_df, delta_data,
     selected_delta_features <- available_delta_features[1]
     n_delta_select <- 1
   }
+  selected_delta_features <- stringr::str_remove(selected_delta_features, ".vals")
 
   log_message(sprintf("      Pre-selected top %d delta feature(s) by univariate ranking: %s",
                       length(selected_delta_features),
