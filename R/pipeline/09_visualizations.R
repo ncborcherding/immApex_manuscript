@@ -3582,7 +3582,7 @@ generate_prediction_figures_single <- function(plot_df, prediction_results, outp
 
       model_cols <- get_colors("model", cfg)
       p <- ggplot2::ggplot(roc_df, ggplot2::aes(x = fpr, y = sensitivity)) +
-        ggplot2::geom_line(color = model_cols["Combined"], linewidth = 1.5) +
+        ggplot2::geom_step(direction = "hv", color = model_cols["Combined"], linewidth = 1.5) +
         ggplot2::geom_abline(intercept = 0, slope = 1, linetype = "dashed", color = "gray50") +
         ggplot2::geom_point(data = data.frame(fpr = 1 - opt_spec, sensitivity = opt_sens),
                             color = model_cols["Network-Only"], size = 4) +
@@ -3653,7 +3653,7 @@ generate_prediction_figures_single <- function(plot_df, prediction_results, outp
 
       # Create plot
       p <- ggplot2::ggplot(roc_data, ggplot2::aes(x = fpr, y = tpr, color = model, linetype = model)) +
-        ggplot2::geom_line(linewidth = 1.2) +
+        ggplot2::geom_step(direction = "hv", linewidth = 1.2) +
         ggplot2::geom_abline(intercept = 0, slope = 1, linetype = "dotted", color = "gray50") +
         ggplot2::scale_color_manual(values = colors, labels = auc_labels) +
         ggplot2::scale_linetype_manual(values = c("Combined Model" = "solid",

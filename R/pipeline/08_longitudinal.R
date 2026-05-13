@@ -1613,7 +1613,7 @@ evaluate_tcr_delta_ensemble <- function(cfg, unified_df, delta_data,
 
     p_roc <- ggplot2::ggplot(roc_df, ggplot2::aes(x = specificity, y = sensitivity,
                                                     color = model)) +
-      ggplot2::geom_line(linewidth = 1.2) +
+      ggplot2::geom_step(direction = "hv", linewidth = 1.2) +
       ggplot2::geom_abline(intercept = 0, slope = 1, linetype = "dashed", color = "grey50") +
       ggplot2::scale_color_manual(values = color_map) +
       ggplot2::labs(
