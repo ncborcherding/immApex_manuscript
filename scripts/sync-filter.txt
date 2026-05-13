@@ -1,0 +1,37 @@
+# rsync filter rules for the personal Drive mirror of immApex_manuscript.
+# First match wins. `+` includes, `-` excludes. Paths anchored with `/` are
+# relative to the repo root.
+
+# Git internals — must never be in a Drive-synced location
+- /.git/
+
+# PHI / raw clinical data — must never leave the local machine
+# (Sanders_IA_2024 TSVs, HLA_TCR_Meta.xlsx, VDJdb dumps)
+- /data/
+
+# Pipeline object dumps — ~15 GB of .rds, reproducible from code
+- /output/Objects/
+
+# OS / cloud-sync cruft
+- .DS_Store
+- Icon?
+- /.tmp.driveupload/
+
+# Editor / IDE / agent state
+- .Rproj.user/
+- .Rhistory
+- .RData
+- .Ruserdata
+- .claude/
+- .vscode/
+- .idea/
+
+# Renv local state (heavy, machine-specific) — kept in case renv is added later
+- /renv/library/
+- /renv/local/
+- /renv/cellar/
+- /renv/python/
+- /renv/staging/
+
+# Local sync log (lives in .git but belt-and-suspenders)
+- sync.log
