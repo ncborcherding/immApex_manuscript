@@ -3208,6 +3208,9 @@ evaluate_tcr_hla_combined_model <- function(cfg, unified_df, hla_processed,
         stringsAsFactors = FALSE
       )
     }))
+    roc_plot_data <- roc_plot_data[order(roc_plot_data$model,
+                                         1 - roc_plot_data$specificity,
+                                         roc_plot_data$sensitivity), ]
 
     color_map <- setNames(
       sapply(roc_list, `[[`, "color"),
@@ -3223,7 +3226,7 @@ evaluate_tcr_hla_combined_model <- function(cfg, unified_df, hla_processed,
     p_roc <- ggplot2::ggplot(roc_plot_data,
                               ggplot2::aes(x = 1 - specificity, y = sensitivity,
                                            color = model)) +
-      ggplot2::geom_step(direction = "hv", linewidth = 1.2) +
+      ggplot2::geom_step(direction = "vh", linewidth = 1.2) +
       ggplot2::geom_abline(intercept = 0, slope = 1, linetype = "dashed",
                             color = "grey50", linewidth = 0.5) +
       ggplot2::scale_color_manual(values = color_map) +
@@ -4295,6 +4298,7 @@ plot_tcr_hla_roc_comparison <- function(tcr_predictions, combined_predictions,
       Model = sprintf("TCR+HLA (AUC = %.3f)", combined_auc)
     )
   )
+  roc_df <- roc_df[order(roc_df$Model, roc_df$FPR, roc_df$TPR), ]
 
   # P-value annotation
   p_annotation <- if (!is.na(delong_p)) {
@@ -4305,7 +4309,7 @@ plot_tcr_hla_roc_comparison <- function(tcr_predictions, combined_predictions,
 
   # Create plot
   p <- ggplot2::ggplot(roc_df, ggplot2::aes(x = FPR, y = TPR, color = Model)) +
-    ggplot2::geom_step(direction = "hv", linewidth = 1.2) +
+    ggplot2::geom_step(direction = "vh", linewidth = 1.2) +
     ggplot2::geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "gray50") +
     ggplot2::scale_color_manual(values = setNames(c(tcr_color, combined_color),
                                                    unique(roc_df$Model))) +

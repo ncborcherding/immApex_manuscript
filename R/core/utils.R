@@ -1935,9 +1935,10 @@ plot_roc_curve <- function(roc_obj, title_txt = "ROC Curve", ci = TRUE) {
     specificity = roc_obj$specificities,
     sensitivity = roc_obj$sensitivities
   )
+  df <- df[order(1 - df$specificity, df$sensitivity), ]
 
   p <- ggplot2::ggplot(df, ggplot2::aes(x = 1 - specificity, y = sensitivity)) +
-    ggplot2::geom_step(direction = "hv", color = "#440154", linewidth = 1.2) +
+    ggplot2::geom_step(direction = "vh", color = "#440154", linewidth = 1.2) +
     ggplot2::geom_abline(slope = 1, intercept = 0,
                          linetype = "dashed", color = "grey50") +
     ggplot2::annotate("text", x = 0.7, y = 0.3,

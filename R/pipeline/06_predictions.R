@@ -1143,12 +1143,13 @@ generate_model_comparison_plots <- function(model_comparison, all_model_results,
             dplyr::rename(model = model_type),
           by = "model"
         ) %>%
-        dplyr::mutate(model_label = sprintf("%s (AUC=%.3f)", model, auc))
+        dplyr::mutate(model_label = sprintf("%s (AUC=%.3f)", model, auc)) %>%
+        dplyr::arrange(model_label, 1 - specificity, sensitivity)
 
       p_roc <- ggplot2::ggplot(roc_data,
                                 ggplot2::aes(x = 1 - specificity, y = sensitivity,
                                              color = model_label)) +
-        ggplot2::geom_line(linewidth = 1) +
+        ggplot2::geom_step(direction = "vh", linewidth = 1) +
         ggplot2::geom_abline(intercept = 0, slope = 1, linetype = "dashed", color = "gray50") +
         ggplot2::scale_color_brewer(palette = "Set1") +
         ggplot2::labs(
@@ -1457,10 +1458,11 @@ generate_prediction_plots <- function(roc_obj, predictions, y_true, output_dir,
       # Order factor so Combined Model is first
       model_order <- c("Combined Model", names(individual_rocs))
       roc_data$model <- factor(roc_data$model, levels = model_order)
+      roc_data <- roc_data[order(roc_data$model, roc_data$fpr, roc_data$tpr), ]
 
       # Create plot
       p <- ggplot(roc_data, aes(x = fpr, y = tpr, color = model, linetype = model)) +
-        geom_line(linewidth = 1.2) +
+        geom_step(direction = "vh", linewidth = 1.2) +
         geom_abline(intercept = 0, slope = 1, linetype = "dotted", color = "gray50") +
         scale_color_manual(values = colors, labels = auc_labels) +
         scale_linetype_manual(values = c("Combined Model" = "solid",
@@ -4539,9 +4541,10 @@ generate_robustness_plots <- function(results, output_dir, cfg = NULL) {
 
     if (nrow(roc_data) > 0) {
       roc_data$model <- factor(roc_data$model, levels = names(colors))
+      roc_data <- roc_data[order(roc_data$model, roc_data$fpr, roc_data$tpr), ]
 
       p_roc <- ggplot(roc_data, aes(x = fpr, y = tpr, color = model)) +
-        geom_line(linewidth = 1.2) +
+        geom_step(direction = "vh", linewidth = 1.2) +
         geom_abline(intercept = 0, slope = 1, linetype = "dotted", color = "gray50") +
         scale_color_manual(values = colors, labels = auc_labels) +
         labs(
@@ -4592,9 +4595,10 @@ generate_robustness_plots <- function(results, output_dir, cfg = NULL) {
 
     if (nrow(loio_rocs) > 0) {
       loio_rocs$group <- factor(loio_rocs$group, levels = c("Campath", "Simulect", "Solumedrol"))
+      loio_rocs <- loio_rocs[order(loio_rocs$group, loio_rocs$fpr, loio_rocs$tpr), ]
 
       p_loio <- ggplot(loio_rocs, aes(x = fpr, y = tpr, color = group)) +
-        geom_line(linewidth = 1.2) +
+        geom_step(direction = "vh", linewidth = 1.2) +
         geom_abline(intercept = 0, slope = 1, linetype = "dotted", color = "gray50") +
         scale_color_manual(values = loio_colors, labels = loio_labels) +
         labs(
@@ -5634,11 +5638,12 @@ compare_benchmark_models <- function(data, outcome, features, model_specs, cv_fo
 
       roc_data <- roc_data %>%
         dplyr::left_join(model_aucs %>% dplyr::select(model, label), by = "model") %>%
-        dplyr::mutate(model = label)
+        dplyr::mutate(model = label) %>%
+        dplyr::arrange(model, 1 - specificity, sensitivity)
 
       p_roc_all <- ggplot2::ggplot(roc_data,
                                     ggplot2::aes(x = 1 - specificity, y = sensitivity, color = model)) +
-        ggplot2::geom_line(linewidth = 1) +
+        ggplot2::geom_step(direction = "vh", linewidth = 1) +
         ggplot2::geom_abline(intercept = 0, slope = 1, linetype = "dashed", color = "gray50") +
         ggplot2::scale_color_brewer(palette = "Set1") +
         ggplot2::labs(
@@ -6016,9 +6021,11 @@ evaluate_benchmarked_model <- function(tuned_model, data, outcome, features, cv_
     specificity = roc_obj$specificities,
     threshold = roc_obj$thresholds
   )
+  roc_df <- roc_df[order(1 - roc_df$specificity, roc_df$sensitivity), ]
 
   p_roc <- ggplot2::ggplot(roc_df, ggplot2::aes(x = 1 - specificity, y = sensitivity)) +
-    ggplot2::geom_line(color = tryCatch(get_colors("model", cfg)["Combined"],
+    ggplot2::geom_step(direction = "vh",
+                       color = tryCatch(get_colors("model", cfg)["Combined"],
                                         error = function(e) "#2166ac"), linewidth = 1.2) +
     ggplot2::geom_abline(intercept = 0, slope = 1, linetype = "dashed", color = "gray50") +
     ggplot2::annotate("text", x = 0.7, y = 0.2,

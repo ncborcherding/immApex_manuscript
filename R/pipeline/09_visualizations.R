@@ -3575,6 +3575,7 @@ generate_prediction_figures_single <- function(plot_df, prediction_results, outp
         specificity = roc_obj$specificities,
         fpr = 1 - roc_obj$specificities
       )
+      roc_df <- roc_df[order(roc_df$fpr, roc_df$sensitivity), ]
 
       # Get optimal point
       opt_sens <- prediction_results$sensitivity
@@ -3582,7 +3583,7 @@ generate_prediction_figures_single <- function(plot_df, prediction_results, outp
 
       model_cols <- get_colors("model", cfg)
       p <- ggplot2::ggplot(roc_df, ggplot2::aes(x = fpr, y = sensitivity)) +
-        ggplot2::geom_step(direction = "hv", color = model_cols["Combined"], linewidth = 1.5) +
+        ggplot2::geom_step(direction = "vh", color = model_cols["Combined"], linewidth = 1.5) +
         ggplot2::geom_abline(intercept = 0, slope = 1, linetype = "dashed", color = "gray50") +
         ggplot2::geom_point(data = data.frame(fpr = 1 - opt_spec, sensitivity = opt_sens),
                             color = model_cols["Network-Only"], size = 4) +
@@ -3650,10 +3651,11 @@ generate_prediction_figures_single <- function(plot_df, prediction_results, outp
       # Order factor so Combined Model is first
       model_order <- c("Combined Model", names(individual_rocs))
       roc_data$model <- factor(roc_data$model, levels = model_order)
+      roc_data <- roc_data[order(roc_data$model, roc_data$fpr, roc_data$tpr), ]
 
       # Create plot
       p <- ggplot2::ggplot(roc_data, ggplot2::aes(x = fpr, y = tpr, color = model, linetype = model)) +
-        ggplot2::geom_step(direction = "hv", linewidth = 1.2) +
+        ggplot2::geom_step(direction = "vh", linewidth = 1.2) +
         ggplot2::geom_abline(intercept = 0, slope = 1, linetype = "dotted", color = "gray50") +
         ggplot2::scale_color_manual(values = colors, labels = auc_labels) +
         ggplot2::scale_linetype_manual(values = c("Combined Model" = "solid",
