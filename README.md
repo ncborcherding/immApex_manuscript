@@ -311,6 +311,7 @@ Based on data from:
 - Sanders et al. (2024) Frontiers in Immunology. "Serial surveillance of kidney transplant recipients by T-cell receptor sequencing"
   https://www.frontiersin.org/journals/immunology/articles/10.3389/fimmu.2025.1516772/full
 
-## Authors
+Citation:
+- Borcherding, Nicholas, et al. "Pre-transplant TCR Network Topology Predicts Kidney Allograft Rejection Independent of HLA Mismatch." bioRxiv (2026): 2026-05.
+  https://www.biorxiv.org/content/10.64898/2026.05.04.722749v1.abstract
 
-Analysis pipeline developed for TCR network-based transplant monitoring research.
