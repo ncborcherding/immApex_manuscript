@@ -1,0 +1,96 @@
+# ==============================================================================
+# SIGDEL 2022 EXTERNAL VALIDATION COHORT CONFIGURATION
+# ==============================================================================
+#
+# Second Adaptive-platform cohort used for external validation of the network
+# topology findings derived from the Sanders_IA_2024 cohort.
+#
+# This config is deliberately separate from config/config.yml so that re-running
+# the external cohort cannot perturb the primary cohort's cached objects.
+#
+# The `network` block below MUST stay numerically identical to the primary
+# config. Networks built under different thresholds are not comparable, and
+# comparability is the entire point of this cohort.
+# ==============================================================================
+
+cohort:
+  name: "Sigdel2022"
+  # Adaptive immunoSEQ export version. v2 files have no leading header block and
+  # use `aminoAcid` / `count (templates/reads)`; the Sanders v4 files carry a
+  # 22-line header. This drives which reader is used.
+  export_version: "v2"
+  header_lines: 0
+
+# ------------------------------------------------------------------------------
+# FILE PATHS
+# ------------------------------------------------------------------------------
+paths:
+  data_dir: "data/Sigdel2022/immuneAccessExport_2026-03-11"
+
+  # Kept separate from output/Objects so the primary cohort stays untouched
+  processed_dir: "output/Sigdel2022/Objects"
+  viz_dir: "output/Sigdel2022/Visuals"
+  summary_dir: "output/Sigdel2022/Summaries"
+
+  # Clinical metadata is not yet available for this cohort. When it arrives,
+  # point this at the file and set labels.source to "metadata".
+  clinical_metadata: null
+
+# ------------------------------------------------------------------------------
+# OUTCOME LABELS
+# ------------------------------------------------------------------------------
+labels:
+  # "filename" derives outcome from the AR_/STA_ filename prefix. This is
+  # PROVISIONAL. Every derived label carries label_source = "filename" so it can
+  # be identified and overwritten once real clinical metadata lands.
+  source: "filename"
+
+  group_map:
+    AR: "Non-Stable"    # acute rejection
+    STA: "Stable"
+
+# ------------------------------------------------------------------------------
+# FACTOR LEVELS
+# ------------------------------------------------------------------------------
+factors:
+  # Binary by construction. This cohort has no Borderline category, unlike the
+  # three-level status_3mo in the primary cohort.
+  outcome_levels: ["Stable", "Non-Stable"]
+  group_levels: ["STA", "AR"]
+  prep_levels: ["standard", "clot"]
+
+# ------------------------------------------------------------------------------
+# DATA FILTERS
+# ------------------------------------------------------------------------------
+filters:
+  # All 327 files are retained, including at-rejection (AR) samples, which have
+  # no counterpart in the Sanders design and are analyzed separately.
+  exclude_patterns: []
+
+  min_clones: 100
+  min_reads: 1000
+
+# ------------------------------------------------------------------------------
+# NETWORK CONSTRUCTION PARAMETERS
+# Mirror of config/config.yml -> network. Do not diverge.
+# ------------------------------------------------------------------------------
+network:
+  distance_threshold: 0.3
+  filter_v_gene: TRUE
+  distance_normalization: "length"
+  community_resolution: 1.0
+  min_network_nodes: 10
+
+  # Disabled for this cohort: resolution optimization is bootstrapped per-cohort
+  # and would introduce a parameter difference against the primary networks.
+  # The primary cohort's selected resolution should be applied instead.
+  resolution_optimization:
+    enabled: FALSE
+
+# ------------------------------------------------------------------------------
+# LOGGING
+# ------------------------------------------------------------------------------
+logging:
+  verbosity: 1
+  log_to_file: TRUE
+  log_file: "output/Sigdel2022/sigdel_pipeline.log"

@@ -228,6 +228,21 @@ parse_filename_metadata <- function(cfg,file_paths) {
     ) %>%
     dplyr::select(file_name, sample_id, tissue, induction, time_numeric, timepoint, status_3mo)
 
+  # The sample overview lists every sequenced specimen, including the ones
+  # discover_repertoire_files() filtered out via cfg$filters$exclude_patterns
+  # (Urine, for_cause, at-Rejection). Restrict the metadata to the files that
+  # actually survived discovery, so sample counts taken off `meta` match the
+  # samples that are really analyzed. These rows were previously dropped further
+  # downstream by joins against the built networks, so this does not change any
+  # result; it just stops `meta` from over-reporting.
+  kept <- basename(file_paths)
+  n_before <- nrow(tags)
+  tags <- tags %>% dplyr::filter(file_name %in% kept)
+  if (n_before > nrow(tags)) {
+    log_message(sprintf("  Metadata restricted to discovered files: %d -> %d rows",
+                        n_before, nrow(tags)))
+  }
+
   return(tags)
 }
 
@@ -253,6 +268,66 @@ load_hla_data <- function(xlsx_path) {
   })
 }
 
+#' Normalize HLA sheet patient IDs to the TCR filename convention
+#'
+#' The HLA metadata sheet and the TCR filenames use three different ID forms:
+#'   - "01R".."37R"      match the TCR filenames directly
+#'   - "42R".."70R"      are reversed relative to the TCR files ("R42".."R70")
+#'   - "EV-01R".."EV-29R" are the external-validation patients, whose TCR files
+#'                        are prefixed "R01".."R29"
+#'
+#' Note that "01R" and "R01" are DIFFERENT patients, so an exact match must
+#' always take precedence over a rewrite. Candidate rewrites are checked against
+#' the patient IDs actually parsed from the filenames rather than hard-coded, and
+#' anything that fails to resolve is returned as NA with a warning. A silent
+#' mis-join is therefore not possible.
+#'
+#' @param ids Character vector of IDs from the HLA sheet
+#' @param known_ids Character vector of sample_id values parsed from filenames
+#' @return Character vector in the TCR filename convention (NA where unresolved)
+normalize_hla_sample_ids <- function(ids, known_ids) {
+  known_ids <- unique(known_ids[!is.na(known_ids)])
+
+  resolved <- vapply(ids, function(id) {
+    if (is.na(id)) return(NA_character_)
+    id <- str_trim(id)
+
+    # Ordered candidates: exact match first, then digit-block relocation.
+    # Digits are carried verbatim so zero padding is preserved (EV-01R -> R01).
+    digits <- str_extract(id, "\\d+")
+    candidates <- c(
+      id,
+      if (!is.na(digits) && str_detect(id, "^EV[-_ ]?\\d+R$")) paste0("R", digits),
+      if (!is.na(digits) && str_detect(id, "^\\d+R$"))         paste0("R", digits)
+    )
+
+    hit <- candidates[candidates %in% known_ids]
+    if (length(hit) == 0) NA_character_ else hit[1]
+  }, character(1), USE.NAMES = FALSE)
+
+  n_rewritten <- sum(!is.na(resolved) & resolved != ids)
+  if (n_rewritten > 0) {
+    log_message(sprintf("  HLA ID normalization: %d of %d IDs rewritten to filename convention",
+                        n_rewritten, length(ids)))
+  }
+
+  unresolved <- ids[is.na(resolved) & !is.na(ids)]
+  if (length(unresolved) > 0) {
+    log_warning(sprintf("HLA rows with no matching TCR sample: %s",
+                        paste(unresolved, collapse = ", ")))
+  }
+
+  # Guard against two sheet rows collapsing onto one patient
+  dupes <- resolved[!is.na(resolved)]
+  dupes <- unique(dupes[duplicated(dupes)])
+  if (length(dupes) > 0) {
+    log_warning(sprintf("HLA IDs collided after normalization: %s",
+                        paste(dupes, collapse = ", ")))
+  }
+
+  resolved
+}
+
 #' Merge HLA data with sample metadata
 #' @param meta Sample metadata
 #' @param hla_data HLA typing data
@@ -267,8 +342,20 @@ merge_hla_data <- function(meta, hla_data) {
     return(meta)
   }
 
+  # Reconcile the sheet's ID convention with the one parsed from filenames.
+  # Without this, the "42R"-style and "EV-01R"-style rows silently fail to join.
+  hla_data[[hla_id_col]] <- normalize_hla_sample_ids(
+    hla_data[[hla_id_col]],
+    known_ids = meta[[meta_id_col]]
+  )
+  hla_data <- hla_data[!is.na(hla_data[[hla_id_col]]), ]
+
   merged <- meta %>%
     left_join(hla_data, by = setNames(hla_id_col, meta_id_col))
+
+  log_message(sprintf("  HLA merge: %d of %d patients matched to a typing row",
+                      length(intersect(unique(meta[[meta_id_col]]), hla_data[[hla_id_col]])),
+                      dplyr::n_distinct(meta[[meta_id_col]])))
 
   merged
 }
@@ -334,7 +421,20 @@ read_repertoire_file <- function(file_path, cfg) {
   if(!"count" %in% colnames(rep_data)) {
     rep_data$count <- 1
   }
-  
+
+  standardize_repertoire(rep_data)
+}
+
+#' Standardize V/J gene naming and apply CDR3 quality filters
+#'
+#' Shared by every cohort so that repertoires from different Adaptive export
+#' versions receive identical preprocessing. Expects a cleaned data frame with
+#' at least `amino_acid`, `count`, and Adaptive-style V/J gene columns.
+#'
+#' @param rep_data Data frame after column-name standardization
+#' @return Tibble collapsed to one row per (amino_acid, v) with count and frequency
+standardize_repertoire <- function(rep_data) {
+
   rep_data <- rep_data %>%
     mutate(
       v = if_else(is.na(v_gene_name), v_gene_name_ties, v_gene_name),
@@ -419,6 +519,37 @@ read_repertoire_file <- function(file_path, cfg) {
     arrange(desc(count))
 
   rep_data
+}
+
+#' Rebuild the cached metadata without reprocessing repertoire files
+#'
+#' run_import(force = TRUE) rebuilds metadata AND re-reads every raw .tsv.gz,
+#' which takes over an hour. When only the metadata logic or the metadata inputs
+#' have changed (HLA sheet, sample overview, ID conventions), the processed
+#' repertoire .rds files are still valid and re-reading them is wasted work.
+#'
+#' This refreshes metadata_objects.rds in place and leaves the repertoire cache
+#' untouched. Use it after editing anything in the metadata path.
+#'
+#' @param cfg Configuration list from load_config()
+#' @return The rebuilt metadata object, invisibly saved to disk
+#' @export
+refresh_metadata_only <- function(cfg) {
+  processed_dir <- file.path(cfg$paths$processed_dir, "Processed")
+  dir.create(processed_dir, recursive = TRUE, showWarnings = FALSE)
+
+  all_files <- discover_repertoire_files(cfg)
+  log_message(sprintf("  Discovered %d repertoire files", length(all_files)))
+
+  metadata_obj <- process_metadata(cfg, all_files)
+  saveRDS(metadata_obj, file.path(processed_dir, "metadata_objects.rds"))
+
+  log_message(sprintf("  Metadata refreshed: %d samples, %d patients, %d DRTC samples",
+                      nrow(metadata_obj$meta),
+                      dplyr::n_distinct(metadata_obj$meta$sample_id),
+                      nrow(metadata_obj$drtc_meta)))
+
+  metadata_obj
 }
 
 #' Create repertoire index for lazy loading
