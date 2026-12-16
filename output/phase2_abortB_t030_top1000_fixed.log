@@ -1,0 +1,19 @@
+Warning messages:
+1: package ‘dplyr’ was built under R version 4.5.2 
+2: package ‘readr’ was built under R version 4.5.2 
+=== abort B: coarse cost geometry, 181,544-node reference ===
+reference built in 40.1 min, 186,674,133 edges, 835 components
+components 835 | giant 180,708 (99.5%) | n_other floor 834 | limit 1,250
+component-count form of abort B: FEASIBLE, searching for r*
+  res 1e-05      K 1,328     (294 s)
+    K_giant 494      n_other 834      m 0.5923  (m below the margin)
+  res 0.0001     K 3,332     (282 s)
+    K_giant 2,498    n_other 834      m 2.9952  (m below the margin)
+  res 0.001      K 5,569     (278 s)
+    K_giant 4,735    n_other 834      m 5.6775  (over the K cap)
+  res 0.000316228 K 5,186     (344 s)
+    K_giant 4,352    n_other 834      m 5.2182  (over the K cap)
+  res 0.000177828 K 4,306     (293 s)
+    K_giant 3,472    n_other 834      m 4.1631  <- COMPLIES
+  res 0.000133352 K 3,775     (300 s)
+    K_giant 2,941    n_other 834      m 3.5264  <- COMPLIES

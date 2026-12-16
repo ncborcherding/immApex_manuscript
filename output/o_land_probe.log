@@ -1,0 +1,24 @@
+Warning messages:
+1: package ‘dplyr’ was built under R version 4.5.2 
+2: package ‘readr’ was built under R version 4.5.2 
+3: package ‘yaml’ was built under R version 4.5.2 
+4: package ‘digest’ was built under R version 4.5.2 
+O_self PASS at nested AUC 0.5121 -> O_land is eligible
+G9 PASS: shrinkage 0.0149 -> thresholds 0.70 and 0.6851
+epsilon 0.1500 (= 0.05 x median positive cost 3); guard 0.008571; K 2439
+units 205 (54 Sanders / 151 Sigdel) | union 93,726 seqs | nb 5,343,142 edges
+
+=============== PROBE: one fold, real timing ===============
+  reference: 75,551 nodes | K 2,041 | m 2.63 | frac_far 0.4748 | 9.2 min
+  epsilon 0.1500 vs this fold's guard 0.008571
+  patients with zero matched mass: 0
+
+  timing 48 patients (24/24 Sanders/Sigdel, 1128 pairs) at batch_size 256 ...
+  28906.4 s for 1128 pairs -> 25.6262 s/pair | unconverged batches 1
+  distance summary: min 0.011301 med 0.15517 max 0.48435 | any negative FALSE
+
+  EXTRAPOLATION to 20,910 pairs: OT 8930.7 min | fold 8939.9 min (over-estimate)
+  stage 1 (reps 2, k 5) = 10 folds -> 1490.0 h
+  stage 2 (reps 5, k 5) = 25 folds -> 3725.0 h total
+
+  PROBE ONLY: nothing was written. Set O_LAND_PROBE= to run the gate.

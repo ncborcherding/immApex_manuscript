@@ -53,6 +53,17 @@ load_required_packages()
 # SOURCE ALL PIPELINE MODULES
 # ==============================================================================
 
+# Core modules beyond utils.R define functions only, so they load after
+# load_required_packages() and before the pipeline files that call them.
+core_files <- setdiff(
+  sort(list.files(file.path(main_dir, "core"), pattern = "\\.R$", full.names = TRUE)),
+  file.path(main_dir, "core", "utils.R")
+)
+for (f in core_files) {
+  cat(sprintf("  Sourcing: core/%s\n", basename(f)))
+  source(f)
+}
+
 cat("Loading pipeline modules...\n")
 
 pipeline_files <- list.files(
@@ -269,8 +280,10 @@ run_pipeline <- function(
     # This is the primary prediction pipeline:
     # - Compares Elastic Net, Random Forest, and XGBoost
     # - Uses EPV-based feature selection INSIDE each CV fold (no leakage)
-    # - Leave-One-Patient-Out cross-validation
-    # - Selects best model based on CV-AUC
+    # - Repeated stratified k-fold CV (NOT leave-one-out: single-patient hold-out
+    #   leaks the training base rate; see make_cv_folds in R/core/utils.R)
+    # - Reports a PRESPECIFIED primary algorithm; the others are a sensitivity
+    #   analysis, not ranked by AUC on the evaluation set
     # - Generates ROC, PR curves, and feature importance comparison
     # =========================================================================
     log_message("")

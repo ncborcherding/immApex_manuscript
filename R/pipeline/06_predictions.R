@@ -103,7 +103,7 @@ run_predictions <- function(cfg, unified_df) {
   # ===========================================================================
   log_message("[4/5] Comparing model performance...")
 
-  model_comparison <- compare_nested_cv_models(all_model_results, model_data)
+  model_comparison <- compare_nested_cv_models(all_model_results, model_data, cfg)
 
   best_model_name <- model_comparison$best_model
   best_model_results <- all_model_results[[best_model_name]]
@@ -121,15 +121,22 @@ run_predictions <- function(cfg, unified_df) {
   log_message("[5/5] Evaluating model performance...")
   evaluation <- evaluate_model(model_results, model_data, output_dir, cfg)
 
-  # Correct stored CV predictions direction if needed
-  # evaluate_model() ensures higher = NonStable; propagate to stored predictions
-  valid_idx <- !is.na(model_results$cv_predictions)
-  stored_roc <- pROC::roc(model_results$y_true[valid_idx],
-                           model_results$cv_predictions[valid_idx], quiet = TRUE)
-  if (stored_roc$direction == ">") {
-    log_message("  Correcting stored cv_predictions direction")
-    model_results$cv_predictions <- 1 - model_results$cv_predictions
+  # NOTE (2026-11-16): a block here used to flip the stored cv_predictions whenever
+  # pROC auto-detected direction ">", i.e. whenever higher predicted risk went with
+  # Stable patients. That is best-orientation selection using the outcome labels, and
+  # because the flipped vector was then persisted by save_prediction_results() below,
+  # every downstream consumer (07_hla_analysis.R, 08_longitudinal.R, every figure)
+  # inherited an inverted vector that no later check could detect. Removed. Predictions
+  # are now stored exactly as the model produced them, and an anti-predictive model
+  # reports an AUC below 0.5 instead of its mirror image.
+  flip_diag <- diagnose_prediction_orientation(model_results$y_true,
+                                               model_results$cv_predictions)
+  if (isTRUE(flip_diag$anti_predictive)) {
+    log_warning(sprintf(
+      "  ANTI-PREDICTIVE: held-out predictions are inversely associated with outcome (AUC %.4f, cor %.3f). Not flipping.",
+      flip_diag$auc_natural, flip_diag$cor_pred_outcome))
   }
+  model_results$orientation_diagnostic <- flip_diag
 
   # Generate comparison visualizations
   generate_model_comparison_plots(model_comparison, all_model_results, output_dir, cfg)
@@ -337,7 +344,10 @@ get_candidate_features <- function(model_df, cfg) {
     # Residualized DRTC metrics (if DRTC also scales with size)
     "CD8_DRTC_fraction_resid", "CD4_DRTC_fraction_resid",
     "CD8_DRTC_connectivity_resid", "CD4_DRTC_connectivity_resid",
-    "assortativity_drtc_resid",
+    # assortativity_drtc_resid removed: it was requested as a predictor here but
+    # is not a column in unified_graph_metrics.csv and never was. Do not create it
+    # -- stored *_resid come from a GAM fitted across every row including test
+    # folds, so they are banned as model inputs. Residualise in-fold or not at all.
 
     # ==========================================================================
     # CLINICAL/TREATMENT VARIABLES
@@ -438,70 +448,91 @@ train_elastic_net <- function(model_df, candidate_features, cfg) {
   max_features <- max(2, floor(n_events / 5))
 
   log_message(sprintf("  EPV constraint: max %d features per fold", max_features))
-  log_message("  CRITICAL: Feature selection now occurs INSIDE each CV fold")
+  log_message("  Feature selection occurs INSIDE each CV fold (no selection leakage)")
 
-  # Leave-one-out CV predictions
-  cv_predictions <- numeric(nrow(model_df))
-  cv_fold_models <- list()
-  cv_fold_features <- list()  # Track which features used in each fold
+  # ===========================================================================
+  # CROSS-VALIDATION SCHEME
+  # ===========================================================================
+  # Was leave-one-patient-out. LOOCV is unsafe here: the training class balance is
+  # an affine function of the single held-out label, so the training base rate
+  # anti-ranks that label and the reported AUC becomes the mirror image of a
+  # near-chance model. Measured on this cohort, permuted labels through LOOCV
+  # returned 0.705; through repeated stratified k-fold they return ~0.48-0.50.
+  # See make_cv_folds() in R/core/utils.R for the derivation.
+  cv_spec <- resolve_cv_scheme(cfg)
+  folds <- make_cv_folds(y, scheme = cv_spec$scheme, k = cv_spec$k,
+                         reps = cv_spec$reps, seed = PREDICTION_SEED)
+  log_message(sprintf("  CV scheme: %s (k=%s, reps=%d)",
+                      folds$scheme, folds$k, folds$reps))
 
-  for (i in 1:nrow(model_df)) {
-    # Training data (all but patient i)
-    train_idx <- setdiff(1:nrow(model_df), i)
-    train_df <- model_df[train_idx, ]
-    y_train <- y[train_idx]
+  # Each observation is predicted once per repeat. Out-of-fold predictions are
+  # averaged across repeats, and the per-repeat AUC spread is reported so the
+  # sampling variability of the estimate is visible rather than implied.
+  pred_mat <- matrix(NA_real_, nrow = nrow(model_df), ncol = folds$reps)
+  cv_fold_features <- list()
+  per_rep_auc <- rep(NA_real_, folds$reps)
 
-    # =========================================================================
-    # FEATURE SELECTION INSIDE CV FOLD (NO LEAKAGE)
-    # =========================================================================
-    fold_features <- select_features_in_fold(
-      train_df = train_df,
-      candidate_features = candidate_features,
-      max_features = max_features,
-      cfg = cfg
-    )
+  for (r in seq_len(folds$reps)) {
+    assign_r <- folds$assignments[[r]]
+    for (kk in sort(unique(assign_r))) {
+      test_idx  <- which(assign_r == kk)
+      train_idx <- which(assign_r != kk)
+      train_df  <- model_df[train_idx, ]
+      y_train   <- y[train_idx]
 
-    if (length(fold_features) < 2) {
-      # Fallback: use first max_features available
-      fold_features <- candidate_features[1:min(max_features, length(candidate_features))]
-    }
+      if (length(unique(y_train)) < 2) next
 
-    cv_fold_features[[i]] <- fold_features
-
-    # Prepare matrices for this fold
-    X_train <- train_df %>%
-      dplyr::select(dplyr::all_of(fold_features)) %>%
-      as.matrix()
-
-    X_test <- model_df[i, fold_features, drop = FALSE] %>%
-      as.matrix()
-
-    # Impute missing with TRAINING median (no leakage from test)
-    train_medians <- apply(X_train, 2, median, na.rm = TRUE)
-    for (j in 1:ncol(X_train)) {
-      X_train[is.na(X_train[, j]), j] <- train_medians[j]
-      X_test[is.na(X_test[, j]), j] <- train_medians[j]
-    }
-
-    # Fit elastic net (alpha = 0.5 for elastic net)
-    set.seed(PREDICTION_SEED + i)  # Different seed per fold for reproducibility
-    fit <- tryCatch({
-      glmnet::cv.glmnet(
-        X_train, y_train,
-        family = "binomial",
-        alpha = 0.5,
-        nfolds = min(5, length(y_train) - 1)
+      fold_features <- select_features_in_fold(
+        train_df = train_df,
+        candidate_features = candidate_features,
+        max_features = max_features,
+        cfg = cfg
       )
-    }, error = function(e) NULL)
+      if (length(fold_features) < 2) {
+        fold_features <- candidate_features[1:min(max_features, length(candidate_features))]
+      }
+      cv_fold_features[[length(cv_fold_features) + 1]] <- fold_features
 
-    if (!is.null(fit)) {
-      cv_predictions[i] <- predict(fit, newx = X_test,
-                                   s = "lambda.min", type = "response")[1]
-      cv_fold_models[[i]] <- fit
-    } else {
-      cv_predictions[i] <- NA
+      X_train <- as.matrix(dplyr::select(train_df, dplyr::all_of(fold_features)))
+      X_test  <- as.matrix(model_df[test_idx, fold_features, drop = FALSE])
+
+      # Impute from TRAINING rows only.
+      train_medians <- apply(X_train, 2, median, na.rm = TRUE)
+      for (j in seq_len(ncol(X_train))) {
+        X_train[is.na(X_train[, j]), j] <- train_medians[j]
+        X_test[is.na(X_test[, j]), j]   <- train_medians[j]
+      }
+
+      set.seed(PREDICTION_SEED + 1000L * r + kk)
+      fit <- tryCatch({
+        glmnet::cv.glmnet(
+          X_train, y_train,
+          family = "binomial",
+          alpha = 0.5,
+          nfolds = min(5, length(y_train) - 1)
+        )
+      }, error = function(e) NULL)
+
+      if (!is.null(fit)) {
+        pred_mat[test_idx, r] <- as.numeric(
+          predict(fit, newx = X_test, s = "lambda.min", type = "response"))
+      }
+    }
+    ok_r <- !is.na(pred_mat[, r])
+    if (sum(ok_r) > 5 && length(unique(y[ok_r])) == 2 &&
+        stats::sd(pred_mat[ok_r, r]) > 0) {
+      per_rep_auc[r] <- as.numeric(pROC::auc(
+        pROC::roc(y[ok_r], pred_mat[ok_r, r], quiet = TRUE, direction = "<")))
     }
   }
+
+  cv_predictions <- rowMeans(pred_mat, na.rm = TRUE)
+  cv_predictions[is.nan(cv_predictions)] <- NA_real_
+
+  log_message(sprintf("  Per-repeat AUC (direction pinned): %s",
+                      paste(sprintf("%.3f", per_rep_auc), collapse = ", ")))
+  log_message(sprintf("  Mean across repeats: %.4f (sd %.4f)",
+                      mean(per_rep_auc, na.rm = TRUE), stats::sd(per_rep_auc, na.rm = TRUE)))
 
   # Report feature selection consistency across folds
   feature_counts <- table(unlist(cv_fold_features))
@@ -563,7 +594,12 @@ train_elastic_net <- function(model_df, candidate_features, cfg) {
     features = stable_features,
     fold_features = cv_fold_features,
     feature_stability = feature_counts,
-    coefficients = coef_df
+    coefficients = coef_df,
+    cv_scheme = folds$scheme,
+    cv_k = folds$k,
+    cv_reps = folds$reps,
+    per_rep_auc = per_rep_auc,
+    cv_predictions_by_rep = pred_mat
   )
 }
 
@@ -600,69 +636,68 @@ train_random_forest_nested <- function(model_df, candidate_features, cfg) {
 
   log_message(sprintf("    EPV constraint: max %d features per fold", max_features))
 
-  # Leave-one-out CV predictions
-  cv_predictions <- numeric(nrow(model_df))
+  # Was leave-one-patient-out. Replaced with repeated stratified k-fold so this
+  # algorithm is compared with elastic net under the SAME scheme. Under the old
+  # scheme the model comparison picked a winner by which.max over auto-direction
+  # AUCs, which rewarded whichever algorithm was most strongly anti-correlated.
+  cv_spec <- resolve_cv_scheme(cfg)
+  folds <- make_cv_folds(y, scheme = cv_spec$scheme, k = cv_spec$k,
+                         reps = cv_spec$reps, seed = PREDICTION_SEED)
+  pred_mat <- matrix(NA_real_, nrow = nrow(model_df), ncol = folds$reps)
   cv_fold_features <- list()
 
-  for (i in 1:nrow(model_df)) {
-    train_idx <- setdiff(1:nrow(model_df), i)
-    train_df <- model_df[train_idx, ]
-    y_train <- y[train_idx]
+  for (r in seq_len(folds$reps)) {
+    assign_r <- folds$assignments[[r]]
+    for (kk in sort(unique(assign_r))) {
+      test_idx  <- which(assign_r == kk)
+      train_idx <- which(assign_r != kk)
+      train_df  <- model_df[train_idx, ]
+      y_train   <- y[train_idx]
+      if (length(unique(y_train)) < 2) next
 
-    # Feature selection INSIDE CV fold
-    fold_features <- select_features_in_fold(
-      train_df = train_df,
-      candidate_features = candidate_features,
-      max_features = max_features,
-      cfg = cfg
-    )
-
-    if (length(fold_features) < 2) {
-      fold_features <- candidate_features[1:min(max_features, length(candidate_features))]
-    }
-
-    cv_fold_features[[i]] <- fold_features
-
-    # Prepare data
-    X_train <- train_df %>%
-      dplyr::select(dplyr::all_of(fold_features)) %>%
-      as.data.frame()
-
-    X_test <- model_df[i, fold_features, drop = FALSE] %>%
-      as.data.frame()
-
-    # Impute missing with training median
-    train_medians <- sapply(X_train, median, na.rm = TRUE)
-    for (j in seq_along(fold_features)) {
-      X_train[[j]][is.na(X_train[[j]])] <- train_medians[j]
-      X_test[[j]][is.na(X_test[[j]])] <- train_medians[j]
-    }
-
-    # Add outcome
-    train_data <- X_train
-    train_data$outcome <- factor(y_train, levels = c(0, 1))
-
-    # Fit Random Forest
-    set.seed(PREDICTION_SEED + i)
-    fit <- tryCatch({
-      ranger::ranger(
-        outcome ~ .,
-        data = train_data,
-        num.trees = 500,
-        mtry = max(1, floor(sqrt(length(fold_features)))),
-        min.node.size = 5,
-        probability = TRUE,
-        seed = PREDICTION_SEED + i
+      fold_features <- select_features_in_fold(
+        train_df = train_df,
+        candidate_features = candidate_features,
+        max_features = max_features,
+        cfg = cfg
       )
-    }, error = function(e) NULL)
+      if (length(fold_features) < 2) {
+        fold_features <- candidate_features[1:min(max_features, length(candidate_features))]
+      }
+      cv_fold_features[[length(cv_fold_features) + 1]] <- fold_features
 
-    if (!is.null(fit)) {
-      pred <- predict(fit, data = X_test)$predictions
-      cv_predictions[i] <- pred[, "1"]  # Probability of class 1 (NonStable)
-    } else {
-      cv_predictions[i] <- NA
+      X_train <- as.data.frame(dplyr::select(train_df, dplyr::all_of(fold_features)))
+      X_test  <- as.data.frame(model_df[test_idx, fold_features, drop = FALSE])
+
+      train_medians <- sapply(X_train, median, na.rm = TRUE)
+      for (j in seq_along(fold_features)) {
+        X_train[[j]][is.na(X_train[[j]])] <- train_medians[j]
+        X_test[[j]][is.na(X_test[[j]])]   <- train_medians[j]
+      }
+
+      train_data <- X_train
+      train_data$outcome <- factor(y_train, levels = c(0, 1))
+      set.seed(PREDICTION_SEED + 1000L * r + kk)
+      fit <- tryCatch({
+        ranger::ranger(
+          outcome ~ .,
+          data = train_data,
+          num.trees = 500,
+          mtry = max(1, floor(sqrt(length(fold_features)))),
+          min.node.size = 5,
+          probability = TRUE,
+          seed = PREDICTION_SEED + 1000L * r + kk
+        )
+      }, error = function(e) NULL)
+
+      if (!is.null(fit)) {
+        pred_mat[test_idx, r] <- predict(fit, data = X_test)$predictions[, "1"]
+      }
     }
   }
+
+  cv_predictions <- rowMeans(pred_mat, na.rm = TRUE)
+  cv_predictions[is.nan(cv_predictions)] <- NA_real_
 
   # Report feature selection consistency
   feature_counts <- table(unlist(cv_fold_features))
@@ -768,78 +803,72 @@ train_xgboost_nested <- function(model_df, candidate_features, cfg) {
 
   log_message(sprintf("    EPV constraint: max %d features per fold", max_features))
 
-  # Leave-one-out CV predictions
-  cv_predictions <- numeric(nrow(model_df))
+  # Was leave-one-patient-out. Replaced with repeated stratified k-fold so all three
+  # algorithms are compared under the SAME scheme. Under LOOCV this arm reported 0.688
+  # against a permuted null of 0.597, with a natural-direction AUC of 0.312.
+  cv_spec <- resolve_cv_scheme(cfg)
+  folds <- make_cv_folds(y, scheme = cv_spec$scheme, k = cv_spec$k,
+                         reps = cv_spec$reps, seed = PREDICTION_SEED)
+  pred_mat <- matrix(NA_real_, nrow = nrow(model_df), ncol = folds$reps)
   cv_fold_features <- list()
 
-  for (i in 1:nrow(model_df)) {
-    train_idx <- setdiff(1:nrow(model_df), i)
-    train_df <- model_df[train_idx, ]
-    y_train <- y[train_idx]
+  params <- list(
+    objective = "binary:logistic",
+    eval_metric = "auc",
+    eta = 0.1,
+    max_depth = 3,
+    min_child_weight = 3,
+    subsample = 0.8,
+    colsample_bytree = 0.8
+  )
 
-    # Feature selection INSIDE CV fold
-    fold_features <- select_features_in_fold(
-      train_df = train_df,
-      candidate_features = candidate_features,
-      max_features = max_features,
-      cfg = cfg
-    )
+  for (r in seq_len(folds$reps)) {
+    assign_r <- folds$assignments[[r]]
+    for (kk in sort(unique(assign_r))) {
+      test_idx  <- which(assign_r == kk)
+      train_idx <- which(assign_r != kk)
+      train_df  <- model_df[train_idx, ]
+      y_train   <- y[train_idx]
+      if (length(unique(y_train)) < 2) next
 
-    if (length(fold_features) < 2) {
-      fold_features <- candidate_features[1:min(max_features, length(candidate_features))]
-    }
+      fold_features <- select_features_in_fold(
+        train_df = train_df,
+        candidate_features = candidate_features,
+        max_features = max_features,
+        cfg = cfg
+      )
+      if (length(fold_features) < 2) {
+        fold_features <- candidate_features[1:min(max_features, length(candidate_features))]
+      }
+      cv_fold_features[[length(cv_fold_features) + 1]] <- fold_features
 
-    cv_fold_features[[i]] <- fold_features
+      X_train <- as.matrix(dplyr::select(train_df, dplyr::all_of(fold_features)))
+      X_test  <- as.matrix(model_df[test_idx, fold_features, drop = FALSE])
 
-    # Prepare matrices
-    X_train <- train_df %>%
-      dplyr::select(dplyr::all_of(fold_features)) %>%
-      as.matrix()
+      train_medians <- apply(X_train, 2, median, na.rm = TRUE)
+      for (j in seq_len(ncol(X_train))) {
+        X_train[is.na(X_train[, j]), j] <- train_medians[j]
+        X_test[is.na(X_test[, j]), j]   <- train_medians[j]
+      }
 
-    X_test <- model_df[i, fold_features, drop = FALSE] %>%
-      as.matrix()
+      dtrain <- xgboost::xgb.DMatrix(data = X_train, label = y_train)
+      dtest  <- xgboost::xgb.DMatrix(data = X_test)
 
-    # Impute missing with training median
-    train_medians <- apply(X_train, 2, median, na.rm = TRUE)
-    for (j in 1:ncol(X_train)) {
-      X_train[is.na(X_train[, j]), j] <- train_medians[j]
-      X_test[is.na(X_test[, j]), j] <- train_medians[j]
-    }
+      set.seed(PREDICTION_SEED + 1000L * r + kk)
+      fit <- tryCatch({
+        suppressWarnings({
+          xgboost::xgb.train(params = params, data = dtrain, nrounds = 100, verbose = 0)
+        })
+      }, error = function(e) NULL)
 
-    # Create DMatrix
-    dtrain <- xgboost::xgb.DMatrix(data = X_train, label = y_train)
-    dtest <- xgboost::xgb.DMatrix(data = X_test)
-
-    # XGBoost parameters (conservative for small data)
-    params <- list(
-      objective = "binary:logistic",
-      eval_metric = "auc",
-      eta = 0.1,
-      max_depth = 3,
-      min_child_weight = 3,
-      subsample = 0.8,
-      colsample_bytree = 0.8
-    )
-
-    # Fit XGBoost with early stopping via internal CV
-    set.seed(PREDICTION_SEED + i)
-    fit <- tryCatch({
-      suppressWarnings({
-        xgboost::xgb.train(
-          params = params,
-          data = dtrain,
-          nrounds = 100,
-          verbose = 0
-        )
-      })
-    }, error = function(e) NULL)
-
-    if (!is.null(fit)) {
-      cv_predictions[i] <- predict(fit, dtest)
-    } else {
-      cv_predictions[i] <- NA
+      if (!is.null(fit)) {
+        pred_mat[test_idx, r] <- as.numeric(predict(fit, dtest))
+      }
     }
   }
+
+  cv_predictions <- rowMeans(pred_mat, na.rm = TRUE)
+  cv_predictions[is.nan(cv_predictions)] <- NA_real_
 
   # Report feature selection consistency
   feature_counts <- table(unlist(cv_fold_features))
@@ -927,9 +956,12 @@ train_xgboost_nested <- function(model_df, candidate_features, cfg) {
 #' Compares CV predictions from multiple models and determines the best one.
 #'
 #' @param all_model_results List of model results
+#' @param cfg Configuration; supplies modeling$primary_algorithm. The reported model is
+#'   PRESPECIFIED rather than chosen by which.max over AUCs computed on the same
+#'   out-of-fold predictions used to evaluate them.
 #' @param model_data Original modeling data
 #' @return List with comparison results and best model name
-compare_nested_cv_models <- function(all_model_results, model_data) {
+compare_nested_cv_models <- function(all_model_results, model_data, cfg = NULL) {
 
   comparison_results <- lapply(names(all_model_results), function(model_name) {
     res <- all_model_results[[model_name]]
@@ -964,21 +996,15 @@ compare_nested_cv_models <- function(all_model_results, model_data) {
     }
 
     roc_obj <- tryCatch({
-      roc_tmp <- pROC::roc(
+      # Direction pinned: higher predictor value must mean the event class.
+      # The previous best-orientation flip here fed which.max() below, so the most
+      # strongly ANTI-correlated algorithm won the model comparison. Removed.
+      pROC::roc(
         response = res$y_true[valid_idx],
         predictor = res$cv_predictions[valid_idx],
-        quiet = TRUE
+        quiet = TRUE,
+        direction = "<"
       )
-      # Correct direction: ensure higher predictions = NonStable (event class)
-      if (roc_tmp$direction == ">") {
-        res$cv_predictions <- 1 - res$cv_predictions
-        roc_tmp <- pROC::roc(
-          response = res$y_true[valid_idx],
-          predictor = res$cv_predictions[valid_idx],
-          quiet = TRUE
-        )
-      }
-      roc_tmp
     }, error = function(e) NULL)
 
     if (is.null(roc_obj)) {
@@ -1022,7 +1048,27 @@ compare_nested_cv_models <- function(all_model_results, model_data) {
   # Find best model by AUC
   valid_models <- comparison_df$status == "success" & !is.na(comparison_df$auc)
   if (any(valid_models)) {
-    best_idx <- which.max(comparison_df$auc[valid_models])
+    # S6. Selecting the reported model by which.max over three AUCs computed on the
+    # SAME out-of-fold predictions is selection on the evaluation set, and it carries
+    # a winner's curse that no cross-validation inside the arms can correct. With a
+    # spread of ~0.18 across algorithms and pairwise prediction agreement near 0.57,
+    # the "winner" here is mostly noise, and the headline model silently changed from
+    # Elastic Net to Random Forest on the first corrected run. Prespecify instead.
+    prespecified <- if (is.null(cfg)) "Elastic Net" else (cfg$modeling$primary_algorithm %||% "Elastic Net")
+    # comparison_df$model holds snake_case keys (elastic_net) while $model_type holds the
+    # display name (Elastic Net). Accept either spelling in config, case-insensitively.
+    norm <- function(x) gsub("[^a-z]", "", tolower(x))
+    pre_idx <- which(norm(comparison_df$model[valid_models]) == norm(prespecified) |
+                     norm(comparison_df$model_type[valid_models]) == norm(prespecified))
+    if (length(pre_idx) == 1) {
+      best_idx <- pre_idx
+      log_message(sprintf("  Primary model is PRESPECIFIED as %s (AUC = %.3f). Other algorithms are reported as a sensitivity analysis, not ranked.",
+                          prespecified, comparison_df$auc[valid_models][best_idx]))
+    } else {
+      best_idx <- which.max(comparison_df$auc[valid_models])
+      log_warning(sprintf("  Prespecified algorithm '%s' not available; falling back to the highest AUC, which is selection on the evaluation set.",
+                          prespecified))
+    }
     best_model <- comparison_df$model[valid_models][best_idx]
   } else {
     best_model <- names(all_model_results)[1]
@@ -1094,7 +1140,7 @@ generate_model_comparison_plots <- function(model_comparison, all_model_results,
       ggplot2::coord_flip() +
       ggplot2::labs(
         title = "Model Comparison: AUC-ROC",
-        subtitle = "Leave-One-Patient-Out Cross-Validation with Nested Feature Selection",
+        subtitle = "Repeated stratified k-fold CV with nested feature selection",
         x = NULL,
         y = "Cross-Validated AUC"
       ) +
@@ -1123,8 +1169,7 @@ generate_model_comparison_plots <- function(model_comparison, all_model_results,
       roc_obj <- pROC::roc(
         response = res$y_true[valid_idx],
         predictor = res$cv_predictions[valid_idx],
-        quiet = TRUE
-      )
+        quiet = TRUE, direction = "<")
 
       data.frame(
         sensitivity = roc_obj$sensitivities,
@@ -1307,16 +1352,18 @@ evaluate_model <- function(model_results, model_df, output_dir, cfg = NULL) {
   predictions <- predictions[valid]
   y_true <- y_true[valid]
 
-  # ROC analysis (CV predictions!)
-  roc_obj <- pROC::roc(y_true, predictions, quiet = TRUE)
+  # ROC analysis on the CV predictions, with direction PINNED.
+  # Higher predicted probability must mean the event class (NonStable, y = 1). The
+  # previous block flipped predictions to 1 - p whenever that was not true, which
+  # also contaminated every metric computed below from `predictions`: Brier, Cox
+  # calibration, the Youden threshold, sensitivity and specificity. Removed.
+  roc_obj <- pROC::roc(y_true, predictions, quiet = TRUE, direction = "<")
 
-  # Ensure predictions are oriented so higher = NonStable (event class, y=1)
-  # pROC auto-detects direction: if direction == ">" it means higher values
-  # correspond to controls (Stable), so we need to flip predictions
-  if (roc_obj$direction == ">") {
-    log_message("  Correcting prediction direction: flipping so higher = NonStable")
-    predictions <- 1 - predictions
-    roc_obj <- pROC::roc(y_true, predictions, quiet = TRUE)
+  orientation <- diagnose_prediction_orientation(y_true, predictions)
+  if (isTRUE(orientation$anti_predictive)) {
+    log_warning(sprintf(
+      "  ANTI-PREDICTIVE: AUC %.4f is below chance (cor(pred,outcome) = %.3f). Reporting as-is.",
+      orientation$auc_natural, orientation$cor_pred_outcome))
   }
 
   cv_auc <- as.numeric(pROC::auc(roc_obj))
@@ -1327,9 +1374,20 @@ evaluate_model <- function(model_results, model_df, output_dir, cfg = NULL) {
   # Brier score (calibration)
   brier_score <- mean((predictions - y_true)^2)
 
-  # Calibration slope and intercept
+  # Calibration slope and intercept (Cox calibration).
+  #
+  # These must be estimated by regressing the outcome on the LOGIT of the
+  # predicted probability, not on the probability itself. Only on the logit
+  # scale do "intercept = 0" and "slope = 1" denote perfect calibration, which
+  # is how both model_report.txt and the manuscript label them. Regressing on
+  # the raw probability returns an arbitrarily scaled slope -- it is what
+  # produced the uninterpretable intercept -10.556 / slope 16.543 previously
+  # reported for the primary cohort.
+  cal_eps <- 1e-6
+  cal_logit <- qlogis(pmin(pmax(predictions, cal_eps), 1 - cal_eps))
+
   cal_model <- tryCatch({
-    glm(y_true ~ predictions, family = binomial())
+    glm(y_true ~ cal_logit, family = binomial())
   }, error = function(e) NULL)
 
   cal_intercept <- if (!is.null(cal_model)) coef(cal_model)[1] else NA
@@ -1349,30 +1407,30 @@ evaluate_model <- function(model_results, model_df, output_dir, cfg = NULL) {
     for (feat in features) {
       if (feat %in% colnames(X)) {
         feat_vals <- X[valid, feat]
-        # Handle direction: if coefficient is negative, higher values = lower risk
-        # So we need to flip the sign for ROC calculation
-        coef_sign <- 1
-        if (!is.null(model_results$coefficients)) {
-          coef_row <- model_results$coefficients %>% dplyr::filter(feature == feat)
-          if (nrow(coef_row) > 0) {
-            coef_sign <- sign(coef_row$coefficient[1])
-          }
-        }
 
+        # These are APPARENT, in-sample feature AUCs. No hold-out, no selection
+        # correction. They were previously oriented twice using the outcome: the
+        # feature was multiplied by sign(coefficient) from a model fitted on all
+        # patients, and then scored with pROC's auto-direction on top. Every value
+        # was therefore >= 0.5 by construction. For mean_kcore_resid, whose
+        # coefficient the elastic net shrank to exactly zero, coef_sign fell through
+        # to its default of 1, so the stored direction label and the stored AUC
+        # contradicted each other. Both orientation fixes removed; direction is pinned.
         tryCatch({
-          # For features with negative coefficients, flip the direction
-          roc_feat <- pROC::roc(y_true, feat_vals * coef_sign, quiet = TRUE)
+          roc_feat <- pROC::roc(y_true, feat_vals, quiet = TRUE, direction = "<")
+          auc_feat <- as.numeric(pROC::auc(roc_feat))
           individual_rocs[[feat]] <- list(
             roc = roc_feat,
-            auc = as.numeric(pROC::auc(roc_feat)),
+            auc = auc_feat,
             ci = pROC::ci.auc(roc_feat),
-            direction = ifelse(coef_sign > 0, "Higher = Risk", "Higher = Protective")
+            direction = if (auc_feat > 0.5) "Higher = Risk" else "Higher = Protective",
+            in_sample = TRUE
           )
         }, error = function(e) NULL)
       }
     }
 
-    log_message("  Individual feature AUCs:")
+    log_message("  Individual feature AUCs (APPARENT, in-sample, direction pinned):")
     for (feat in names(individual_rocs)) {
       log_message(sprintf("    %s: %.3f", feat, individual_rocs[[feat]]$auc))
     }
@@ -1396,7 +1454,11 @@ evaluate_model <- function(model_results, model_df, output_dir, cfg = NULL) {
     n_events = sum(y_true),
     roc_obj = roc_obj,
     individual_rocs = individual_rocs,
-    direction_corrected = TRUE  # predictions have been oriented: higher = NonStable
+    # Was `direction_corrected = TRUE`, a hard-coded literal that downstream code could
+    # read as a guarantee. Predictions are no longer reoriented, so report what is true.
+    direction_pinned = TRUE,       # pROC called with direction = "<"
+    orientation = orientation,     # includes anti_predictive flag and cor(pred, outcome)
+    predictions_flipped = FALSE
   )
 }
 
@@ -1731,14 +1793,17 @@ run_robustness_analysis <- function(cfg, unified_df) {
   log_message(sprintf("  Base predictions computed: %d/%d valid", n_valid_preds, length(base_preds$predictions)))
 
   # Correct prediction direction: ensure higher = NonStable (consistent with main pipeline)
-  # pROC auto-detects direction: if direction == ">" it means higher values correspond to
-  # controls (Stable), so we flip predictions to match the convention in evaluate_model()
-  bp_roc <- pROC::roc(base_preds$y_true[base_preds$valid],
-                       base_preds$predictions[base_preds$valid], quiet = TRUE)
-  if (bp_roc$direction == ">") {
-    log_message("  Correcting base prediction direction: flipping so higher = NonStable")
-    base_preds$predictions <- 1 - base_preds$predictions
+  # Direction is NOT corrected here any more. The downstream independence checks
+  # (size, induction, age, etiology) correlate these predictions against covariates,
+  # and a flip silently inverted the sign of every one of those correlations.
+  bp_orientation <- diagnose_prediction_orientation(
+    base_preds$y_true[base_preds$valid], base_preds$predictions[base_preds$valid])
+  if (isTRUE(bp_orientation$anti_predictive)) {
+    log_warning(sprintf(
+      "  ANTI-PREDICTIVE base predictions (AUC %.4f). Independence-check correlations below are reported on the UNFLIPPED vector.",
+      bp_orientation$auc_natural))
   }
+  results$base_prediction_orientation <- bp_orientation
 
   # ============================================================================
   # ANALYSIS 6: Size independence of predictions
@@ -1917,7 +1982,7 @@ run_bootstrap_analysis <- function(model_df, candidate_features, cfg, n_boot = 1
     oob_y <- y[oob_idx]
 
     bootstrap_aucs[b] <- tryCatch({
-      as.numeric(pROC::auc(pROC::roc(oob_y, oob_pred, quiet = TRUE)))
+      as.numeric(pROC::auc(pROC::roc(oob_y, oob_pred, quiet = TRUE, direction = "<")))
     }, error = function(e) NA)
   }
 
@@ -2194,7 +2259,20 @@ generate_robustness_report_updated <- function(results, output_dir) {
       sprintf("AUC range across models: %.3f", results$model_comparison$auc_range),
       sprintf("Prediction concordance: %.3f", results$model_comparison$concordance),
       "",
-      "Interpretation: Low AUC range and high concordance indicate algorithm stability"
+      {
+        rng <- results$model_comparison$auc_range
+        cnc <- results$model_comparison$concordance
+        stable <- !is.na(rng) && !is.na(cnc) && rng < 0.05 && cnc > 0.8
+        if (stable) {
+          "Interpretation: Low AUC range and high concordance indicate algorithm stability"
+        } else {
+          sprintf(paste0("Interpretation: algorithms do NOT agree. AUC range %.3f ",
+                         "(threshold <0.05) and concordance %.3f (threshold >0.8). ",
+                         "Disagreement of this size means the reported AUC is ",
+                         "algorithm-dependent, not a property of the features."),
+                  rng, cnc)
+        }
+      }
     )
   }
 
@@ -2272,7 +2350,15 @@ generate_robustness_report_updated <- function(results, output_dir) {
       sprintf("  Spearman rho = %.3f (p = %.4f)", si$spearman_rho, si$spearman_p),
       sprintf("  R-squared (pred ~ size) = %.4f", si$r_squared),
       "",
-      "  Interpretation: Low correlation indicates predictions are not size-driven"
+      if (!is.na(si$pearson_p) && si$pearson_p < 0.05) {
+        sprintf("  Interpretation: predictions ARE associated with network size (r = %.3f, p = %.4f)",
+                si$pearson_r, si$pearson_p)
+      } else {
+        paste0("  Interpretation: no detectable association with network size. ",
+               "Note this test cannot distinguish genuine size-independence from ",
+               "absence of any signal, since a predictor carrying no information is ",
+               "also uncorrelated with size.")
+      }
     )
   } else {
     lines <- c(lines, "  Size independence analysis not available")
@@ -2471,7 +2557,16 @@ generate_robustness_report_updated <- function(results, output_dir) {
     }
     lines <- c(lines,
       "",
-      "  Interpretation: Low correlation indicates predictions are not age-driven",
+      {
+        pp <- ai$partial_p_full
+        if (!is.null(pp) && !is.na(pp) && pp < 0.05) {
+          sprintf(paste0("  Interpretation: predictions ARE age-associated after adjustment ",
+                         "(partial rho = %.3f, p = %.4f). This is a confounder, not an ",
+                         "independence result."), ai$partial_rho_full, pp)
+        } else {
+          "  Interpretation: no detectable age association after adjustment"
+        }
+      },
       "  Full partial correlation controls for age-induction confounding"
     )
   } else {
@@ -2630,7 +2725,7 @@ run_network_only_model <- function(model_df, cfg, output_dir) {
   y_true <- model_results$y_true
   valid <- !is.na(predictions)
 
-  roc_obj <- pROC::roc(y_true[valid], predictions[valid], quiet = TRUE)
+  roc_obj <- pROC::roc(y_true[valid], predictions[valid], quiet = TRUE, direction = "<")
   cv_auc <- as.numeric(pROC::auc(roc_obj))
   ci_auc <- pROC::ci.auc(roc_obj)
 
@@ -2740,7 +2835,7 @@ run_induction_adjusted_model <- function(model_df, cfg, output_dir) {
   y_true <- model_results$y_true
   valid <- !is.na(predictions)
 
-  roc_obj <- pROC::roc(y_true[valid], predictions[valid], quiet = TRUE)
+  roc_obj <- pROC::roc(y_true[valid], predictions[valid], quiet = TRUE, direction = "<")
   cv_auc <- as.numeric(pROC::auc(roc_obj))
   ci_auc <- pROC::ci.auc(roc_obj)
 
@@ -2801,14 +2896,14 @@ run_stratified_analysis <- function(model_df, cfg, output_dir) {
 
     # EPV: very conservative for small groups
     max_features <- max(2, floor(min(n_events, n_group - n_events) / 5))
-    if (length(available) > max_features) {
-      univariate_p <- sapply(available, function(f) {
-        tryCatch({
-          wilcox.test(group_df[[f]] ~ group_df$outcome)$p.value
-        }, error = function(e) 1)
-      })
-      available <- available[order(univariate_p)][1:max_features]
-    }
+
+    # S2. The univariate Wilcoxon screen used to run HERE, over the whole subgroup,
+    # using every label including the ones later held out. At n = 12 to 34 that is the
+    # dominant source of optimism: the best 2 of ~10 candidates are chosen on all the
+    # labels and only the coefficients are then cross-validated. It is why Simulect
+    # still read 0.889 at n = 18 after the fold structure was fixed. Selection now
+    # happens inside each training fold.
+    candidate_pool <- available
 
     if (length(available) < 2) {
       log_message(sprintf("    Insufficient features for %s", group))
@@ -2816,33 +2911,62 @@ run_stratified_analysis <- function(model_df, cfg, output_dir) {
       next
     }
 
-    log_message(sprintf("    Features: %s", paste(available, collapse = ", ")))
+    log_message(sprintf("    Candidate pool (%d): %s  [selected per fold]",
+                        length(candidate_pool), paste(candidate_pool, collapse = ", ")))
 
-    # Simple LOOCV within group
-    X <- group_df %>% select(all_of(available)) %>% as.matrix()
+    X <- group_df %>% select(all_of(candidate_pool)) %>% as.matrix()
     y <- as.integer(group_df$outcome == "NonStable")
 
-    # Impute NAs
-    for (j in 1:ncol(X)) {
-      X[is.na(X[, j]), j] <- median(X[, j], na.rm = TRUE)
-    }
+    # S1 + S3. Two defects fixed here together.
+    # (a) The loop was leave-one-patient-out within a subgroup of 12 to 34 patients,
+    #     where the per-fold prevalence shift is 1/11 to 1/33 and therefore much
+    #     larger than in the full cohort. This is what produced AUC 1.000 with a
+    #     1.000-1.000 CI for Immune-Reactive (n=16) and Hypertension (n=13), both of
+    #     which are perfect INVERSE classifiers, against 0.483 and 0.550 for the same
+    #     patients under group hold-out.
+    # (b) Median imputation ran once over the whole subgroup before the loop, so the
+    #     held-out patient contributed to its own imputed values. Now done per fold
+    #     from training rows only.
+    st_spec <- resolve_cv_scheme(cfg)
+    st_folds <- make_cv_folds(y, scheme = st_spec$scheme, k = st_spec$k,
+                              reps = st_spec$reps, seed = PREDICTION_SEED)
+    st_mat <- matrix(NA_real_, nrow = nrow(X), ncol = st_folds$reps)
+    fold_sel <- list()
 
-    cv_predictions <- numeric(nrow(X))
-    for (i in 1:nrow(X)) {
-      set.seed(PREDICTION_SEED + i)
-      fit <- tryCatch({
-        glmnet::cv.glmnet(X[-i, , drop = FALSE], y[-i],
-                          family = "binomial", alpha = 0.5,
-                          nfolds = min(5, length(y) - 2))
-      }, error = function(e) NULL)
+    for (r in seq_len(st_folds$reps)) {
+      a_r <- st_folds$assignments[[r]]
+      for (kk in sort(unique(a_r))) {
+        te <- which(a_r == kk); tr <- which(a_r != kk)
+        if (length(unique(y[tr])) < 2) next
 
-      if (!is.null(fit)) {
-        cv_predictions[i] <- predict(fit, newx = X[i, , drop = FALSE],
-                                     s = "lambda.min", type = "response")[1]
-      } else {
-        cv_predictions[i] <- NA
+        # S2: rank candidates on TRAINING rows only.
+        fold_feats <- colnames(X)
+        if (length(fold_feats) > max_features) {
+          up <- sapply(fold_feats, function(f) tryCatch(
+            wilcox.test(X[tr, f] ~ factor(y[tr]))$p.value, error = function(e) 1))
+          fold_feats <- fold_feats[order(up)][1:max_features]
+        }
+        fold_sel[[length(fold_sel) + 1]] <- fold_feats
+
+        Xtr <- X[tr, fold_feats, drop = FALSE]; Xte <- X[te, fold_feats, drop = FALSE]
+        tr_med <- apply(Xtr, 2, median, na.rm = TRUE)
+        for (j in seq_len(ncol(Xtr))) {
+          Xtr[is.na(Xtr[, j]), j] <- tr_med[j]
+          Xte[is.na(Xte[, j]), j] <- tr_med[j]
+        }
+        set.seed(PREDICTION_SEED + 1000L * r + kk)
+        fit <- tryCatch({
+          glmnet::cv.glmnet(Xtr, y[tr], family = "binomial", alpha = 0.5,
+                            nfolds = min(5, length(tr) - 1))
+        }, error = function(e) NULL)
+        if (!is.null(fit)) {
+          st_mat[te, r] <- as.numeric(
+            predict(fit, newx = Xte, s = "lambda.min", type = "response"))
+        }
       }
     }
+    cv_predictions <- rowMeans(st_mat, na.rm = TRUE)
+    cv_predictions[is.nan(cv_predictions)] <- NA_real_
 
     valid <- !is.na(cv_predictions)
     if (sum(valid) < 10) {
@@ -2850,7 +2974,7 @@ run_stratified_analysis <- function(model_df, cfg, output_dir) {
       next
     }
 
-    roc_obj <- pROC::roc(y[valid], cv_predictions[valid], quiet = TRUE)
+    roc_obj <- pROC::roc(y[valid], cv_predictions[valid], quiet = TRUE, direction = "<")
     auc <- as.numeric(pROC::auc(roc_obj))
     ci <- pROC::ci.auc(roc_obj)
 
@@ -2960,7 +3084,7 @@ run_leave_induction_out_cv <- function(model_df, cfg, output_dir) {
     predictions <- predict(fit, newx = X_test, s = "lambda.min", type = "response")[, 1]
 
     roc_obj <- tryCatch({
-      pROC::roc(y_test, predictions, quiet = TRUE)
+      pROC::roc(y_test, predictions, quiet = TRUE, direction = "<")
     }, error = function(e) NULL)
 
     if (is.null(roc_obj)) {
@@ -2999,7 +3123,7 @@ run_leave_induction_out_cv <- function(model_df, cfg, output_dir) {
   }
 
   if (length(all_preds) > 10) {
-    overall_roc <- pROC::roc(all_y, all_preds, quiet = TRUE)
+    overall_roc <- pROC::roc(all_y, all_preds, quiet = TRUE, direction = "<")
     overall_auc <- as.numeric(pROC::auc(overall_roc))
     overall_ci <- pROC::ci.auc(overall_roc)
 
@@ -3038,51 +3162,62 @@ run_base_loocv_predictions <- function(model_df, candidate_features, cfg) {
   n_events <- min(sum(y == 0), sum(y == 1))
   max_features <- max(2, floor(n_events / 5))
 
-  cv_predictions <- numeric(nrow(model_df))
-  for (i in 1:nrow(model_df)) {
-    train_idx <- setdiff(1:nrow(model_df), i)
-    train_df <- model_df[train_idx, ]
-    y_train <- y[train_idx]
+  # Was leave-one-patient-out. This function is the shared source of base predictions
+  # for every robustness analysis (size, induction, age, etiology independence), so the
+  # base-rate leak propagated into all of them. Now repeated stratified k-fold.
+  cv_spec <- resolve_cv_scheme(cfg)
+  folds <- make_cv_folds(y, scheme = cv_spec$scheme, k = cv_spec$k,
+                         reps = cv_spec$reps, seed = PREDICTION_SEED)
 
-    fold_features <- select_features_in_fold(train_df, candidate_features, max_features, cfg)
-    if (length(fold_features) < 2) {
-      fold_features <- candidate_features[1:min(max_features, length(candidate_features))]
+  pred_mat <- matrix(NA_real_, nrow = nrow(model_df), ncol = folds$reps)
+
+  for (r in seq_len(folds$reps)) {
+    assign_r <- folds$assignments[[r]]
+    for (kk in sort(unique(assign_r))) {
+      test_idx  <- which(assign_r == kk)
+      train_idx <- which(assign_r != kk)
+      train_df  <- model_df[train_idx, ]
+      y_train   <- y[train_idx]
+      if (length(unique(y_train)) < 2) next
+
+      fold_features <- select_features_in_fold(train_df, candidate_features, max_features, cfg)
+      if (length(fold_features) < 2) {
+        fold_features <- candidate_features[1:min(max_features, length(candidate_features))]
+      }
+
+      X_train <- as.matrix(dplyr::select(train_df, dplyr::all_of(fold_features)))
+      X_test  <- as.matrix(model_df[test_idx, fold_features, drop = FALSE])
+
+      train_medians <- apply(X_train, 2, median, na.rm = TRUE)
+      for (j in seq_len(ncol(X_train))) {
+        X_train[is.na(X_train[, j]), j] <- train_medians[j]
+        X_test[is.na(X_test[, j]), j]   <- train_medians[j]
+      }
+
+      set.seed(PREDICTION_SEED + 1000L * r + kk)
+      fit <- tryCatch({
+        glmnet::cv.glmnet(X_train, y_train, family = "binomial", alpha = 0.5,
+                           nfolds = min(5, length(y_train) - 1))
+      }, error = function(e) NULL)
+
+      if (!is.null(fit)) {
+        pred_mat[test_idx, r] <- as.numeric(
+          predict(fit, newx = X_test, s = "lambda.min", type = "response"))
+      }
     }
-
-    X_train <- train_df %>% dplyr::select(dplyr::all_of(fold_features)) %>% as.matrix()
-    X_test  <- model_df[i, fold_features, drop = FALSE] %>% as.matrix()
-
-    train_medians <- apply(X_train, 2, median, na.rm = TRUE)
-    for (j in 1:ncol(X_train)) {
-      X_train[is.na(X_train[, j]), j] <- train_medians[j]
-      X_test[is.na(X_test[, j]), j]   <- train_medians[j]
-    }
-
-    set.seed(PREDICTION_SEED + i)
-    fit <- tryCatch({
-      glmnet::cv.glmnet(X_train, y_train, family = "binomial", alpha = 0.5,
-                         nfolds = min(5, length(y_train) - 1))
-    }, error = function(e) NULL)
-
-    cv_predictions[i] <- if (!is.null(fit)) {
-      predict(fit, newx = X_test, s = "lambda.min", type = "response")[1]
-    } else NA
   }
 
-  # Correct prediction direction: ensure higher = NonStable (event class, y=1)
-  # pROC direction ">" means controls (Stable) have higher scores → flip needed
-  valid_idx <- !is.na(cv_predictions)
-  if (sum(valid_idx) >= 5) {
-    dir_roc <- pROC::roc(y[valid_idx], cv_predictions[valid_idx], quiet = TRUE)
-    if (dir_roc$direction == ">") {
-      cv_predictions <- 1 - cv_predictions
-    }
-  }
+  cv_predictions <- rowMeans(pred_mat, na.rm = TRUE)
+  cv_predictions[is.nan(cv_predictions)] <- NA_real_
 
+  # No direction correction. A flip here silently inverted the sign of every
+  # downstream independence correlation.
   list(
     predictions = cv_predictions,
     y_true = y,
-    valid = !is.na(cv_predictions)
+    valid = !is.na(cv_predictions),
+    cv_scheme = folds$scheme,
+    cv_predictions_by_rep = pred_mat
   )
 }
 
@@ -3275,14 +3410,13 @@ run_etiology_stratified_analysis <- function(model_df, cfg, output_dir) {
 
     # EPV: relaxed to EPV=3 for small groups (justified by elastic net regularization)
     max_features <- max(2, floor(min(n_events, n_group - n_events) / 3))
-    if (length(available) > max_features) {
-      univariate_p <- sapply(available, function(f) {
-        tryCatch({
-          wilcox.test(group_df[[f]] ~ group_df$outcome)$p.value
-        }, error = function(e) 1)
-      })
-      available <- available[order(univariate_p)][1:max_features]
-    }
+
+    # S2. Same defect as run_stratified_analysis. This Wilcoxon screen used to run here,
+    # over the whole etiology subgroup, using every label including the held-out ones.
+    # Selection now happens inside each training fold. Note this function uses a /3 EPV
+    # divisor where the induction version uses /5, so it admits MORE features on SMALLER
+    # groups, which made it the more exposed of the two. The within-etiology AUCs of
+    # exactly 1.000 at n = 16 and n = 13 came from here.
 
     if (length(available) < 2) {
       log_message(sprintf("    Insufficient features for %s", group))
@@ -3290,33 +3424,62 @@ run_etiology_stratified_analysis <- function(model_df, cfg, output_dir) {
       next
     }
 
-    log_message(sprintf("    Features: %s", paste(available, collapse = ", ")))
+    log_message(sprintf("    Candidate pool (%d): %s  [selected per fold]",
+                        length(available), paste(available, collapse = ", ")))
 
-    # Simple LOOCV within group
     X <- group_df %>% dplyr::select(dplyr::all_of(available)) %>% as.matrix()
     y <- as.integer(group_df$outcome == "NonStable")
 
-    # Impute NAs
-    for (j in 1:ncol(X)) {
-      X[is.na(X[, j]), j] <- median(X[, j], na.rm = TRUE)
-    }
+    # S1 + S3. Two defects fixed here together.
+    # (a) The loop was leave-one-patient-out within a subgroup of 12 to 34 patients,
+    #     where the per-fold prevalence shift is 1/11 to 1/33 and therefore much
+    #     larger than in the full cohort. This is what produced AUC 1.000 with a
+    #     1.000-1.000 CI for Immune-Reactive (n=16) and Hypertension (n=13), both of
+    #     which are perfect INVERSE classifiers, against 0.483 and 0.550 for the same
+    #     patients under group hold-out.
+    # (b) Median imputation ran once over the whole subgroup before the loop, so the
+    #     held-out patient contributed to its own imputed values. Now done per fold
+    #     from training rows only.
+    st_spec <- resolve_cv_scheme(cfg)
+    st_folds <- make_cv_folds(y, scheme = st_spec$scheme, k = st_spec$k,
+                              reps = st_spec$reps, seed = PREDICTION_SEED)
+    st_mat <- matrix(NA_real_, nrow = nrow(X), ncol = st_folds$reps)
+    fold_sel <- list()
 
-    cv_predictions <- numeric(nrow(X))
-    for (i in 1:nrow(X)) {
-      set.seed(PREDICTION_SEED + i)
-      fit <- tryCatch({
-        glmnet::cv.glmnet(X[-i, , drop = FALSE], y[-i],
-                          family = "binomial", alpha = 0.5,
-                          nfolds = min(5, length(y) - 2))
-      }, error = function(e) NULL)
+    for (r in seq_len(st_folds$reps)) {
+      a_r <- st_folds$assignments[[r]]
+      for (kk in sort(unique(a_r))) {
+        te <- which(a_r == kk); tr <- which(a_r != kk)
+        if (length(unique(y[tr])) < 2) next
 
-      if (!is.null(fit)) {
-        cv_predictions[i] <- predict(fit, newx = X[i, , drop = FALSE],
-                                     s = "lambda.min", type = "response")[1]
-      } else {
-        cv_predictions[i] <- NA
+        # S2: rank candidates on TRAINING rows only.
+        fold_feats <- colnames(X)
+        if (length(fold_feats) > max_features) {
+          up <- sapply(fold_feats, function(f) tryCatch(
+            wilcox.test(X[tr, f] ~ factor(y[tr]))$p.value, error = function(e) 1))
+          fold_feats <- fold_feats[order(up)][1:max_features]
+        }
+        fold_sel[[length(fold_sel) + 1]] <- fold_feats
+
+        Xtr <- X[tr, fold_feats, drop = FALSE]; Xte <- X[te, fold_feats, drop = FALSE]
+        tr_med <- apply(Xtr, 2, median, na.rm = TRUE)
+        for (j in seq_len(ncol(Xtr))) {
+          Xtr[is.na(Xtr[, j]), j] <- tr_med[j]
+          Xte[is.na(Xte[, j]), j] <- tr_med[j]
+        }
+        set.seed(PREDICTION_SEED + 1000L * r + kk)
+        fit <- tryCatch({
+          glmnet::cv.glmnet(Xtr, y[tr], family = "binomial", alpha = 0.5,
+                            nfolds = min(5, length(tr) - 1))
+        }, error = function(e) NULL)
+        if (!is.null(fit)) {
+          st_mat[te, r] <- as.numeric(
+            predict(fit, newx = Xte, s = "lambda.min", type = "response"))
+        }
       }
     }
+    cv_predictions <- rowMeans(st_mat, na.rm = TRUE)
+    cv_predictions[is.nan(cv_predictions)] <- NA_real_
 
     valid <- !is.na(cv_predictions)
     if (sum(valid) < 8) {
@@ -3324,12 +3487,25 @@ run_etiology_stratified_analysis <- function(model_df, cfg, output_dir) {
       next
     }
 
+    # A constant prediction vector is not measured chance performance, it is the
+    # absence of a model. pROC does not error on it; it quietly returns AUC 0.500
+    # with a 0.500-0.500 CI, which then got pooled as if it were an estimate.
+    if (stats::sd(cv_predictions[valid]) == 0) {
+      log_warning(sprintf("    %s: predictions are constant (cv.glmnet selected an intercept-only lambda). AUC not estimable.", group))
+      results[[group]] <- list(error = "not estimable: constant predictions",
+                               n = n_group, events = n_events,
+                               auc = NA_real_, ci_lower = NA_real_, ci_upper = NA_real_,
+                               estimable = FALSE)
+      next
+    }
+
     roc_obj <- tryCatch({
-      pROC::roc(y[valid], cv_predictions[valid], quiet = TRUE)
+      pROC::roc(y[valid], cv_predictions[valid], quiet = TRUE, direction = "<")
     }, error = function(e) NULL)
 
     if (is.null(roc_obj)) {
-      results[[group]] <- list(error = "ROC computation failed", n = n_group, events = n_events)
+      results[[group]] <- list(error = "ROC computation failed", n = n_group,
+                               events = n_events, estimable = FALSE)
       next
     }
 
@@ -3456,7 +3632,7 @@ run_leave_etiology_out_cv <- function(model_df, cfg, output_dir) {
 
     # ROC
     roc_obj <- tryCatch({
-      pROC::roc(y_test, predictions, quiet = TRUE)
+      pROC::roc(y_test, predictions, quiet = TRUE, direction = "<")
     }, error = function(e) NULL)
 
     if (is.null(roc_obj)) {
@@ -3496,7 +3672,7 @@ run_leave_etiology_out_cv <- function(model_df, cfg, output_dir) {
   }
 
   if (length(all_preds) > 10) {
-    overall_roc <- pROC::roc(all_y, all_preds, quiet = TRUE)
+    overall_roc <- pROC::roc(all_y, all_preds, quiet = TRUE, direction = "<")
     overall_auc <- as.numeric(pROC::auc(overall_roc))
     overall_ci  <- pROC::ci.auc(overall_roc)
 
@@ -3680,36 +3856,52 @@ assess_clinical_confounding <- function(model_df, candidate_features, cfg, outpu
 
   for (variant_name in names(model_variants)) {
     features <- model_variants[[variant_name]]
-    log_message(sprintf("  Running LOOCV for: %s (%d features)", variant_name, length(features)))
+    log_message(sprintf("  Running repeated stratified CV for: %s (%d features)",
+                        variant_name, length(features)))
 
-    cv_preds <- numeric(nrow(model_df))
-    for (i in 1:nrow(model_df)) {
-      train_idx <- setdiff(1:nrow(model_df), i)
-      X_train <- model_df[train_idx, features, drop = FALSE] %>% as.matrix()
-      X_test  <- model_df[i, features, drop = FALSE] %>% as.matrix()
-      y_train <- y[train_idx]
+    # Was leave-one-patient-out. Coarse categorical predictors (the induction and
+    # etiology dummies) are the MOST exposed to the base-rate leak, because within a
+    # dummy stratum the fitted probability is essentially that stratum's training
+    # prevalence, which shifts with the held-out label. That is how the Clinical-only
+    # variant reached 0.844 with DeLong p = 0.0002 against Network-only.
+    cc_spec <- resolve_cv_scheme(cfg)
+    cc_folds <- make_cv_folds(y, scheme = cc_spec$scheme, k = cc_spec$k,
+                              reps = cc_spec$reps, seed = PREDICTION_SEED)
+    cc_mat <- matrix(NA_real_, nrow = nrow(model_df), ncol = cc_folds$reps)
 
-      # Impute NAs
-      train_medians <- apply(X_train, 2, median, na.rm = TRUE)
-      for (j in 1:ncol(X_train)) {
-        X_train[is.na(X_train[, j]), j] <- train_medians[j]
-        X_test[is.na(X_test[, j]), j]   <- train_medians[j]
+    for (r in seq_len(cc_folds$reps)) {
+      a_r <- cc_folds$assignments[[r]]
+      for (kk in sort(unique(a_r))) {
+        te <- which(a_r == kk); tr <- which(a_r != kk)
+        if (length(unique(y[tr])) < 2) next
+        X_train <- as.matrix(model_df[tr, features, drop = FALSE])
+        X_test  <- as.matrix(model_df[te, features, drop = FALSE])
+        y_train <- y[tr]
+
+        train_medians <- apply(X_train, 2, median, na.rm = TRUE)
+        for (j in seq_len(ncol(X_train))) {
+          X_train[is.na(X_train[, j]), j] <- train_medians[j]
+          X_test[is.na(X_test[, j]), j]   <- train_medians[j]
+        }
+
+        set.seed(PREDICTION_SEED + 1000L * r + kk)
+        fit <- tryCatch({
+          glmnet::cv.glmnet(X_train, y_train, family = "binomial", alpha = 0.5,
+                             nfolds = min(5, length(y_train) - 1))
+        }, error = function(e) NULL)
+
+        if (!is.null(fit)) {
+          cc_mat[te, r] <- as.numeric(
+            predict(fit, newx = X_test, s = "lambda.min", type = "response"))
+        }
       }
-
-      set.seed(PREDICTION_SEED + i)
-      fit <- tryCatch({
-        glmnet::cv.glmnet(X_train, y_train, family = "binomial", alpha = 0.5,
-                           nfolds = min(5, length(y_train) - 1))
-      }, error = function(e) NULL)
-
-      cv_preds[i] <- if (!is.null(fit)) {
-        predict(fit, newx = X_test, s = "lambda.min", type = "response")[1]
-      } else NA
     }
+    cv_preds <- rowMeans(cc_mat, na.rm = TRUE)
+    cv_preds[is.nan(cv_preds)] <- NA_real_
 
     valid <- !is.na(cv_preds)
     roc_obj <- tryCatch({
-      pROC::roc(y[valid], cv_preds[valid], quiet = TRUE)
+      pROC::roc(y[valid], cv_preds[valid], quiet = TRUE, direction = "<")
     }, error = function(e) NULL)
 
     if (!is.null(roc_obj)) {
@@ -4689,7 +4881,7 @@ save_prediction_results <- function(model_results, evaluation, output_dir) {
     "================================================================================",
     "",
     sprintf("Model: Elastic Net (alpha = 0.5)"),
-    sprintf("Validation: Leave-One-Patient-Out Cross-Validation"),
+    sprintf("Validation: repeated stratified k-fold cross-validation"),
     sprintf("N Samples: %d", evaluation$n_samples),
     sprintf("N Events: %d (%.1f%%)", evaluation$n_events,
             100 * evaluation$n_events / evaluation$n_samples),
@@ -4729,7 +4921,7 @@ save_prediction_results <- function(model_results, evaluation, output_dir) {
 #
 # Comprehensive model comparison framework using tidymodels with:
 # - Multiple model types (Random Forest, XGBoost, Elastic Net)
-# - Leave-One-Patient-Out cross-validation
+# - Repeated stratified k-fold cross-validation (NOT leave-one-out: see make_cv_folds)
 # - Bayesian hyperparameter optimization
 # - Size-normalized metrics only
 # - PR curves and Variable Importance
@@ -4759,7 +4951,7 @@ load_benchmarking_packages <- function() {
 #' Run comprehensive predictive model benchmarking
 #'
 #' Compares Random Forest, XGBoost, and Elastic Net models using
-#' Leave-One-Patient-Out cross-validation with size-normalized features.
+#' Repeated stratified k-fold cross-validation with size-normalized features.
 #'
 #' @param cfg Configuration list
 #' @param unified_df Unified metrics dataframe
@@ -4813,11 +5005,11 @@ run_predictive_benchmarking <- function(cfg, unified_df, hla_results = NULL) {
   results$model_specs <- model_specs
 
   # ===========================================================================
-  # 3. CREATE CROSS-VALIDATION FOLDS (Leave-One-Patient-Out)
+  # 3. CREATE CROSS-VALIDATION FOLDS (stratified k-fold, NOT leave-one-out)
   # ===========================================================================
-  log_message("[3/6] Creating Leave-One-Patient-Out CV folds...")
+  log_message("[3/6] Creating stratified CV folds...")
 
-  cv_folds <- create_lopo_folds(model_data$data, model_data$group_var)
+  cv_folds <- create_stratified_cv_folds(model_data$data, model_data$group_var)
   results$cv_folds <- cv_folds
   log_message(sprintf("  Created %d CV folds", cv_folds$n_folds))
 
@@ -5020,7 +5212,8 @@ prepare_benchmarking_data <- function(unified_df, hla_results = NULL, cfg = NULL
     "CD4_DRTC_connectivity_resid", "CD8_DRTC_connectivity_resid",
 
     # Network position metrics
-    "assortativity_drtc", "assortativity_drtc_resid",
+    # assortativity_drtc_resid removed: never existed as a column (see above).
+    "assortativity_drtc",
     "mix_drtc_drtc", "mix_drtc_nond"
   )
 
@@ -5197,14 +5390,21 @@ prepare_benchmarking_data <- function(unified_df, hla_results = NULL, cfg = NULL
     feature_aucs <- sapply(univariate_stats, function(x) x$auc)
     feature_pvals <- sapply(univariate_stats, function(x) x$p_value)
 
-    # Select top features by AUC
+    # Select top features by univariate informativeness, |AUC - 0.5|.
+    # This is deliberately sign-blind and that is correct: a feature with AUC 0.25 is
+    # as informative as one with 0.75, and the penalised model learns the sign itself.
+    # Ranking by Wilcoxon p-value, as the main LOOCV path does, is sign-blind in exactly
+    # the same way. What WAS misleading is the log below, which printed the raw AUC and
+    # so presented an inversely-associated feature as a "top feature by AUC" without
+    # saying so. The ranking is unchanged; the reporting now states the direction.
     top_features <- names(sort(abs(feature_aucs - 0.5), decreasing = TRUE))[1:max_features_epv]
 
-    # Log which features were selected
-    log_message("    Top features by univariate AUC:")
+    log_message("    Top features by univariate informativeness |AUC - 0.5| (direction pinned, in-sample):")
     for (f in top_features[1:min(5, length(top_features))]) {
-      log_message(sprintf("      %s: AUC=%.3f, p=%.4f",
-                          f, feature_aucs[f], feature_pvals[f]))
+      log_message(sprintf("      %s: AUC=%.3f (%s), |AUC-0.5|=%.3f, p=%.4f",
+                          f, feature_aucs[f],
+                          if (feature_aucs[f] >= 0.5) "higher = risk" else "higher = protective",
+                          abs(feature_aucs[f] - 0.5), feature_pvals[f]))
     }
 
     available_features <- top_features
@@ -5340,15 +5540,21 @@ define_model_specifications <- function(cfg = NULL) {
 }
 
 
-#' Create Leave-One-Patient-Out CV folds
+#' Create stratified cross-validation folds
 #'
-#' Creates cross-validation folds where each patient is held out once,
-#' ensuring proper handling of repeated measures.
+#' NAMING NOTE (2026-11-16): this function was called `create_lopo_folds` and was
+#' logged and captioned as "Leave-One-Patient-Out". It has never done leave-one-out.
+#' It builds stratified k-fold with at most 10 folds. The statistics are the good
+#' kind, since stratified folds hold the training class balance roughly constant and
+#' therefore avoid the base-rate leak that single-patient hold-out suffers. Only the
+#' label was wrong. `create_lopo_folds` is kept as a deprecated alias so that any
+#' caller written against the old name still works.
 #'
 #' @param data Prepared modeling data
 #' @param group_var Name of grouping variable (patient ID)
-#' @return List with CV fold information
-create_lopo_folds <- function(data, group_var, outcome_var = "outcome") {
+#' @param outcome_var Outcome column used for stratification
+#' @return List with CV fold information, including the scheme actually used
+create_stratified_cv_folds <- function(data, group_var, outcome_var = "outcome") {
 
   # Use rsample's group_vfold_cv for leave-one-group-out
   patients <- unique(data[[group_var]])
@@ -5370,18 +5576,32 @@ create_lopo_folds <- function(data, group_var, outcome_var = "outcome") {
   # Max folds = floor(min_class_size / 2) to ensure each fold has minority samples
   max_folds_by_balance <- max(5, floor(min_class_size / 2))
 
-  if (n_patients <= 30) {
-    # For small datasets, use stratified k-fold instead of LOPO
-    # This ensures each fold has both classes
-    n_folds <- min(10, max_folds_by_balance, n_patients)
-    log_message(sprintf("    Using %d-fold stratified CV (small dataset)", n_folds))
+  # Does this data actually have repeated measures per patient? If every row is its
+  # own patient, ungrouped folds are harmless. If not, ungrouped folds put a patient's
+  # other samples in the training set, which is leakage.
+  has_repeats <- n_patients < nrow(data)
+  grouped <- TRUE
 
-    # Use stratified vfold to ensure class balance in each fold
-    folds <- rsample::vfold_cv(
-      data,
-      v = n_folds,
-      strata = !!rlang::sym(outcome_var)
-    )
+  if (n_patients <= 30) {
+    n_folds <- min(10, max_folds_by_balance, n_patients)
+    if (has_repeats) {
+      # Previously this branch called vfold_cv() with no `group`, silently splitting
+      # a patient's repeated samples across train and test.
+      log_message(sprintf("    Using %d-fold stratified GROUP CV (small dataset, %d patients / %d rows)",
+                          n_folds, n_patients, nrow(data)))
+      folds <- rsample::group_vfold_cv(
+        data,
+        group = !!rlang::sym(group_var),
+        v = n_folds
+      )
+    } else {
+      log_message(sprintf("    Using %d-fold stratified CV (small dataset, one row per patient)", n_folds))
+      folds <- rsample::vfold_cv(
+        data,
+        v = n_folds,
+        strata = !!rlang::sym(outcome_var)
+      )
+    }
   } else {
     # For larger datasets, use stratified group k-fold
     n_folds <- min(10, max_folds_by_balance)
@@ -5396,8 +5616,16 @@ create_lopo_folds <- function(data, group_var, outcome_var = "outcome") {
         strata = !!rlang::sym(outcome_var)
       )
     }, error = function(e) {
-      # Fall back to regular stratified CV if group CV fails
-      log_message("    Falling back to stratified CV without grouping")
+      # Previously this fell back to ungrouped vfold_cv(), which splits a patient's
+      # repeated samples across train and test. That is leakage, and it happened
+      # silently behind a log line. Fail loudly instead when grouping is required.
+      if (has_repeats) {
+        stop(sprintf(paste0("Grouped CV failed and ungrouped folds would leak: data has %d ",
+                            "patients across %d rows. Original error: %s"),
+                     n_patients, nrow(data), conditionMessage(e)))
+      }
+      log_message("    Group CV unavailable; one row per patient, so ungrouped folds are safe")
+      grouped <<- FALSE
       rsample::vfold_cv(
         data,
         v = n_folds,
@@ -5410,7 +5638,11 @@ create_lopo_folds <- function(data, group_var, outcome_var = "outcome") {
     folds = folds,
     n_folds = nrow(folds),
     n_patients = n_patients,
-    group_var = group_var
+    group_var = group_var,
+    # Record the scheme so captions and reports cannot misdescribe it again.
+    scheme = sprintf("stratified %d-fold%s", nrow(folds),
+                     if (grouped) " (grouped by patient)" else ""),
+    grouped = grouped
   )
 }
 
@@ -6034,7 +6266,7 @@ evaluate_benchmarked_model <- function(tuned_model, data, outcome, features, cv_
                       size = 5) +
     ggplot2::labs(
       title = sprintf("ROC Curve: %s", tuned_model$model_name),
-      subtitle = "Leave-One-Patient-Out Cross-Validation",
+      subtitle = "Repeated stratified k-fold cross-validation",
       x = "1 - Specificity (False Positive Rate)",
       y = "Sensitivity (True Positive Rate)"
     ) +
@@ -6063,7 +6295,7 @@ evaluate_benchmarked_model <- function(tuned_model, data, outcome, features, cv_
                       size = 5) +
     ggplot2::labs(
       title = sprintf("Precision-Recall Curve: %s", tuned_model$model_name),
-      subtitle = "Leave-One-Patient-Out Cross-Validation",
+      subtitle = "Repeated stratified k-fold cross-validation",
       x = "Recall (Sensitivity)",
       y = "Precision"
     ) +
@@ -6361,4 +6593,15 @@ evaluate_hla_contribution <- function(cfg, unified_df, hla_results, benchmark_re
     delong_p_value = delong_p,
     significant = !is.na(delong_p) && delong_p < 0.05
   )
+}
+
+
+#' Deprecated alias for create_stratified_cv_folds()
+#'
+#' The old name described leave-one-patient-out, which this never implemented.
+#' @keywords internal
+create_lopo_folds <- function(data, group_var, outcome_var = "outcome") {
+  warning("create_lopo_folds() is deprecated and was misnamed: it builds stratified k-fold, not leave-one-out. Use create_stratified_cv_folds().",
+          call. = FALSE)
+  create_stratified_cv_folds(data, group_var, outcome_var)
 }

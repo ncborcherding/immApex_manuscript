@@ -1,0 +1,22 @@
+Warning messages:
+1: package ‘dplyr’ was built under R version 4.5.2 
+2: package ‘readr’ was built under R version 4.5.2 
+calibration precondition: T/V/J/K3 all OK (T 0.8334, V 0.9951, J 0.7046, K3 0.4973)
+
+=== P_rare: family P on graphs rarefied to 20,000 templates ===
+  175 rows x 42 features (Sanders 53 / Sigdel 122)
+  [P_rare/cohort] n=175 (122/53), p=42 | point estimate ...
+     AUC 0.7227 [0.667, 0.825] | permutation null (200 x 5 reps) ...
+     per-feature screen ...
+     single-feature, selected in-fold ...
+  -> AUC 0.7227 [0.667, 0.825] p=0.00498 | single in-fold 0.6316 | FAIL
+
+================ G2 / PHASE 1 GATE ================
+  P_rare    42 feat | n 175 | AUC 0.7227 [0.667, 0.825] | single 0.6316 | FAIL
+          multivariate AUC 0.723 >= 0.70; in-sample max ari_0.01_0.05 0.702 clears 0.70 but in-fold it is 0.632, below it; selection artifact on 42 features, null floor 0.640; p=0.00498 with AUC 0.723 >= 0.65
+
+  NO ARM PASSES. No outcome AUC is computed for family P at all.
+  Computing one and caveating it is how 0.808 happened.
+
+wrote output/Summaries/Gates/cohort_gate_registry.csv
+     output/Summaries/Gates/family_P_gate_detail.rds

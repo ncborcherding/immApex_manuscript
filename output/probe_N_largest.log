@@ -1,0 +1,6 @@
+immNephila: 0.99.0 
+has seed arg: FALSE 
+
+=== sigdel LARGEST (360k/79.6M): 359606 nodes, 79,602,232 edges | load 55.0s ===
+  components                      0.60s
+  degree                          0.01s

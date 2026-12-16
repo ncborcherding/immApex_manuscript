@@ -1,0 +1,29 @@
+Warning messages:
+1: package ‘dplyr’ was built under R version 4.5.2 
+2: package ‘readr’ was built under R version 4.5.2 
+query union: 121,892 unique sequences over 288 draws
+building candidate (i): 93,726 nodes ...
+candidate (i) built in 12.9 min
+projecting onto candidate (i) ...
+projecting onto candidate (ii) ...
+
+================ the reference decision, section 3.1 ================
+candidate                     nodes        K       m frac_far |   G6 tp0   G6 tp3   G6 tp6
+(i) tp0 only                 93,726    2,439   3.038   0.4339 |   0.0000   0.0548   0.0459  ADMISSIBLE
+(ii) tp0 + follow-up        121,892    3,141   3.362   0.4058 |   0.0000   0.0000   0.0000  ADMISSIBLE
+
+  -> CHOSEN: (ii) tp0 + follow-up  (both admissible; symmetry rule)
+
+================ epsilon and the Sinkhorn budget ================
+  coarse cost: 5 distinct values 0 1 2 3 6 | max 6 | median positive 2
+  epsilon = 0.05 * median positive cost = 0.1 | guard max(C)/700 = 0.00857143 -> OK
+  short_range_threshold = 1 (pre-registered); the default would be 2,
+    which puts 84.2% of finite-cost pairs on the short side
+
+  one solve (02R tp0 -> tp3): 7.8 s | converged TRUE | W 0.0671 | persist 0.917 short 0.962 long 0.038
+  projected Sinkhorn budget: (47 + 36) x 25 folds = 2075 solves ~ 4.5 core-hours
+
+  transport_features() returns 9: total_wasserstein, persistent_fraction, short_range_fraction, long_range_fraction, flow_entropy, max_flow, n_active_flows, max_flow_community, flow_concentration
+
+wrote output/Summaries/Gates/phase4a_reference_decision.csv
+     output/Objects/phase4a_reference_decision.rds

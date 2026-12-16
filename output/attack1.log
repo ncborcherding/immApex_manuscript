@@ -1,0 +1,19 @@
+Warning messages:
+1: package ‘dplyr’ was built under R version 4.5.2 
+2: package ‘readr’ was built under R version 4.5.2 
+seed sensitivity (reps 20, maxf 7, lambda.1se):
+  seed  42 -> Delta_E +0.0743
+  seed 101 -> Delta_E +0.0812
+  seed 202 -> Delta_E +0.0775
+  seed 303 -> Delta_E +0.0916
+  seed 404 -> Delta_E +0.0781
+
+lambda rule:
+  lambda.1se  -> Delta_E +0.0743
+  lambda.min  -> Delta_E +0.1189
+
+max_features:
+  maxf  3 -> Delta_E +0.0932
+  maxf  5 -> Delta_E +0.0747
+  maxf  7 -> Delta_E +0.0743
+  maxf 10 -> Delta_E +0.0632

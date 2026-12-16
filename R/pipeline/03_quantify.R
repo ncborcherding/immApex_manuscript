@@ -36,9 +36,6 @@ run_quantify <- function(cfg, network_results = NULL, force = FALSE) {
   metrics_dir <- file.path(cfg$paths$processed_dir, "Metrics")
   dir.create(metrics_dir, recursive = TRUE, showWarnings = FALSE)
 
-  network_files <- list.files(network_dir, pattern = "\\.rds$", full.names = TRUE)
-  log_message(sprintf("Found %d networks to quantify", length(network_files)))
-
   # Get quantification parameters from config (with defaults for backwards compatibility)
   quant_cfg <- cfg$quantification %||% list()
   skip_expensive <- quant_cfg$skip_expensive %||% TRUE
@@ -47,7 +44,22 @@ run_quantify <- function(cfg, network_results = NULL, force = FALSE) {
   max_nodes_paths <- quant_cfg$max_nodes_for_paths %||% 5000
   use_weights <- quant_cfg$use_edge_weights %||% TRUE
 
-  log_message(sprintf("  skip_expensive=%s, use_weights=%s", skip_expensive, use_weights))
+  # Optional subsetting of which networks to quantify. Defaults to all .rds,
+  # which is the primary cohort's behaviour. The external cohort narrows this to
+  # its baseline stratum, since the other timepoints are not analyzable.
+  include_pattern <- quant_cfg$include_pattern %||% "\\.rds$"
+
+  # Node-level metrics are only consumed by the primary cohort's analyses, and
+  # accumulating them holds every node of every network in memory for the whole
+  # loop. External cohorts can switch this off.
+  collect_node_metrics <- quant_cfg$collect_node_metrics %||% TRUE
+
+  network_files <- list.files(network_dir, pattern = include_pattern, full.names = TRUE)
+  log_message(sprintf("Found %d networks to quantify (pattern: %s)",
+                      length(network_files), include_pattern))
+
+  log_message(sprintf("  skip_expensive=%s, use_weights=%s, collect_node_metrics=%s",
+                      skip_expensive, use_weights, collect_node_metrics))
 
   # Optimize Louvain resolution via bootstrap stability (if configured)
   resolution_cfg <- cfg$network$resolution_optimization %||% list()
@@ -117,11 +129,36 @@ run_quantify <- function(cfg, network_results = NULL, force = FALSE) {
     base_name <- tools::file_path_sans_ext(basename(net_file))
     output_file <- file.path(metrics_dir, paste0(base_name, "_Metrics.rds"))
 
-    # Parse identifiers from filename
+    # Parse identifiers from filename.
+    # Primary cohort: "01R_tp00_PBMC_Network". External cohorts may use another
+    # convention (e.g. "AR_001_D0_Network"), in which case the primary pattern
+    # returns NA for every field. That would silently stamp sample_id = NA onto
+    # the node metrics and quietly disable load_previous_network(), so fall back
+    # to a generic "<id>_<tag>_Network" parse. graph_metrics is unaffected either
+    # way: it is rebuilt fresh below and takes its identifiers from
+    # network_obj$metadata.
     parsed <- stringr::str_match(base_name, "(.+)_tp(\\d+)_(\\w+)_Network")
     patient <- parsed[2]
     timepoint <- as.numeric(parsed[3])
     tissue <- parsed[4]
+
+    parsed_from_filename <- !is.na(patient)
+
+    if (!parsed_from_filename) {
+      alt <- stringr::str_match(base_name, "^(.+)_([A-Za-z0-9]+)_Network$")
+      patient <- alt[2]
+      tag <- alt[3]
+      timepoint <- if (is.na(tag)) {
+        NA_real_
+      } else if (identical(tag, "D0")) {
+        0
+      } else if (grepl("^\\d+M$", tag)) {
+        as.numeric(sub("M$", "", tag))
+      } else {
+        NA_real_   # e.g. an at-event draw with no scheduled timepoint
+      }
+      tissue <- NA_character_  # taken from network_obj$metadata when needed
+    }
 
     # Check for existing metrics
     if (!force && file.exists(output_file)) {
@@ -130,9 +167,11 @@ run_quantify <- function(cfg, network_results = NULL, force = FALSE) {
         NULL
       })
       if (!is.null(metrics) && !is.null(metrics$node_metrics)) {
-        nm <- metrics$node_metrics %>%
-          mutate(sample_id = patient, timepoint = timepoint, tissue = tissue)
-        all_node_metrics[[base_name]] <- nm
+        if (isTRUE(collect_node_metrics)) {
+          nm <- metrics$node_metrics %>%
+            mutate(sample_id = patient, timepoint = timepoint, tissue = tissue)
+          all_node_metrics[[base_name]] <- nm
+        }
         n_skipped <- n_skipped + 1
         next
       }
@@ -165,9 +204,20 @@ run_quantify <- function(cfg, network_results = NULL, force = FALSE) {
       n_processed <- n_processed + 1
 
       # Collect node metrics
-      if (!is.null(metrics$node_metrics)) {
+      if (isTRUE(collect_node_metrics) && !is.null(metrics$node_metrics)) {
+        # When the filename parse succeeded, use it, so the primary cohort's
+        # node metrics are bit-identical to previous runs. Only fall back to the
+        # network object's own metadata for cohorts whose naming the primary
+        # pattern does not describe.
+        nm_id <- patient; nm_tp <- timepoint; nm_tis <- tissue
+        if (!parsed_from_filename) {
+          net_meta <- network_obj$metadata
+          if (!is.null(net_meta$sample_id)) nm_id  <- net_meta$sample_id[1]
+          if (!is.null(net_meta$timepoint)) nm_tp  <- net_meta$timepoint[1]
+          if (!is.null(net_meta$tissue))    nm_tis <- net_meta$tissue[1]
+        }
         nm <- metrics$node_metrics %>%
-          mutate(sample_id = patient, timepoint = timepoint, tissue = tissue)
+          mutate(sample_id = nm_id, timepoint = nm_tp, tissue = nm_tis)
         all_node_metrics[[base_name]] <- nm
       }
     }
@@ -227,9 +277,23 @@ calculate_enhanced_network_metrics <- function(network_obj,
                                                resolution = 1.0) {
 
   edges <- network_obj$edges
-  drtc_labels <- network_obj$drtc_labels
   viral_labels <- network_obj$viral_labels
   metadata <- network_obj$metadata
+
+  # DRTC labels come from the per-patient sidecar, not from the network object.
+  # The labels embedded in the 297 cached graphs are the pre-2026-11-18 set, in
+  # which every clone present anywhere in the MLR sort was called donor-reactive
+  # with no filter at all. The sidecars hold the differential-abundance calls
+  # from scripts/08_relabel_drtc.R. Labels are a property of the patient, not of
+  # the graph, so keeping them in one place makes a redefinition cheap and stops
+  # a stale copy surviving inside a cached object.
+  drtc_patient <- if (!is.null(metadata) && nrow(metadata) > 0 &&
+                      "sample_id" %in% names(metadata)) metadata$sample_id[1] else NULL
+  drtc_labels <- if (!is.null(drtc_patient)) {
+    load_drtc_labels(drtc_patient, fallback = network_obj$drtc_labels)
+  } else {
+    network_obj$drtc_labels
+  }
 
   if (is.null(edges) || nrow(edges) == 0) {
     return(NULL)
@@ -461,6 +525,12 @@ calculate_enhanced_network_metrics <- function(network_obj,
   # Cluster-level metrics
   cluster_metrics <- calculate_cluster_metrics(g, comm, node_metrics, drtc_labels)
 
+  # Roll the per-community hypergeometric DRTC enrichment up to graph level.
+  # calculate_cluster_metrics() has always computed DRTC_enrichment_p/_p_adj and
+  # nothing downstream ever read them, so the test this pipeline runs on every
+  # network was discarded unread. These four columns are what it was for.
+  graph_metrics <- bind_cols(graph_metrics, summarize_drtc_enrichment(cluster_metrics))
+
   list(
     node_metrics = node_metrics,
     graph_metrics = graph_metrics,
@@ -598,9 +668,17 @@ add_drtc_graph_metrics <- function(graph_metrics, g, drtc_labels, node_metrics, 
   n_vertices <- igraph::vcount(g)
 
   for (drtc_type in names(drtc_labels)) {
-    drtc_data <- drtc_labels[[drtc_type]]
-    drtc_seqs <- if (is.data.frame(drtc_data)) unique(drtc_data$amino_acid) else unique(drtc_data)
-    drtc_nodes <- intersect(drtc_seqs, vertex_names)
+    # Consume the node flags annotate_drtc_nodes() already set on the v:amino_acid
+    # key. Re-deriving them here from amino_acid alone used a LOOSER match than the
+    # flags this function is meant to summarise, so the two could disagree for the
+    # same sample. One key, one place.
+    if (drtc_type %in% names(node_metrics)) {
+      drtc_nodes <- node_metrics$node_id[which(node_metrics[[drtc_type]])]
+    } else {
+      drtc_data <- drtc_labels[[drtc_type]]
+      drtc_seqs <- if (is.data.frame(drtc_data)) unique(drtc_data$amino_acid) else unique(drtc_data)
+      drtc_nodes <- intersect(drtc_seqs, vertex_names)
+    }
 
     graph_metrics[[paste0(drtc_type, "_fraction")]] <- length(drtc_nodes) / n_vertices
 
@@ -616,8 +694,8 @@ add_drtc_graph_metrics <- function(graph_metrics, g, drtc_labels, node_metrics, 
     graph_metrics$assortativity_drtc <- compute_assortativity(g, drtc_union)
 
     mix <- mixing_matrix_df(g, ifelse(drtc_union, "DRTC", "Non-DRTC"))
-    graph_metrics$mix_drtc_drtc <- mix %>% filter(from == "DRTC", to == "DRTC") %>% pull(frac) %>% first()
-    graph_metrics$mix_drtc_nond <- mix %>% filter(from == "DRTC", to == "Non-DRTC") %>% pull(frac) %>% first()
+    graph_metrics$mix_drtc_drtc <- mix_frac(mix, "DRTC", "DRTC")
+    graph_metrics$mix_drtc_nond <- mix_frac(mix, "DRTC", "Non-DRTC")
   }
 
   graph_metrics
@@ -695,9 +773,21 @@ add_viral_graph_metrics <- function(graph_metrics, g, viral_labels, node_metrics
 
   for (viral_type in c("EBV_viral", "CMV_viral")) {
     if (viral_type %in% names(viral_labels)) {
-      viral_data <- viral_labels[[viral_type]]
-      viral_seqs <- if (is.data.frame(viral_data)) unique(viral_data$amino_acid) else unique(viral_data)
-      viral_nodes <- intersect(viral_seqs, vertex_names)
+      # Consume the node flags annotate_viral_nodes() already set. It keys on
+      # v:amino_acid whenever the V attribute is available; re-deriving the node
+      # set here from amino_acid alone is a LOOSER match, so the same CDR3 carried
+      # by a different V gene was counted as viral. That made this function use two
+      # different definitions of "viral node" in adjacent lines: the loose one for
+      # fraction and connectivity, the strict flags for assortativity and mixing.
+      # Identical defect to the DRTC one fixed in add_drtc_graph_metrics(); it was
+      # fixed there and missed here. One key, one place.
+      viral_nodes <- if (viral_type %in% names(node_metrics)) {
+        node_metrics$node_id[which(node_metrics[[viral_type]])]
+      } else {
+        viral_data <- viral_labels[[viral_type]]
+        viral_seqs <- if (is.data.frame(viral_data)) unique(viral_data$amino_acid) else unique(viral_data)
+        intersect(viral_seqs, vertex_names)
+      }
 
       graph_metrics[[paste0(viral_type, "_fraction")]] <- length(viral_nodes) / n_vertices
 
@@ -705,11 +795,16 @@ add_viral_graph_metrics <- function(graph_metrics, g, viral_labels, node_metrics
         viral_subgraph <- igraph::induced_subgraph(g, viral_nodes)
         graph_metrics[[paste0(viral_type, "_connectivity")]] <- igraph::edge_density(viral_subgraph)
       } else {
-        graph_metrics[[paste0(viral_type, "_connectivity")]] <- 0
+        # Edge density over fewer than two nodes has no denominator: there is no
+        # pair that could be connected. The DRTC block already leaves this NA. The
+        # viral block used to write 0, which reads as "these clones are present and
+        # unconnected" when the truth is "there are not enough of them to ask".
+        # Two conventions for one quantity is how a 0 ends up in a model.
+        graph_metrics[[paste0(viral_type, "_connectivity")]] <- NA_real_
       }
     } else {
       graph_metrics[[paste0(viral_type, "_fraction")]] <- 0
-      graph_metrics[[paste0(viral_type, "_connectivity")]] <- 0
+      graph_metrics[[paste0(viral_type, "_connectivity")]] <- NA_real_
     }
   }
 
@@ -718,27 +813,25 @@ add_viral_graph_metrics <- function(graph_metrics, g, viral_labels, node_metrics
     viral_union <- node_metrics$EBV_viral | node_metrics$CMV_viral
     viral_union_named <- setNames(viral_union, node_metrics$node_id)
 
-    if (any(viral_union, na.rm = TRUE) && sum(viral_union) >= 2) {
-      graph_metrics$assortativity_viral <- tryCatch(
-        compute_assortativity(g, viral_union_named),
-        error = function(e) NA_real_
-      )
+    # Assortativity and mixing have DIFFERENT domains of definition, so they must
+    # not share a guard. Nominal assortativity divides by the variance of the type
+    # distribution, so it is undefined when every vertex carries the same label;
+    # compute_assortativity() already returns NA in exactly that case, which makes
+    # the old `sum(viral_union) >= 2` redundant for it. A mixing fraction has no
+    # such problem: the denominator is the edge count, which is known whenever the
+    # graph has edges. Gating mixing on >= 2 viral nodes discarded 48 networks that
+    # have exactly one viral node and a perfectly well defined viral-to-non-viral
+    # edge fraction, and forced 38 more with no viral nodes to NA instead of 0.
+    # The tryCatch that used to wrap the assortativity call swallowed the
+    # 0-based-types error and is why assortativity_viral was 0/297 non-NA.
+    graph_metrics$assortativity_viral <- compute_assortativity(g, viral_union_named)
 
-      mix <- tryCatch({
-        mixing_matrix_df(g, ifelse(viral_union, "Viral", "Non-Viral"))
-      }, error = function(e) NULL)
-
-      if (!is.null(mix)) {
-        graph_metrics$mix_viral_viral <- mix %>%
-          dplyr::filter(from == "Viral", to == "Viral") %>%
-          dplyr::pull(frac) %>%
-          first()
-        graph_metrics$mix_viral_nonv <- mix %>%
-          dplyr::filter(from == "Viral", to == "Non-Viral") %>%
-          dplyr::pull(frac) %>%
-          first()
-      }
-    }
+    # mix_frac() is order-insensitive. The old filter(from == "Viral",
+    # to == "Non-Viral") could never match, because mixing_matrix_df() keys rows
+    # with pmin/pmax and "Non-Viral" sorts first -- hence mix_viral_nonv 0/297.
+    mix <- mixing_matrix_df(g, ifelse(viral_union, "Viral", "Non-Viral"))
+    graph_metrics$mix_viral_viral <- mix_frac(mix, "Viral", "Viral")
+    graph_metrics$mix_viral_nonv <- mix_frac(mix, "Viral", "Non-Viral")
   }
 
   graph_metrics

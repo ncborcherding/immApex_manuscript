@@ -1,0 +1,182 @@
+Warning messages:
+1: package ‘dplyr’ was built under R version 4.5.2 
+2: package ‘readr’ was built under R version 4.5.2 
+3: package ‘yaml’ was built under R version 4.5.2 
+reps 12 | depths  5,000, 20,000 | louvain resolution 2.00 | threshold 0.30 | cores 22
+units: Sigdel 151, Sanders 54
+  Sigdel depth  5,000: 131/151 patients x 12 reps in 20s | median n_nodes 3,270
+  Sigdel depth 20,000: 122/151 patients x 12 reps in 273s | median n_nodes 13,816
+  Sanders depth  5,000:  54/ 54 patients x 12 reps in 16s | median n_nodes 3,578
+  Sanders depth 20,000:  53/ 54 patients x 12 reps in 148s | median n_nodes 15,565
+
+================ TOPOLOGY RELIABILITY ================
+
+-- Sigdel, depth 5,000, 131 patients, 12 reps --
+  median ICC raw 0.850 -> residual 0.736 | ICC>=0.8: 11/21 raw, 4/21 residual
+  median R^2 on log(n_nodes) post-rarefaction: 0.555 | features >0.5: 11/21
+                      feature icc_raw icc_resid icc_resid2  r2_K
+                       <char>   <num>     <num>      <num> <num>
+ 1:            degree_entropy   0.973     0.785      0.626 0.881
+ 2:               mean_degree   0.961     0.827      0.878 0.784
+ 3:             mean_strength   0.961     0.828      0.875 0.780
+ 4:                mean_kcore   0.957     0.821      0.844 0.767
+ 5:                   density   0.936     0.800      0.883 0.696
+ 6:                 sd_degree   0.920     0.750      0.635 0.688
+ 7:               sd_strength   0.920     0.753      0.646 0.682
+ 8:         strength_variance   0.902     0.784      0.725 0.555
+ 9:           degree_variance   0.902     0.779      0.715 0.564
+10: mean_local_clust_weighted   0.851     0.614      0.569 0.625
+11:          mean_local_clust   0.850     0.613      0.568 0.624
+12:          mean_edge_weight   0.784     0.774      0.718 0.050
+13:                 max_kcore   0.741     0.546      0.454 0.438
+14:                modularity   0.736     0.736      0.745 0.000
+15:         global_clust_coef   0.721     0.721      0.729 0.001
+16:               strength_cv   0.672     0.581      0.584 0.222
+17:                 degree_cv   0.669     0.577      0.580 0.226
+18:             n_communities   0.595     0.481      0.398 0.226
+19:              n_components   0.508     0.501      0.430 0.014
+20:           giant_comp_frac   0.348     0.191      0.158 0.204
+21:          frac_in_max_core   0.173     0.113      0.102 0.075
+                      feature icc_raw icc_resid icc_resid2  r2_K
+
+-- Sigdel, depth 20,000, 122 patients, 12 reps --
+  median ICC raw 0.955 -> residual 0.904 | ICC>=0.8: 17/21 raw, 16/21 residual
+  median R^2 on log(n_nodes) post-rarefaction: 0.539 | features >0.5: 12/21
+                      feature icc_raw icc_resid icc_resid2  r2_K
+                       <char>   <num>     <num>      <num> <num>
+ 1:            degree_entropy   0.996     0.952      0.843 0.927
+ 2:               mean_degree   0.994     0.966      0.978 0.835
+ 3:             mean_strength   0.994     0.966      0.978 0.834
+ 4:                mean_kcore   0.994     0.964      0.975 0.831
+ 5:                 sd_degree   0.985     0.931      0.901 0.795
+ 6:               sd_strength   0.985     0.931      0.900 0.794
+ 7:           degree_variance   0.981     0.941      0.930 0.677
+ 8:         strength_variance   0.980     0.940      0.930 0.677
+ 9:                   density   0.965     0.946      0.908 0.355
+10: mean_local_clust_weighted   0.955     0.904      0.894 0.539
+11:          mean_local_clust   0.955     0.903      0.893 0.538
+12:                 max_kcore   0.922     0.793      0.752 0.629
+13:         global_clust_coef   0.918     0.917      0.920 0.009
+14:                modularity   0.905     0.904      0.902 0.004
+15:          mean_edge_weight   0.888     0.887      0.880 0.006
+16:                 degree_cv   0.837     0.812      0.819 0.137
+17:               strength_cv   0.835     0.809      0.816 0.140
+18:           giant_comp_frac   0.797     0.544      0.539 0.563
+19:              n_components   0.686     0.466      0.462 0.420
+20:             n_communities   0.544     0.481      0.458 0.126
+21:          frac_in_max_core   0.193     0.186      0.160 0.009
+                      feature icc_raw icc_resid icc_resid2  r2_K
+
+-- Sanders, depth 5,000, 54 patients, 12 reps --
+  median ICC raw 0.760 -> residual 0.695 | ICC>=0.8: 9/21 raw, 4/21 residual
+  median R^2 on log(n_nodes) post-rarefaction: 0.331 | features >0.5: 7/21
+                      feature icc_raw icc_resid icc_resid2  r2_K
+                       <char>   <num>     <num>      <num> <num>
+ 1:            degree_entropy   0.954     0.797      0.530 0.768
+ 2:               mean_degree   0.938     0.801      0.806 0.683
+ 3:             mean_strength   0.937     0.803      0.799 0.678
+ 4:                mean_kcore   0.929     0.800      0.732 0.641
+ 5:                   density   0.923     0.834      0.889 0.562
+ 6:                 sd_degree   0.870     0.716      0.544 0.544
+ 7:               sd_strength   0.868     0.718      0.538 0.535
+ 8:           degree_variance   0.849     0.708      0.551 0.485
+ 9:         strength_variance   0.848     0.710      0.545 0.477
+10: mean_local_clust_weighted   0.761     0.648      0.581 0.332
+11:          mean_local_clust   0.760     0.646      0.580 0.331
+12:                modularity   0.738     0.734      0.725 0.019
+13:         global_clust_coef   0.737     0.695      0.660 0.139
+14:          mean_edge_weight   0.726     0.647      0.542 0.220
+15:                 max_kcore   0.616     0.521      0.383 0.202
+16:                 degree_cv   0.576     0.572      0.558 0.009
+17:               strength_cv   0.575     0.572      0.555 0.007
+18:              n_components   0.466     0.442      0.323 0.045
+19:             n_communities   0.446     0.435      0.307 0.020
+20:           giant_comp_frac   0.254     0.152      0.121 0.125
+21:          frac_in_max_core   0.127     0.099      0.085 0.034
+                      feature icc_raw icc_resid icc_resid2  r2_K
+
+-- Sanders, depth 20,000, 53 patients, 12 reps --
+  median ICC raw 0.935 -> residual 0.908 | ICC>=0.8: 18/21 raw, 16/21 residual
+  median R^2 on log(n_nodes) post-rarefaction: 0.351 | features >0.5: 9/21
+                      feature icc_raw icc_resid icc_resid2  r2_K
+                       <char>   <num>     <num>      <num> <num>
+ 1:            degree_entropy   0.994     0.952      0.862 0.882
+ 2:               mean_degree   0.991     0.955      0.943 0.805
+ 3:             mean_strength   0.991     0.956      0.943 0.803
+ 4:                mean_kcore   0.990     0.955      0.931 0.786
+ 5:                 sd_degree   0.977     0.908      0.868 0.757
+ 6:               sd_strength   0.977     0.908      0.866 0.755
+ 7:           degree_variance   0.971     0.913      0.877 0.668
+ 8:         strength_variance   0.970     0.912      0.874 0.666
+ 9:                   density   0.960     0.945      0.950 0.273
+10: mean_local_clust_weighted   0.936     0.921      0.903 0.187
+11:          mean_local_clust   0.935     0.921      0.903 0.185
+12:         global_clust_coef   0.934     0.918      0.909 0.197
+13:          mean_edge_weight   0.908     0.885      0.861 0.200
+14:                modularity   0.894     0.890      0.901 0.031
+15:                 max_kcore   0.878     0.773      0.701 0.465
+16:           giant_comp_frac   0.855     0.654      0.646 0.585
+17:                 degree_cv   0.840     0.836      0.844 0.026
+18:               strength_cv   0.837     0.834      0.841 0.024
+19:              n_components   0.641     0.454      0.454 0.351
+20:             n_communities   0.517     0.442      0.435 0.139
+21:          frac_in_max_core   0.209     0.195      0.167 0.018
+                      feature icc_raw icc_resid icc_resid2  r2_K
+
+================ DOES RESIDUALISING REMOVE THE BATCH AXIS ================
+patient means at depth 20,000, pooled slope on log(n_nodes)
+                      feature cohort_auc_raw cohort_auc_resid slope_sigdel
+                       <char>          <num>            <num>        <num>
+ 1:          mean_edge_weight          0.756            0.722    -1.82e-04
+ 2:                modularity          0.658            0.663    -2.94e-03
+ 3:                   density          0.654            0.589    -3.15e-04
+ 4:                 max_kcore          0.637            0.560     3.57e+01
+ 5:            degree_entropy          0.593            0.597     1.22e+00
+ 6:                mean_kcore          0.592            0.547     8.40e+00
+ 7:               mean_degree          0.591            0.555     1.51e+01
+ 8:             mean_strength          0.590            0.558     1.12e+01
+ 9:                 sd_degree          0.588            0.553     1.89e+01
+10:           degree_variance          0.588            0.539     8.89e+02
+11:               sd_strength          0.586            0.557     1.41e+01
+12:         strength_variance          0.585            0.542     4.95e+02
+13:         global_clust_coef          0.584            0.611    -5.34e-03
+14:          frac_in_max_core          0.577            0.543    -1.21e-03
+15:              n_components          0.550            0.583    -3.24e+01
+16:             n_communities          0.547            0.624    -1.46e+01
+17:          mean_local_clust          0.543            0.533     3.48e-02
+18: mean_local_clust_weighted          0.542            0.534     3.51e-02
+19:           giant_comp_frac          0.532            0.648     1.80e-01
+20:                 degree_cv          0.527            0.513     5.93e-02
+21:               strength_cv          0.525            0.514     6.01e-02
+                      feature cohort_auc_raw cohort_auc_resid slope_sigdel
+    slope_sanders p_interaction
+            <num>         <num>
+ 1:     -1.44e-03        0.0064
+ 2:     -9.79e-03        0.4500
+ 3:     -3.15e-04        1.0000
+ 4:      3.85e+01        0.6000
+ 5:      1.21e+00        0.8800
+ 6:      9.10e+00        0.3600
+ 7:      1.66e+01        0.2900
+ 8:      1.23e+01        0.3000
+ 9:      2.07e+01        0.3500
+10:      1.04e+03        0.2100
+11:      1.53e+01        0.3800
+12:      5.77e+02        0.2200
+13:     -3.87e-02        0.0038
+14:     -1.60e-03        0.7200
+15:     -3.84e+01        0.2900
+16:     -2.10e+01        0.2600
+17:      2.17e-02        0.0480
+18:      2.19e-02        0.0480
+19:      2.51e-01        0.0064
+20:      3.54e-02        0.4100
+21:      3.35e-02        0.3600
+    slope_sanders p_interaction
+
+slope-difference test: 5/21 features have p_interaction < 0.05 (0 < 0.001)
+median cohort AUC: raw 0.586 -> residual 0.557 | features >=0.70: 1 raw, 1 residual
+
+wrote output/Summaries/DepthStability/topology_reliability.csv
+     output/Summaries/DepthStability/topology_cohort_residual.csv
+     output/Summaries/DepthStability/topology_replicates.rds

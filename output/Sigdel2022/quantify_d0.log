@@ -1,0 +1,42 @@
+================================================================
+TCR Network Analysis Pipeline
+================================================================
+Loading core utilities...
+Loading pipeline modules...
+  Sourcing: 01_import.R
+  Sourcing: 01b_import_sigdel.R
+  Sourcing: 02_networks.R
+  Sourcing: 03_quantify.R
+  Sourcing: 04_unify.R
+  Sourcing: 05_statistics.R
+  Sourcing: 06_predictions.R
+  Sourcing: 07_hla_analysis.R
+  Sourcing: 08_longitudinal.R
+  Sourcing: 09_visualizations.R
+All modules loaded.
+================================================================
+
+
+Pipeline ready. Available commands:
+  run_pipeline()           - Run the complete analysis pipeline
+  run_quick_analysis()     - Quick analysis (import -> stats -> viz)
+  list_steps()             - Show available pipeline steps
+
+Warning messages:
+1: package ‘ggplot2’ was built under R version 4.5.2 
+2: package ‘tidyr’ was built under R version 4.5.2 
+3: package ‘readr’ was built under R version 4.5.2 
+4: package ‘purrr’ was built under R version 4.5.2 
+5: package ‘dplyr’ was built under R version 4.5.2 
+6: package ‘lme4’ was built under R version 4.5.2 
+7: package ‘yaml’ was built under R version 4.5.2 
+8: package ‘future’ was built under R version 4.5.2 
+[2026-11-16 13:34:22] INFO: ══ SIGDEL VALIDATION: quantify ══
+[2026-11-16 13:34:22] INFO: STEP 03: NETWORK QUANTIFICATION
+[2026-11-16 13:34:22] INFO: ═══════════════════════════════════════════════════════
+[2026-11-16 13:34:22] INFO: Found 189 networks to quantify (pattern: _D0_Network\.rds$)
+[2026-11-16 13:34:22] INFO:   skip_expensive=TRUE, use_weights=TRUE, collect_node_metrics=FALSE
+[2026-11-16 13:34:22] INFO:   Using fixed Louvain resolution: 2.00
+[2026-11-16 17:44:00] INFO: Quantification complete: 187 processed, 2 skipped
+[2026-11-16 17:44:00] INFO: quantify done in 249.6 min | processed=187 skipped=2
+[2026-11-16 17:44:00] INFO: DONE

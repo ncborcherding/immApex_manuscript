@@ -1,0 +1,298 @@
+================================================================
+TCR Network Analysis Pipeline
+================================================================
+Loading core utilities...
+Loading pipeline modules...
+  Sourcing: 01_import.R
+  Sourcing: 01b_import_sigdel.R
+  Sourcing: 02_networks.R
+  Sourcing: 03_quantify.R
+  Sourcing: 04_unify.R
+  Sourcing: 04b_unify_external.R
+  Sourcing: 05_statistics.R
+  Sourcing: 06_predictions.R
+  Sourcing: 06b_external_validation.R
+  Sourcing: 07_hla_analysis.R
+  Sourcing: 08_longitudinal.R
+  Sourcing: 09_visualizations.R
+All modules loaded.
+================================================================
+
+
+Pipeline ready. Available commands:
+  run_pipeline()           - Run the complete analysis pipeline
+  run_quick_analysis()     - Quick analysis (import -> stats -> viz)
+  list_steps()             - Show available pipeline steps
+
+Warning messages:
+1: package ‘ggplot2’ was built under R version 4.5.2 
+2: package ‘tidyr’ was built under R version 4.5.2 
+3: package ‘readr’ was built under R version 4.5.2 
+4: package ‘purrr’ was built under R version 4.5.2 
+5: package ‘dplyr’ was built under R version 4.5.2 
+6: package ‘lme4’ was built under R version 4.5.2 
+7: package ‘yaml’ was built under R version 4.5.2 
+8: package ‘future’ was built under R version 4.5.2 
+[2026-11-16 18:33:51] INFO: ================================================================
+[2026-11-16 18:33:51] INFO: TCR NETWORK ANALYSIS PIPELINE
+[2026-11-16 18:33:51] INFO: ================================================================
+[2026-11-16 18:33:51] INFO: Configuration loaded from: config/config.yml
+[2026-11-16 18:33:51] INFO: Steps to run: predictions
+[2026-11-16 18:33:51] INFO: 
+[2026-11-16 18:33:51] INFO: STEP 6: PREDICTIVE MODELING
+[2026-11-16 18:33:51] INFO: ---------------------------
+[2026-11-16 18:33:51] INFO: Loading cached unified dataframe...
+[2026-11-16 18:33:51] INFO: 
+[2026-11-16 18:33:51] INFO: STEP 06: PREDICTIVE MODELING (Multi-Model Comparison)
+[2026-11-16 18:33:51] INFO: ═══════════════════════════════════════════════════════
+[2026-11-16 18:33:51] INFO: [1/5] Preparing data for modeling...
+[2026-11-16 18:33:51] INFO:   Binary outcome: Stable vs Non-Stable (Borderline + Reject)
+[2026-11-16 18:33:51] INFO:   Modeling data: 54 patients
+[2026-11-16 18:33:51] INFO:     Stable: 33
+[2026-11-16 18:33:51] INFO:     Non-Stable: 21 (Borderline: 15, Reject: 6)
+[2026-11-16 18:33:51] INFO:   Induction therapy: Campath=34, Simulect=18, Solumedrol=2
+[2026-11-16 18:33:51] INFO:   Etiology (merged): Diabetes=12, Hypertension=13, Immune-Reactive=16, Other_PKD=13
+[2026-11-16 18:33:51] INFO:   Age: mean=47.6, range=[19, 74]
+[2026-11-16 18:33:51] INFO:   EPV calculation: 21 events -> up to 4 features allowed
+[2026-11-16 18:33:51] INFO: [2/5] Identifying candidate features...
+[2026-11-16 18:33:51] INFO:   Identifying candidate features (size-normalized only)...
+[2026-11-16 18:33:51] INFO:   EXCLUDED (sequencing artifacts): raw size-dependent metrics, n_nodes, n_edges
+[2026-11-16 18:33:51] INFO:   Candidate features: modularity_resid, density_resid, mean_degree_resid, giant_comp_frac_resid, global_clust_coef_resid, mean_local_clust_resid, mean_local_clust_weighted_resid, degree_entropy_resid, degree_cv_resid, degree_variance_resid, max_kcore_resid, mean_kcore_resid, frac_in_max_core_resid, mean_strength_resid, sd_strength_resid, mean_edge_weight_resid, strength_cv_resid, sd_degree_resid, n_components_resid, global_clust_coef, CD8_DRTC_fraction, CD4_DRTC_fraction, CD8_DRTC_connectivity, CD4_DRTC_connectivity, CD8_DRTC_fraction_resid, CD4_DRTC_fraction_resid, CD8_DRTC_connectivity_resid, CD4_DRTC_connectivity_resid, induction_campath, induction_simulect
+[2026-11-16 18:33:51] INFO:   30 candidate features available for selection within CV folds
+[2026-11-16 18:33:51] INFO: [3/5] Training models with LOOCV (proper nested CV)...
+[2026-11-16 18:33:51] INFO:   NOTE: Feature selection occurs INSIDE each CV fold to prevent leakage
+[2026-11-16 18:33:51] INFO:   Training Elastic Net...
+[2026-11-16 18:33:51] INFO:   EPV constraint: max 4 features per fold
+[2026-11-16 18:33:51] INFO:   Feature selection occurs INSIDE each CV fold (no selection leakage)
+[2026-11-16 18:33:51] INFO:   CV scheme: repeated_stratified_kfold (k=5, reps=5)
+[2026-11-16 18:33:52] INFO:   Per-repeat AUC (direction pinned): 0.356, 0.430, 0.443, 0.462, 0.462
+[2026-11-16 18:33:52] INFO:   Mean across repeats: 0.4306 (sd 0.0436)
+[2026-11-16 18:33:52] INFO:   Feature selection frequency across CV folds:
+[2026-11-16 18:33:52] INFO:     mean_kcore_resid: selected in 18/25 folds (72%)
+[2026-11-16 18:33:52] INFO:     degree_entropy_resid: selected in 16/25 folds (64%)
+[2026-11-16 18:33:52] INFO:     mean_degree_resid: selected in 13/25 folds (52%)
+[2026-11-16 18:33:52] INFO:     mean_strength_resid: selected in 13/25 folds (52%)
+[2026-11-16 18:33:52] INFO:     degree_variance_resid: selected in 10/25 folds (40%)
+[2026-11-16 18:33:52] INFO:   Final model features (appeared in >50% of folds): degree_entropy_resid, mean_degree_resid, mean_kcore_resid, mean_strength_resid
+[2026-11-16 18:33:52] INFO:   Training Random Forest...
+[2026-11-16 18:33:52] INFO:     EPV constraint: max 4 features per fold
+[2026-11-16 18:33:52] INFO:     Feature selection frequency across CV folds:
+[2026-11-16 18:33:52] INFO:       mean_kcore_resid: selected in 18/25 folds (72%)
+[2026-11-16 18:33:52] INFO:       degree_entropy_resid: selected in 16/25 folds (64%)
+[2026-11-16 18:33:52] INFO:       mean_degree_resid: selected in 13/25 folds (52%)
+[2026-11-16 18:33:52] INFO:   Training XGBoost...
+[2026-11-16 18:33:52] INFO:     EPV constraint: max 4 features per fold
+[2026-11-16 18:33:53] INFO:     Feature selection frequency across CV folds:
+[2026-11-16 18:33:53] INFO:       mean_kcore_resid: selected in 18/25 folds (72%)
+[2026-11-16 18:33:53] INFO:       degree_entropy_resid: selected in 16/25 folds (64%)
+[2026-11-16 18:33:53] INFO:       mean_degree_resid: selected in 13/25 folds (52%)
+[2026-11-16 18:33:53] INFO: [4/5] Comparing model performance...
+[2026-11-16 18:33:53] WARNING: Predictive modeling failed: object 'cfg' not found
+[2026-11-16 18:33:53] INFO: 
+[2026-11-16 18:33:53] INFO: STEP 6b: ROBUSTNESS ANALYSIS
+[2026-11-16 18:33:53] INFO: ----------------------------
+[2026-11-16 18:33:53] INFO: 
+[2026-11-16 18:33:53] INFO: ═══════════════════════════════════════════════════════════════════════════
+[2026-11-16 18:33:53] INFO: ROBUSTNESS ANALYSIS: MODEL STABILITY & GENERALIZABILITY
+[2026-11-16 18:33:53] INFO: ═══════════════════════════════════════════════════════════════════════════
+[2026-11-16 18:33:53] INFO: 
+[2026-11-16 18:33:53] INFO: Goal: Assess stability and generalizability of network-based prediction model
+[2026-11-16 18:33:53] INFO: Strategy: Bootstrap resampling, feature stability, and cross-protocol validation
+[2026-11-16 18:33:53] INFO: 
+[2026-11-16 18:33:53] INFO:   Binary outcome: Stable vs Non-Stable (Borderline + Reject)
+[2026-11-16 18:33:53] INFO:   Modeling data: 54 patients
+[2026-11-16 18:33:53] INFO:     Stable: 33
+[2026-11-16 18:33:53] INFO:     Non-Stable: 21 (Borderline: 15, Reject: 6)
+[2026-11-16 18:33:53] INFO:   Induction therapy: Campath=34, Simulect=18, Solumedrol=2
+[2026-11-16 18:33:53] INFO:   Etiology (merged): Diabetes=12, Hypertension=13, Immune-Reactive=16, Other_PKD=13
+[2026-11-16 18:33:53] INFO:   Age: mean=47.6, range=[19, 74]
+[2026-11-16 18:33:53] INFO:   EPV calculation: 21 events -> up to 4 features allowed
+[2026-11-16 18:33:53] INFO:   Identifying candidate features (size-normalized only)...
+[2026-11-16 18:33:53] INFO:   EXCLUDED (sequencing artifacts): raw size-dependent metrics, n_nodes, n_edges
+[2026-11-16 18:33:53] INFO:   Candidate features: modularity_resid, density_resid, mean_degree_resid, giant_comp_frac_resid, global_clust_coef_resid, mean_local_clust_resid, mean_local_clust_weighted_resid, degree_entropy_resid, degree_cv_resid, degree_variance_resid, max_kcore_resid, mean_kcore_resid, frac_in_max_core_resid, mean_strength_resid, sd_strength_resid, mean_edge_weight_resid, strength_cv_resid, sd_degree_resid, n_components_resid, global_clust_coef, CD8_DRTC_fraction, CD4_DRTC_fraction, CD8_DRTC_connectivity, CD4_DRTC_connectivity, CD8_DRTC_fraction_resid, CD4_DRTC_fraction_resid, CD8_DRTC_connectivity_resid, CD4_DRTC_connectivity_resid, induction_campath, induction_simulect
+[2026-11-16 18:33:53] INFO: ────────────────────────────────────────────────────────────────
+[2026-11-16 18:33:53] INFO: ANALYSIS 1: Bootstrap resampling for AUC stability
+[2026-11-16 18:33:53] INFO: ────────────────────────────────────────────────────────────────
+[2026-11-16 18:33:53] INFO:   Running 100 bootstrap iterations...
+[2026-11-16 18:33:55] INFO:   Bootstrap AUC: 0.520 (SD = 0.118)
+[2026-11-16 18:33:55] INFO:   95% CI: [0.268, 0.728]
+[2026-11-16 18:33:55] INFO:   Successful iterations: 100/100
+[2026-11-16 18:33:55] INFO: 
+[2026-11-16 18:33:55] INFO: ────────────────────────────────────────────────────────────────
+[2026-11-16 18:33:55] INFO: ANALYSIS 2: Feature stability across CV folds
+[2026-11-16 18:33:55] INFO: ────────────────────────────────────────────────────────────────
+[2026-11-16 18:33:55] INFO:   Analyzing feature selection consistency across LOOCV folds...
+[2026-11-16 18:33:55] INFO:   Stable features (>50% of folds): 4
+[2026-11-16 18:33:55] INFO:     mean_degree_resid, mean_kcore_resid, degree_entropy_resid, mean_strength_resid
+[2026-11-16 18:33:55] INFO:   Mean Jaccard stability: 0.739
+[2026-11-16 18:33:55] INFO: 
+[2026-11-16 18:33:55] INFO: ────────────────────────────────────────────────────────────────
+[2026-11-16 18:33:55] INFO: ANALYSIS 3: Model type comparison (RF vs XGBoost vs Elastic Net)
+[2026-11-16 18:33:55] INFO: ────────────────────────────────────────────────────────────────
+[2026-11-16 18:33:55] INFO:   Model performance summary:
+[2026-11-16 18:33:55] INFO:     Elastic Net: AUC = 0.404 (0.250 - 0.558)
+[2026-11-16 18:33:55] INFO:     Random Forest: AUC = 0.580 (0.412 - 0.748)
+[2026-11-16 18:33:55] INFO:     XGBoost: AUC = 0.499 (0.337 - 0.661)
+[2026-11-16 18:33:55] INFO:   AUC range across models: 0.176
+[2026-11-16 18:33:55] INFO:   Prediction concordance (mean pairwise correlation): 0.571
+[2026-11-16 18:33:55] INFO: 
+[2026-11-16 18:33:55] INFO: ────────────────────────────────────────────────────────────────
+[2026-11-16 18:33:55] INFO: ANALYSIS 4: Stratified analysis by induction type
+[2026-11-16 18:33:55] INFO: ────────────────────────────────────────────────────────────────
+[2026-11-16 18:33:55] INFO:   Tests if network signal predicts outcomes within each protocol
+[2026-11-16 18:33:55] INFO:   Campath: n=34, events=12
+[2026-11-16 18:33:55] INFO:     Candidate pool (7): density, density_resid, modularity_resid, mean_degree_resid, degree_entropy_resid, global_clust_coef, giant_comp_frac  [selected per fold]
+[2026-11-16 18:33:56] INFO:     AUC: 0.409 (95% CI: 0.210 - 0.608)
+[2026-11-16 18:33:56] INFO:   Simulect: n=18, events=9
+[2026-11-16 18:33:56] INFO:     Candidate pool (7): density, density_resid, modularity_resid, mean_degree_resid, degree_entropy_resid, global_clust_coef, giant_comp_frac  [selected per fold]
+[2026-11-16 18:33:56] INFO:     AUC: 0.889 (95% CI: 0.671 - 1.000)
+[2026-11-16 18:33:56] INFO:   Solumedrol: n=2, events=0
+[2026-11-16 18:33:56] INFO:     Skipping Solumedrol (insufficient samples)
+[2026-11-16 18:33:56] INFO: 
+[2026-11-16 18:33:56] INFO: ────────────────────────────────────────────────────────────────
+[2026-11-16 18:33:56] INFO: ANALYSIS 5: Leave-one-induction-out validation
+[2026-11-16 18:33:56] INFO: ────────────────────────────────────────────────────────────────
+[2026-11-16 18:33:56] INFO:   Tests if model generalizes across different induction protocols
+[2026-11-16 18:33:56] INFO:   Using features: degree_entropy_resid, mean_degree_resid, mean_local_clust_resid, density
+[2026-11-16 18:33:56] INFO:   Holding out Campath: train=20, test=34
+[2026-11-16 18:33:56] INFO:     AUC on Campath: 0.496 (95% CI: 0.279 - 0.714)
+[2026-11-16 18:33:56] INFO:   Holding out Simulect: train=36, test=18
+[2026-11-16 18:33:56] INFO:     AUC on Simulect: 0.284 (95% CI: 0.019 - 0.549)
+[2026-11-16 18:33:56] INFO:   Holding out Solumedrol: train=52, test=2
+[2026-11-16 18:33:56] INFO:     Skipping (insufficient samples)
+[2026-11-16 18:33:56] INFO:   Overall LOIO-CV AUC: 0.424 (95% CI: 0.260 - 0.588)
+[2026-11-16 18:33:56] INFO: 
+[2026-11-16 18:33:56] INFO: ────────────────────────────────────────────────────────────────
+[2026-11-16 18:33:56] INFO: Computing base LOOCV predictions (shared across independence analyses)
+[2026-11-16 18:33:56] INFO: ────────────────────────────────────────────────────────────────
+[2026-11-16 18:33:57] INFO:   Base predictions computed: 54/54 valid
+[2026-11-16 18:33:57] WARNING:   ANTI-PREDICTIVE base predictions (AUC 0.4040). Independence-check correlations below are reported on the UNFLIPPED vector.
+[2026-11-16 18:33:57] INFO: 
+[2026-11-16 18:33:57] INFO: ────────────────────────────────────────────────────────────────
+[2026-11-16 18:33:57] INFO: ANALYSIS 6: Size independence of model predictions
+[2026-11-16 18:33:57] INFO: ────────────────────────────────────────────────────────────────
+[2026-11-16 18:33:57] INFO:   Tests whether predicted probabilities correlate with network size
+[2026-11-16 18:33:57] INFO:   Pearson r = -0.024 (p = 0.8622)
+[2026-11-16 18:33:57] INFO:   Spearman rho = -0.128 (p = 0.3563)
+[2026-11-16 18:33:57] INFO:   R-squared (pred ~ size) = 0.0006
+[2026-11-16 18:33:57] INFO: 
+[2026-11-16 18:33:57] INFO: ────────────────────────────────────────────────────────────────
+[2026-11-16 18:33:57] INFO: ANALYSIS 7: Induction independence of model predictions
+[2026-11-16 18:33:57] INFO: ────────────────────────────────────────────────────────────────
+[2026-11-16 18:33:57] INFO:   Tests whether predicted probabilities differ by induction type
+[2026-11-16 18:33:57] INFO:   Kruskal-Wallis test: chi-sq = 3.77, p = 0.1515
+[2026-11-16 18:33:57] INFO:     Campath: mean = 0.394, median = 0.372, SD = 0.118 (n=34)
+[2026-11-16 18:33:57] INFO:     Simulect: mean = 0.429, median = 0.432, SD = 0.078 (n=18)
+[2026-11-16 18:33:57] INFO:     Solumedrol: mean = 0.426, median = 0.426, SD = 0.102 (n=2)
+[2026-11-16 18:33:57] INFO:   Partial correlation (controlling for outcome): rho = 0.267, p = 0.0507
+[2026-11-16 18:33:57] INFO: 
+[2026-11-16 18:33:57] INFO: ────────────────────────────────────────────────────────────────
+[2026-11-16 18:33:57] INFO: ANALYSIS 8: Stratified analysis by disease etiology
+[2026-11-16 18:33:57] INFO: ────────────────────────────────────────────────────────────────
+[2026-11-16 18:33:57] INFO:   Tests if network signal predicts outcomes within each etiology group
+[2026-11-16 18:33:57] INFO:   Immune-Reactive: n=16, events=6
+[2026-11-16 18:33:57] INFO:     Candidate pool (7): density, density_resid, modularity_resid, mean_degree_resid, degree_entropy_resid, global_clust_coef, giant_comp_frac  [selected per fold]
+[2026-11-16 18:33:57] INFO:     AUC: 0.267 (95% CI: 0.005 - 0.528)
+[2026-11-16 18:33:57] INFO:   Hypertension: n=13, events=8
+[2026-11-16 18:33:57] INFO:     Candidate pool (7): density, density_resid, modularity_resid, mean_degree_resid, degree_entropy_resid, global_clust_coef, giant_comp_frac  [selected per fold]
+[2026-11-16 18:33:57] INFO:     AUC: 0.150 (95% CI: 0.000 - 0.451)
+[2026-11-16 18:33:57] INFO:   Diabetes: n=12, events=3
+[2026-11-16 18:33:57] INFO:     Candidate pool (7): density, density_resid, modularity_resid, mean_degree_resid, degree_entropy_resid, global_clust_coef, giant_comp_frac  [selected per fold]
+[2026-11-16 18:33:57] INFO:     CV folds capped at k=3 by minority-class size (3)
+[2026-11-16 18:33:57] INFO:   Other_PKD: n=13, events=4
+[2026-11-16 18:33:57] INFO:     Candidate pool (7): density, density_resid, modularity_resid, mean_degree_resid, degree_entropy_resid, global_clust_coef, giant_comp_frac  [selected per fold]
+[2026-11-16 18:33:57] INFO:     CV folds capped at k=4 by minority-class size (4)
+[2026-11-16 18:33:57] INFO:     AUC: 0.694 (95% CI: 0.389 - 1.000)
+[2026-11-16 18:33:57] INFO: 
+[2026-11-16 18:33:57] INFO: ────────────────────────────────────────────────────────────────
+[2026-11-16 18:33:57] INFO: ANALYSIS 9: Leave-one-etiology-out validation
+[2026-11-16 18:33:57] INFO: ────────────────────────────────────────────────────────────────
+[2026-11-16 18:33:57] INFO:   Tests if model generalizes across different disease etiologies
+[2026-11-16 18:33:57] INFO:   Using features: degree_entropy_resid, mean_degree_resid, mean_local_clust_resid, density
+[2026-11-16 18:33:57] INFO:   Holding out Immune-Reactive: train=38, test=16
+[2026-11-16 18:33:57] INFO:     AUC: 0.483 (95% CI: 0.167 - 0.799)
+[2026-11-16 18:33:57] INFO:   Holding out Hypertension: train=41, test=13
+[2026-11-16 18:33:57] INFO:     AUC: 0.450 (95% CI: 0.082 - 0.818)
+[2026-11-16 18:33:57] INFO:   Holding out Diabetes: train=42, test=12
+[2026-11-16 18:33:57] INFO:     AUC: 0.500 (95% CI: 0.500 - 0.500)
+[2026-11-16 18:33:57] INFO:   Holding out Other_PKD: train=41, test=13
+[2026-11-16 18:33:57] INFO:     AUC: 0.500 (95% CI: 0.500 - 0.500)
+[2026-11-16 18:33:57] INFO:   Overall LOEO-CV AUC: 0.439 (95% CI: 0.273 - 0.606)
+[2026-11-16 18:33:57] INFO: 
+[2026-11-16 18:33:57] INFO: ────────────────────────────────────────────────────────────────
+[2026-11-16 18:33:57] INFO: ANALYSIS 10: Etiology independence of model predictions
+[2026-11-16 18:33:57] INFO: ────────────────────────────────────────────────────────────────
+[2026-11-16 18:33:57] INFO:   Tests whether predicted probabilities differ by disease etiology
+[2026-11-16 18:33:57] INFO:   Kruskal-Wallis test: chi-sq = 5.93, p = 0.1153
+[2026-11-16 18:33:57] INFO:     Diabetes: mean = 0.412, median = 0.398, SD = 0.094 (n=12)
+[2026-11-16 18:33:57] INFO:     Hypertension: mean = 0.361, median = 0.309, SD = 0.126 (n=13)
+[2026-11-16 18:33:57] INFO:     Immune-Reactive: mean = 0.446, median = 0.432, SD = 0.085 (n=16)
+[2026-11-16 18:33:57] INFO:     Other_PKD: mean = 0.400, median = 0.378, SD = 0.107 (n=13)
+[2026-11-16 18:33:57] INFO:   Partial correlation (controlling for outcome): rho = 0.053, p = 0.7043
+[2026-11-16 18:33:57] INFO: 
+[2026-11-16 18:33:57] INFO: ────────────────────────────────────────────────────────────────
+[2026-11-16 18:33:57] INFO: ANALYSIS 11: Comprehensive clinical confounder assessment
+[2026-11-16 18:33:57] INFO: ────────────────────────────────────────────────────────────────
+[2026-11-16 18:33:57] INFO:   Compares network-only vs clinical vs combined models (DeLong tests)
+[2026-11-16 18:33:57] INFO:   Network features selected: degree_entropy_resid, mean_kcore_resid, mean_degree_resid, mean_strength_resid
+[2026-11-16 18:33:57] INFO:   Running repeated stratified CV for: Network-only (4 features)
+[2026-11-16 18:33:58] INFO:     AUC: 0.514 (95% CI: 0.353 - 0.674)
+[2026-11-16 18:33:58] INFO:   Running repeated stratified CV for: Network + Induction (6 features)
+[2026-11-16 18:33:58] INFO:     AUC: 0.518 (95% CI: 0.351 - 0.685)
+[2026-11-16 18:33:58] INFO:   Running repeated stratified CV for: Network + Etiology (7 features)
+[2026-11-16 18:33:59] INFO:     AUC: 0.544 (95% CI: 0.382 - 0.706)
+[2026-11-16 18:33:59] INFO:   Running repeated stratified CV for: Network + Age (5 features)
+[2026-11-16 18:33:59] INFO:     AUC: 0.605 (95% CI: 0.438 - 0.772)
+[2026-11-16 18:33:59] INFO:   Running repeated stratified CV for: Network + All Clinical (10 features)
+[2026-11-16 18:34:00] INFO:     AUC: 0.530 (95% CI: 0.367 - 0.692)
+[2026-11-16 18:34:00] INFO:   Running repeated stratified CV for: Clinical-only (6 features)
+[2026-11-16 18:34:00] INFO:     AUC: 0.527 (95% CI: 0.353 - 0.700)
+[2026-11-16 18:34:00] INFO:     DeLong Network + Induction vs Network-only: z = -0.09, p = 0.9302
+[2026-11-16 18:34:00] INFO:     DeLong Network + Etiology vs Network-only: z = -0.33, p = 0.7396
+[2026-11-16 18:34:00] INFO:     DeLong Network + Age vs Network-only: z = -1.98, p = 0.0483
+[2026-11-16 18:34:00] INFO:     DeLong Network + All Clinical vs Network-only: z = -0.18, p = 0.8610
+[2026-11-16 18:34:00] INFO:     DeLong Clinical-only vs Network-only: z = -0.10, p = 0.9185
+[2026-11-16 18:34:00] INFO:   Clinical confounding comparison summary:
+[2026-11-16 18:34:00] INFO:     Network-only: AUC = 0.514 (0.353 - 0.674), 4 features, DeLong: reference
+[2026-11-16 18:34:00] INFO:     Network + Induction: AUC = 0.518 (0.351 - 0.685), 6 features, DeLong: p = 0.9302
+[2026-11-16 18:34:00] INFO:     Network + Etiology: AUC = 0.544 (0.382 - 0.706), 7 features, DeLong: p = 0.7396
+[2026-11-16 18:34:00] INFO:     Network + Age: AUC = 0.605 (0.438 - 0.772), 5 features, DeLong: p = 0.0483
+[2026-11-16 18:34:00] INFO:     Network + All Clinical: AUC = 0.530 (0.367 - 0.692), 10 features, DeLong: p = 0.8610
+[2026-11-16 18:34:00] INFO:     Clinical-only: AUC = 0.527 (0.353 - 0.700), 6 features, DeLong: p = 0.9185
+[2026-11-16 18:34:00] INFO: 
+[2026-11-16 18:34:00] INFO: ────────────────────────────────────────────────────────────────
+[2026-11-16 18:34:00] INFO: ANALYSIS 12: Age independence of model predictions
+[2026-11-16 18:34:00] INFO: ────────────────────────────────────────────────────────────────
+[2026-11-16 18:34:00] INFO:   Tests whether predicted probabilities correlate with patient age
+[2026-11-16 18:34:00] INFO:   Pearson r = -0.112 (p = 0.4188)
+[2026-11-16 18:34:00] INFO:   Spearman rho = -0.025 (p = 0.8553)
+[2026-11-16 18:34:00] INFO:   R-squared (pred ~ age) = 0.0126
+[2026-11-16 18:34:00] INFO:   Partial correlation (controlling for outcome): rho = -0.037, p = 0.7923
+[2026-11-16 18:34:00] INFO:   Partial correlation (controlling for outcome + induction): rho = -0.067, p = 0.6286
+[2026-11-16 18:34:00] INFO:   Saved robustness report: output/Summaries/PredictiveModels/Robustness/robustness_report.txt
+[2026-11-16 18:34:01] INFO:   Saved bootstrap AUC distribution plot
+[2026-11-16 18:34:01] INFO:   Saved feature stability plot
+`height` was translated to `width`.
+[2026-11-16 18:34:01] INFO:   Generated AUC comparison forest plot
+[2026-11-16 18:34:01] INFO:   Generated ROC comparison plot
+[2026-11-16 18:34:01] INFO:   Generated LOIO-CV ROC by group plot
+[2026-11-16 18:34:01] INFO:   Saved size independence scatter plot
+[2026-11-16 18:34:01] INFO:   Saved induction independence boxplot
+[2026-11-16 18:34:01] INFO:   Saved independence summary plot
+[2026-11-16 18:34:02] INFO:   Saved etiology independence boxplot
+[2026-11-16 18:34:02] INFO:   Saved age independence scatter plot
+`height` was translated to `width`.
+[2026-11-16 18:34:02] INFO:   Saved clinical confounding forest plot
+[2026-11-16 18:34:02] INFO: 
+[2026-11-16 18:34:02] INFO: ═══════════════════════════════════════════════════════════════════════════
+[2026-11-16 18:34:02] INFO: ROBUSTNESS ANALYSIS COMPLETE
+[2026-11-16 18:34:02] INFO: ═══════════════════════════════════════════════════════════════════════════
+[2026-11-16 18:34:02] INFO: 
+[2026-11-16 18:34:02] INFO: ================================================================
+[2026-11-16 18:34:02] INFO: PIPELINE COMPLETE
+[2026-11-16 18:34:02] INFO: Total time: 0.2 minutes
+[2026-11-16 18:34:02] INFO: ================================================================
+[2026-11-16 18:34:02] INFO: Results saved to: output/Summaries/complete_analysis_results.rds
+There were 50 or more warnings (use warnings() to see the first 50)
+
+>>> predictions step complete

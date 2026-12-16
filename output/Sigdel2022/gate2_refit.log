@@ -1,0 +1,44 @@
+================================================================
+TCR Network Analysis Pipeline
+================================================================
+Loading core utilities...
+Loading pipeline modules...
+  Sourcing: 01_import.R
+  Sourcing: 01b_import_sigdel.R
+  Sourcing: 02_networks.R
+  Sourcing: 03_quantify.R
+  Sourcing: 04_unify.R
+  Sourcing: 04b_unify_external.R
+  Sourcing: 05_statistics.R
+  Sourcing: 06_predictions.R
+  Sourcing: 06b_external_validation.R
+  Sourcing: 07_hla_analysis.R
+  Sourcing: 08_longitudinal.R
+  Sourcing: 09_visualizations.R
+All modules loaded.
+================================================================
+
+
+Pipeline ready. Available commands:
+  run_pipeline()           - Run the complete analysis pipeline
+  run_quick_analysis()     - Quick analysis (import -> stats -> viz)
+  list_steps()             - Show available pipeline steps
+
+Warning messages:
+1: package ‘ggplot2’ was built under R version 4.5.2 
+2: package ‘tidyr’ was built under R version 4.5.2 
+3: package ‘readr’ was built under R version 4.5.2 
+4: package ‘purrr’ was built under R version 4.5.2 
+5: package ‘dplyr’ was built under R version 4.5.2 
+6: package ‘lme4’ was built under R version 4.5.2 
+7: package ‘yaml’ was built under R version 4.5.2 
+8: package ‘future’ was built under R version 4.5.2 
+[2026-11-16 18:15:36] INFO: ══ SIGDEL VALIDATION: arm 2, de novo refit ══
+[2026-11-16 18:15:36] INFO:   Size floor n_nodes >= 7660: 189 -> 161 samples
+[2026-11-16 18:15:36] INFO:   Refit frame: n=161 (70 events), size floor 7660
+[2026-11-16 18:15:36] INFO:   Candidate features available in external cohort: 21
+[2026-11-16 18:15:40] INFO:   LOOCV  maxf=4   AUC(nat)=0.4672  auto=0.5328 (dir >)
+[2026-11-16 18:15:40] INFO:   5x5-fold maxf=4   AUC(nat)=0.5815  sd=0.0452
+[2026-11-16 18:15:52] INFO:   LOOCV  maxf=18  AUC(nat)=0.6254  auto=0.6254 (dir <)
+[2026-11-16 18:15:55] INFO:   5x5-fold maxf=18  AUC(nat)=0.6070  sd=0.0364
+[2026-11-16 18:15:55] INFO: DONE

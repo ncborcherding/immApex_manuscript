@@ -74,6 +74,30 @@ run_import <- function(cfg, force = FALSE) {
   log_message("[4/5] Saving processed data...")
   saveRDS(metadata_obj, metadata_file)
 
+  # Persist the authoritative sample table as a flat CSV with a real producer.
+  #
+  # output/Objects/integrated_metadata.csv is NOT this file and is NOT written
+  # anywhere in this repository -- nothing in R/ or scripts/ produces it. It was
+  # written on 2026-01-09 by a pipeline stage that no longer exists: it carries
+  # harmonised columns (timePoint, base, assay, cell_subset, hla_mismatch_num,
+  # pt_tp_tissue_id) that process_metadata() no longer emits. It is therefore
+  # frozen at 408 rows and predates the Phase 0 draw-classification fix.
+  #
+  # Six scripts read it (08, 08b, 10, 14, 21, 22). All of them select
+  # tissue == "PBMC" & grepl("PreTx", timePoint), which resolves to the same 54
+  # files and the same 54 sample_ids before and after Phase 0 -- verified, not
+  # assumed, because every file Phase 0 added is an at-Rejection / for_cause /
+  # off-schedule draw and none of the three corrected rows is a PBMC PreTx row.
+  # So the frozen file is not wrong for its existing readers, and it is left
+  # alone rather than hand-rebuilt, which would mean inventing a lost stage.
+  #
+  # NEW CODE MUST READ THIS FILE, not that one.
+  sm_file <- file.path(cfg$paths$processed_dir, "sanders_sample_metadata_current.csv")
+  readr::write_csv(metadata_obj$meta, sm_file)
+  log_message(sprintf("  wrote %s (%d rows, %d with a draw token)",
+                      sm_file, nrow(metadata_obj$meta),
+                      sum(!is.na(metadata_obj$meta$draw))))
+
   # Save index for lazy loading
   rep_index <- create_repertoire_index(names(repertoire_list), processed_dir)
   saveRDS(rep_index, repertoire_index_file)
@@ -170,10 +194,20 @@ process_metadata <- function(cfg, all_files) {
   main_meta <- meta %>%
     filter(!grepl("DRTC|drtc", file_name, ignore.case = TRUE))
 
-  # Apply timepoint filter
+  # Apply timepoint filter.
+  #
+  # Event-triggered and off-schedule draws deliberately carry timepoint = NA
+  # (see parse_filename_metadata()), so a bare `timepoint %in% time_keep` would
+  # silently drop every one of them -- which is the behaviour that hid 25 of
+  # Sanders' 27 event draws for the life of the project. They are kept here and
+  # barred at the point of use instead, so they are visible and countable.
   if (!is.null(cfg$filters$time_keep)) {
+    keep_nonscheduled <- rep(FALSE, nrow(main_meta))
+    if (all(c("is_event_draw", "is_off_schedule") %in% names(main_meta))) {
+      keep_nonscheduled <- main_meta$is_event_draw | main_meta$is_off_schedule
+    }
     main_meta <- main_meta %>%
-      filter(timepoint %in% cfg$filters$time_keep)
+      filter(timepoint %in% cfg$filters$time_keep | keep_nonscheduled)
   }
 
   list(
@@ -225,16 +259,18 @@ parse_filename_metadata <- function(cfg,file_paths) {
       ),
       # Rename status to status_3mo for consistency with downstream pipeline
       status_3mo = status
-    ) %>%
-    dplyr::select(file_name, sample_id, tissue, induction, time_numeric, timepoint, status_3mo)
+    )
 
   # The sample overview lists every sequenced specimen, including the ones
   # discover_repertoire_files() filtered out via cfg$filters$exclude_patterns
-  # (Urine, for_cause, at-Rejection). Restrict the metadata to the files that
-  # actually survived discovery, so sample counts taken off `meta` match the
-  # samples that are really analyzed. These rows were previously dropped further
-  # downstream by joins against the built networks, so this does not change any
-  # result; it just stops `meta` from over-reporting.
+  # (Urine). Restrict the metadata to the files that actually survived discovery,
+  # so sample counts taken off `meta` match the samples that are really analyzed.
+  #
+  # This restriction MUST come before the draw classification below. The overview
+  # lists urine specimens that are never read, including two 29R urine draws that
+  # share a (sample_id, timepoint, tissue) slot, so classifying first would make
+  # the assert fire on rows the pipeline does not analyze, and would leave gaps in
+  # the per-patient draw index once the urine rows were dropped.
   kept <- basename(file_paths)
   n_before <- nrow(tags)
   tags <- tags %>% dplyr::filter(file_name %in% kept)
@@ -242,6 +278,86 @@ parse_filename_metadata <- function(cfg,file_paths) {
     log_message(sprintf("  Metadata restricted to discovered files: %d -> %d rows",
                         n_before, nrow(tags)))
   }
+
+  # --------------------------------------------------------------------------
+  # Draw classification. Added 2026-11-22.
+  #
+  # Three Sanders networks silently merged two draws each because the only
+  # thing standing between an off-schedule draw and a scheduled slot was
+  # cfg$filters$exclude_patterns, which spelled it "for_cause" and so missed
+  # "for-cause". The nearest-neighbour binning above then put a 0.5-month
+  # for-cause biopsy at timepoint 0, a 5.2-month for-cause draw at 6, and a
+  # 4.8-month draw at 6, and build_single_network() bind_rows()'d each into the
+  # graph already occupying that slot.
+  #
+  # The fix is a rule, not three patches: a draw that is event-triggered, or
+  # whose visit tag sits further than the schedule window from its nominal
+  # visit, does NOT occupy a scheduled slot. It keeps time_numeric, loses
+  # timepoint, and gets its own network keyed by `draw`.
+  # --------------------------------------------------------------------------
+  WINDOW <- cfg$filters$schedule_window_months %||% 0.5
+
+  tags <- tags %>%
+    mutate(
+      # hyphen, underscore and space variants, which is what the old pattern missed
+      is_event_draw = grepl("for[-_ ]?cause|at[-_ ]?rejection", file_name, ignore.case = TRUE),
+      is_off_schedule = !is_event_draw &
+        !is.na(time_numeric) & !is.na(timepoint) &
+        abs(time_numeric - timepoint) > WINDOW,
+      # neither kind occupies a scheduled slot
+      timepoint = if_else(is_event_draw | is_off_schedule, NA_real_, timepoint)
+    )
+
+  # Per-(patient, tissue) draw token for the non-scheduled draws, ordered by
+  # draw time so the index is stable across runs. R62 has 3 PBMC and 3 Kidney
+  # event draws and 20R has 2 PBMC, so a single token per patient is not enough.
+  # cumsum over the flag, not row_number() over the group: the group also holds
+  # that patient's scheduled draws, so row_number() would number a lone
+  # off-schedule draw "os02" and leave a non-existent "os01" to be hunted for.
+  tags <- tags %>%
+    group_by(sample_id, tissue) %>%
+    arrange(time_numeric, file_name, .by_group = TRUE) %>%
+    mutate(
+      draw = dplyr::case_when(
+        is_event_draw   ~ sprintf("ev%02d", cumsum(is_event_draw)),
+        is_off_schedule ~ sprintf("os%02d", cumsum(is_off_schedule)),
+        TRUE            ~ NA_character_
+      )
+    ) %>%
+    ungroup()
+
+  n_ev <- sum(tags$is_event_draw)
+  n_os <- sum(tags$is_off_schedule)
+  if (n_ev + n_os > 0) {
+    log_message(sprintf("  Draw classification: %d event-triggered, %d off-schedule (window %.2f mo)",
+                        n_ev, n_os, WINDOW))
+  }
+
+  # THE assert. It would have caught all three merged graphs at import rather
+  # than two years downstream. A scheduled slot holds exactly one draw.
+  #
+  # DRTC rows are exempt and must be: a patient contributes a CD4 and a CD8 sort
+  # at the same (sample_id, timepoint, tissue), and process_metadata() splits
+  # them out by the same `file_name` test used here. Keying the exemption on
+  # file_name rather than tissue keeps the two in step.
+  sched <- tags %>%
+    dplyr::filter(!is.na(timepoint),
+                  !grepl("DRTC|drtc", file_name, ignore.case = TRUE))
+  dup_key <- sched %>% dplyr::select(sample_id, timepoint, tissue)
+  if (any(duplicated(dup_key))) {
+    offenders <- sched %>%
+      group_by(sample_id, timepoint, tissue) %>% dplyr::filter(n() > 1) %>%
+      ungroup() %>% dplyr::select(sample_id, timepoint, tissue, file_name, time_numeric)
+    print(as.data.frame(offenders))
+    stop(sprintf(paste0("parse_filename_metadata(): %d scheduled (sample_id, timepoint, tissue) ",
+                        "slots hold more than one draw. A merged network is a silent wrong answer, ",
+                        "so this is a hard stop. Offenders printed above."),
+                 sum(duplicated(dup_key))), call. = FALSE)
+  }
+
+  tags <- tags %>%
+    dplyr::select(file_name, sample_id, tissue, induction, time_numeric, timepoint,
+                  status_3mo, is_event_draw, is_off_schedule, draw)
 
   return(tags)
 }

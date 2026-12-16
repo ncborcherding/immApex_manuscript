@@ -1,0 +1,9 @@
+Warning messages:
+1: package ‘dplyr’ was built under R version 4.5.2 
+2: package ‘readr’ was built under R version 4.5.2 
+
+fam        p  top feature (in-sample) in-sample    in-fold
+T         21  mean_edge_weight          0.7226     0.7136
+V         55  TCRBV11-02                0.9879     0.9865
+J         13  TCRBJ01-03                0.7463     0.7108
+K3      7995  SNY                       0.7436     0.5979

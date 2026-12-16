@@ -1,0 +1,17 @@
+Warning messages:
+1: package ‘dplyr’ was built under R version 4.5.2 
+2: package ‘readr’ was built under R version 4.5.2 
+3: package ‘yaml’ was built under R version 4.5.2 
+units: Sanders 54, Sigdel working 151 (holdout excluded)
+
+=== family D: diversity and clonality ===
+  205 rows x 0 features
+  [D/cohort] n=205 (151/54), p=0 | point estimate ...
+     AUC NaN [NA, NA] | permutation null (200 x 5 reps) ...
+     per-feature screen ...
+     single-feature, selected in-fold ...
+Error in if (g$calibration_ok) "OK" else "*** MISMATCH ***" : 
+  missing value where TRUE/FALSE needed
+Calls: message -> sprintf
+In addition: There were 50 or more warnings (use warnings() to see the first 50)
+Execution halted

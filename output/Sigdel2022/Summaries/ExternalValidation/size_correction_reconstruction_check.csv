@@ -1,0 +1,5 @@
+"metric","n","mean_abs_diff","max_abs_diff","passed","note"
+"degree_entropy",297,7.55534804192384e-14,2.77999845366139e-13,TRUE,""
+"mean_degree",297,9.48793875489905e-11,3.49018591805361e-10,TRUE,""
+"mean_kcore",297,4.78527210374661e-11,1.75930381374201e-10,TRUE,""
+"mean_strength",297,7.02308817162651e-11,2.58296495303512e-10,TRUE,""

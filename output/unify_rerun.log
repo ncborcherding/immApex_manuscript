@@ -1,0 +1,102 @@
+Warning messages:
+1: package ‘dplyr’ was built under R version 4.5.2 
+2: package ‘tidyr’ was built under R version 4.5.2 
+3: package ‘purrr’ was built under R version 4.5.2 
+4: package ‘readr’ was built under R version 4.5.2 
+5: package ‘yaml’ was built under R version 4.5.2 
+[2026-11-19 04:36:54] INFO: STEP 01: DATA IMPORT AND PREPROCESSING
+[2026-11-19 04:36:54] INFO: ═══════════════════════════════════════════════════════
+[2026-11-19 04:36:54] INFO: Loading existing processed data...
+[2026-11-19 04:37:12] INFO: Loaded 408 repertoires from cache
+[2026-11-19 04:37:12] INFO: STEP 04: UNIFY DATA AND ANALYZE OVERLAP
+[2026-11-19 04:37:12] INFO: ═══════════════════════════════════════════════════════
+[2026-11-19 04:37:12] INFO: [1/4] Building unified analysis dataframe...
+[2026-11-19 04:37:24] INFO:   Collected metrics from 297 networks
+[2026-11-19 04:37:24] INFO:   Merging HLA data...
+[2026-11-19 04:37:24] INFO:     HLA data merged: 142/297 observations have HLA mismatch data
+[2026-11-19 04:37:24] INFO:     HLA mismatch categories: 14, 7, 48, 73
+[2026-11-19 04:37:24] INFO:   Loading SupplementalTable2 clinical data...
+[2026-11-19 04:37:24] INFO:     ID mapping: 54/54 patients matched to unified dataframe
+[2026-11-19 04:37:24] INFO:     Loaded 54 patients with clinical data
+[2026-11-19 04:37:24] INFO:     Etiology categories: Immune-Reactive=16, Hypertension=13, Diabetes=12, PKD=6, Other=7
+[2026-11-19 04:37:24] INFO:   Merging SupplementalTable2 clinical data...
+[2026-11-19 04:37:24] INFO:     Clinical data merged: 297/297 observations matched
+[2026-11-19 04:37:24] INFO:   Adding size-normalized metrics...
+[2026-11-19 04:37:24] INFO:     Residualization method: auto
+[2026-11-19 04:37:26] INFO:     Residualized metrics: 28 columns
+[2026-11-19 04:37:26] INFO:     Size categories: small (<500), medium (500-2k), large (2k-10k), very_large (>10k)
+[2026-11-19 04:37:26] INFO:   Generating size normalization diagnostics...
+[2026-11-19 04:37:26] INFO: Generating residualization diagnostics...
+`geom_smooth()` using formula = 'y ~ x'
+`geom_smooth()` using formula = 'y ~ x'
+[2026-11-19 04:37:29] INFO:   Diagnostic generation complete
+[2026-11-19 04:37:29] INFO:     Residualization effectiveness summary:
+[2026-11-19 04:37:29] INFO:       17/28 metrics effectively normalized
+[2026-11-19 04:37:29] INFO:   Generating comprehensive residual metrics visualization...
+[2026-11-19 04:37:29] INFO: Generating comprehensive residual metrics visualization...
+[2026-11-19 04:37:29] INFO:   Found 28 metrics with residualized versions
+`geom_smooth()` using formula = 'y ~ x'
+`geom_smooth()` using formula = 'y ~ x'
+`geom_smooth()` using formula = 'y ~ x'
+`geom_smooth()` using formula = 'y ~ x'
+[2026-11-19 04:37:34] INFO:   Residual visualization complete
+[2026-11-19 04:37:34] INFO:   Generated 6 figures in: output/Summaries/SizeNormalization
+[2026-11-19 04:37:34] INFO:     Generated 6 visualization figures
+[2026-11-19 04:37:34] INFO:   Computing null model Z-scores (with caching)...
+[2026-11-19 04:37:34] INFO:   Computing patient-level viral status...
+[2026-11-19 04:37:34] INFO:     Patient viral status: 54/54 EBV+, 54/54 CMV+
+[2026-11-19 04:37:34] INFO:     Mean viral burden score: 0.0004
+[2026-11-19 04:37:34] INFO:     Added 9 patient-level viral columns
+[2026-11-19 04:37:34] INFO:   Unified dataframe: 297 observations, 121 variables
+[2026-11-19 04:37:34] INFO: [2/4] Generating patient attrition table...
+[2026-11-19 04:37:34] INFO:   Generating patient attrition table...
+[2026-11-19 04:37:34] INFO:     Saved attrition table to output/Summaries/patient_attrition_table.csv
+[2026-11-19 04:37:34] INFO:     Total patients: 54
+[2026-11-19 04:37:34] INFO: [3/4] Analyzing PBMC-Kidney clone overlap...
+[2026-11-19 04:37:34] INFO:   Analyzing 190 patient-timepoint combinations
+[2026-11-19 04:57:15] INFO:   Generating overlap visualizations...
+[2026-11-19 04:57:27] INFO:     Generated 8 overlap visualizations
+[2026-11-19 04:57:27] INFO:   Analyzing DRTC-specific tissue overlap...
+[2026-11-19 04:57:27] INFO:   Analyzing DRTC tissue overlap for 190 patient-timepoint combinations
+[2026-11-19 05:18:00] INFO:     Generated 4 DRTC overlap visualizations
+[2026-11-19 05:18:00] INFO:   Overlap analysis: 107 comparisons
+[2026-11-19 05:18:00] INFO: [4/4] Generating sample summary and flow diagrams...
+[2026-11-19 05:18:00] INFO:     Tissue summary: Kidney=114, PBMC=183
+[2026-11-19 05:18:00] INFO:     Generated Sankey diagram with counts and induction
+[2026-11-19 05:18:00] INFO:     Patient tracking: 54 patients, 47 complete records
+[2026-11-19 05:18:01] INFO:   Generating sequence-level summary visualizations...
+[2026-11-19 05:18:01] INFO:     Generated: size_by_outcome.pdf
+[2026-11-19 05:18:01] INFO:     Generated: size_by_tissue.pdf
+`geom_smooth()` using formula = 'y ~ x'
+[2026-11-19 05:18:01] INFO:     Generated: size_density_relationship.pdf
+[2026-11-19 05:18:01] INFO:     Generated: size_by_tissue_outcome.pdf
+[2026-11-19 05:18:01] INFO:     Generated: modularity_by_outcome.pdf
+[2026-11-19 05:18:01] INFO:     Generated: mean_degree_by_outcome.pdf
+[2026-11-19 05:18:01] INFO:     Generated: degree_entropy_by_outcome.pdf
+boundary (singular) fit: see help('isSingular')
+[2026-11-19 05:18:02] INFO:     Generated: giant_comp_frac_by_outcome.pdf
+[2026-11-19 05:18:02] WARNING: Metric by tissue plot failed for modularity: object 'test_result' not found
+[2026-11-19 05:18:02] WARNING: Metric by tissue plot failed for mean_degree: object 'test_result' not found
+[2026-11-19 05:18:02] WARNING: Metric by tissue plot failed for degree_entropy: object 'test_result' not found
+boundary (singular) fit: see help('isSingular')
+[2026-11-19 05:18:02] WARNING: Metric by tissue plot failed for giant_comp_frac: object 'test_result' not found
+boundary (singular) fit: see help('isSingular')
+[2026-11-19 05:18:02] INFO:     Generated: trajectory_n_nodes.pdf
+boundary (singular) fit: see help('isSingular')
+boundary (singular) fit: see help('isSingular')
+boundary (singular) fit: see help('isSingular')
+[2026-11-19 05:18:02] INFO:     Generated: trajectory_modularity.pdf
+[2026-11-19 05:18:02] INFO:     Generated: spaghetti_pbmc.pdf
+[2026-11-19 05:18:02] INFO:     Generated: spaghetti_kidney.pdf
+`geom_smooth()` using formula = 'y ~ x'
+[2026-11-19 05:18:02] INFO:     Generated: tissue_correlation.pdf
+[2026-11-19 05:18:03] INFO:     Generated: tissue_ratio_temporal.pdf
+[2026-11-19 05:18:03] INFO:     Generated: cohort_outcome_distribution.pdf
+[2026-11-19 05:18:03] INFO:     Generated: cohort_completeness.pdf
+[2026-11-19 05:18:03] INFO:     Generated: cohort_induction.pdf
+[2026-11-19 05:18:03] INFO:     Generated: cohort_hla_mismatch.pdf
+[2026-11-19 05:18:03] INFO:     Generated: sample_distribution_heatmap.pdf
+[2026-11-19 05:18:03] INFO:     Generated 19 sequence-level visualizations
+There were 25 warnings (use warnings() to see them)
+
+run_unify finished

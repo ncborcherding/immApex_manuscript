@@ -1,0 +1,8 @@
+"feature","n_folds","pct"
+"n_communities_resid",161,100
+"modularity_resid",160,99.4
+"n_components_resid",129,80.1
+"mean_local_clust_resid",101,62.7
+"giant_comp_frac_resid",60,37.3
+"mean_local_clust_weighted_resid",27,16.8
+"global_clust_coef_resid",6,3.7

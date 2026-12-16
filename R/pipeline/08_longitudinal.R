@@ -872,6 +872,267 @@ run_descriptive_delta_analysis <- function(delta_data, unified_df, cfg, viz_dir,
 # DELTA ENSEMBLE MODEL (PBMC ONLY)
 # ==============================================================================
 
+# ------------------------------------------------------------------------------
+# CROSS-VALIDATION HELPERS FOR THE DELTA SUB-MODEL
+# ------------------------------------------------------------------------------
+# WHY these exist: the delta ensemble used single-patient hold-out (LOPO), which
+# leaks the training base rate. In leave-one-out the training class balance is
+# pi_(i) = (S - y_i) / (n - 1), an affine function of the held-out label, so a
+# predictor built from nothing but that base rate anti-ranks the held-out label.
+# Measured here: permuted labels through LOOCV return AUC 0.705, while repeated
+# stratified 5x5-fold returns 0.48 to 0.50. n = 47 for this module, so the 1/(n-1)
+# shift is larger than in the n = 54 primary model, not smaller.
+#
+# Everything that touches a label lives inside these helpers so that the label
+# permutation in Section 7 can re-run the entire procedure, selection and weight
+# search included.
+
+#' Rank delta features on training rows only
+#'
+#' WHY Wilcoxon p alone: the old composite score was -log10(p) * |log(OR)|, which
+#' rewards quasi-separation. It picked features with odds ratios of 10150 and
+#' 18047. The OR term adds no information beyond the p-value at this sample size
+#' and inflates separated features, so it is gone.
+#' @noRd
+.delta_rank_features <- function(y_tr, X_tr, max_features) {
+  if (max_features < 1 || is.null(X_tr) || ncol(X_tr) == 0) return(character(0))
+  p_vals <- vapply(seq_len(ncol(X_tr)), function(j) {
+    v <- X_tr[, j]
+    ok <- !is.na(v)
+    if (sum(ok) < 6 || length(unique(v[ok])) < 3) return(NA_real_)
+    a <- v[ok & y_tr == 1]
+    b <- v[ok & y_tr == 0]
+    if (length(a) < 2 || length(b) < 2) return(NA_real_)
+    tryCatch(suppressWarnings(stats::wilcox.test(a, b)$p.value),
+             error = function(e) NA_real_)
+  }, numeric(1))
+  names(p_vals) <- colnames(X_tr)
+  p_vals <- p_vals[!is.na(p_vals)]
+  if (length(p_vals) == 0) return(character(0))
+  names(sort(p_vals))[seq_len(min(max_features, length(p_vals)))]
+}
+
+#' Fit the delta logistic model on training rows and predict test rows
+#'
+#' Imputation medians come from the training rows only. Fitting on test-row
+#' information was part of the same leak family as the base-rate defect.
+#' @noRd
+.delta_fit_predict <- function(y_tr, X_tr, X_te, feats, seed) {
+  empty <- list(pred = rep(NA_real_, nrow(X_te)), coefs = NULL, features = character(0))
+  if (length(feats) == 0) return(empty)
+
+  med <- vapply(feats, function(f) stats::median(X_tr[, f], na.rm = TRUE), numeric(1))
+  keep <- feats[is.finite(med)]
+  if (length(keep) == 0) return(empty)
+  med <- med[keep]
+
+  impute <- function(M) {
+    for (f in keep) {
+      na_idx <- is.na(M[, f])
+      if (any(na_idx)) M[na_idx, f] <- med[[f]]
+    }
+    M
+  }
+  Xtr <- impute(X_tr[, keep, drop = FALSE])
+  Xte <- impute(X_te[, keep, drop = FALSE])
+
+  # Drop training columns with no variance. glm would return NA coefficients.
+  varying <- keep[vapply(keep, function(f) stats::sd(Xtr[, f]) > 0, logical(1))]
+  if (length(varying) == 0) return(empty)
+  Xtr <- Xtr[, varying, drop = FALSE]
+  Xte <- Xte[, varying, drop = FALSE]
+
+  train_df <- data.frame(y = y_tr, as.data.frame(Xtr))
+  test_df <- as.data.frame(Xte)
+  names(test_df) <- names(train_df)[-1]
+
+  set.seed(seed)
+  fit <- tryCatch(suppressWarnings(stats::glm(y ~ ., data = train_df, family = binomial)),
+                  error = function(e) NULL)
+  if (is.null(fit) || !isTRUE(fit$converged)) return(empty)
+
+  fold_coefs <- stats::coef(fit)[-1]
+  if (!any(is.finite(fold_coefs)) || !any(abs(fold_coefs[is.finite(fold_coefs)]) > 1e-6)) {
+    # Tripwire only. See the note on calc_lopo_auc: this guard passes almost
+    # every leaking fold, since median max|coef| is around 1.98. The fix is the
+    # fold scheme, not this check.
+    return(empty)
+  }
+
+  pred <- tryCatch(as.numeric(stats::predict(fit, newdata = test_df, type = "response")),
+                   error = function(e) rep(NA_real_, nrow(Xte)))
+  names(fold_coefs) <- varying
+  list(pred = pred, coefs = fold_coefs, features = varying)
+}
+
+#' AUC with the ROC direction pinned
+#'
+#' WHY pinned: pROC's direction = "auto" picks whichever orientation gives the
+#' larger AUC, which turns an anti-predictive model into an apparently good one.
+#' Every AUC in this module uses direction = "<".
+#' @noRd
+.pin_auc <- function(y, p) {
+  ok <- !is.na(p) & !is.na(y)
+  if (sum(ok) < 8 || length(unique(y[ok])) < 2) return(NA_real_)
+  if (stats::sd(p[ok]) == 0) return(NA_real_)
+  tryCatch(as.numeric(pROC::auc(pROC::roc(y[ok], p[ok], quiet = TRUE, direction = "<"))),
+           error = function(e) NA_real_)
+}
+
+#' Pick the ensemble weight using training rows only
+#'
+#' WHY nested: the published w = 0.9 was read off a grid fitted to the same
+#' out-of-fold predictions it was scored on. The grid is sharply peaked, w = 0.8
+#' gives 0.812, w = 0.9 gives 0.837, w = 1.0 gives 0.810, so the whole reported
+#' +0.027 was the gap between the grid maximum and its own w = 1.0 endpoint.
+#' Here the grid is searched on an inner CV of the training rows and the winner
+#' is applied to held-out rows it never saw.
+#' @noRd
+.select_ensemble_weight <- function(y_tr, X_tr, tcr_tr, k, seed, max_features,
+                                    weight_grid, prior_weight = 0.5) {
+  if (length(unique(y_tr)) < 2) return(prior_weight)
+  inner <- tryCatch(
+    make_cv_folds(y_tr, scheme = "repeated_stratified_kfold", k = k, reps = 1L, seed = seed),
+    error = function(e) NULL)
+  if (is.null(inner)) return(prior_weight)
+
+  a <- inner$assignments[[1]]
+  inner_delta <- rep(NA_real_, length(y_tr))
+  for (kk in sort(unique(a))) {
+    te <- which(a == kk)
+    tr <- which(a != kk)
+    if (length(unique(y_tr[tr])) < 2) next
+    n_ev <- min(sum(y_tr[tr] == 1), sum(y_tr[tr] == 0))
+    m <- max(1L, min(max_features, floor(n_ev / 5)))
+    f <- .delta_rank_features(y_tr[tr], X_tr[tr, , drop = FALSE], m)
+    inner_delta[te] <- .delta_fit_predict(y_tr[tr], X_tr[tr, , drop = FALSE],
+                                          X_tr[te, , drop = FALSE], f,
+                                          seed + kk)$pred
+  }
+  if (all(is.na(inner_delta))) return(1.0)
+
+  best_w <- prior_weight
+  best_auc <- -Inf
+  for (w in weight_grid) {
+    p <- ifelse(is.na(inner_delta), tcr_tr, w * tcr_tr + (1 - w) * inner_delta)
+    a_w <- .pin_auc(y_tr, p)
+    if (!is.na(a_w) && a_w > best_auc) {
+      best_auc <- a_w
+      best_w <- w
+    }
+  }
+  best_w
+}
+
+#' Run the whole delta ensemble procedure once for one label vector
+#'
+#' Called with the real labels for the reported result and with each permuted
+#' label vector for the null. Folds, feature ranking, imputation, model fit and
+#' weight search all happen inside, so the null prices the full procedure.
+#'
+#' @return list of per-repeat AUC vectors, pooled predictions and chosen weights.
+#' @noRd
+.run_delta_ensemble_once <- function(y, X_all, tcr_preds, cv_spec, seed,
+                                     max_features = 2L,
+                                     weight_grid = seq(0, 1, by = 0.1),
+                                     prior_weight = 0.5,
+                                     inner_k = 5L,
+                                     reps = NULL,
+                                     collect = FALSE) {
+  n <- length(y)
+  reps_use <- reps %||% cv_spec$reps
+  folds <- make_cv_folds(y, scheme = cv_spec$scheme, k = cv_spec$k,
+                         reps = reps_use, seed = seed)
+  n_rep <- folds$reps
+
+  delta_mat <- matrix(NA_real_, nrow = n, ncol = n_rep)
+  ens_mat <- matrix(NA_real_, nrow = n, ncol = n_rep)
+  ens_prior_mat <- matrix(NA_real_, nrow = n, ncol = n_rep)
+  weights_rep <- rep(NA_real_, n_rep)
+  fold_coefs <- list()
+  selected_counts <- character(0)
+  n_folds_fit <- 0L
+
+  for (r in seq_len(n_rep)) {
+    assign_r <- folds$assignments[[r]]
+    w_this_rep <- numeric(0)
+
+    for (kk in sort(unique(assign_r))) {
+      test_idx <- which(assign_r == kk)
+      train_idx <- which(assign_r != kk)
+      if (length(unique(y[train_idx])) < 2) next
+
+      # S2: rank features on TRAINING rows only.
+      n_ev_tr <- min(sum(y[train_idx] == 1), sum(y[train_idx] == 0))
+      m <- max(1L, min(max_features, floor(n_ev_tr / 5)))
+      feats <- .delta_rank_features(y[train_idx], X_all[train_idx, , drop = FALSE], m)
+
+      fp <- .delta_fit_predict(y[train_idx], X_all[train_idx, , drop = FALSE],
+                               X_all[test_idx, , drop = FALSE], feats,
+                               seed + 1000L * r + kk)
+      delta_mat[test_idx, r] <- fp$pred
+      if (!is.null(fp$coefs)) {
+        n_folds_fit <- n_folds_fit + 1L
+        if (collect) {
+          fold_coefs[[length(fold_coefs) + 1]] <- fp$coefs
+          selected_counts <- c(selected_counts, fp$features)
+        }
+      }
+
+      # S4: weight chosen inside the training rows, then applied out of fold.
+      w_hat <- .select_ensemble_weight(y[train_idx], X_all[train_idx, , drop = FALSE],
+                                       tcr_preds[train_idx], inner_k,
+                                       seed + 500000L + 1000L * r + kk,
+                                       max_features, weight_grid, prior_weight)
+      w_this_rep <- c(w_this_rep, w_hat)
+
+      d_te <- delta_mat[test_idx, r]
+      t_te <- tcr_preds[test_idx]
+      ens_mat[test_idx, r] <- ifelse(is.na(d_te), t_te, w_hat * t_te + (1 - w_hat) * d_te)
+      ens_prior_mat[test_idx, r] <- ifelse(is.na(d_te), t_te,
+                                           prior_weight * t_te + (1 - prior_weight) * d_te)
+    }
+    weights_rep[r] <- if (length(w_this_rep) > 0) mean(w_this_rep) else NA_real_
+  }
+
+  pool <- function(M) {
+    v <- rowMeans(M, na.rm = TRUE)
+    v[is.nan(v)] <- NA_real_
+    v
+  }
+
+  per_rep <- function(M) vapply(seq_len(n_rep), function(r) .pin_auc(y, M[, r]), numeric(1))
+  # TCR is static, so score it on the rows that carry an ensemble prediction in
+  # that repeat. That keeps the improvement paired within a repeat.
+  tcr_rep <- vapply(seq_len(n_rep), function(r) {
+    ok <- !is.na(ens_mat[, r])
+    p <- tcr_preds; p[!ok] <- NA_real_
+    .pin_auc(y, p)
+  }, numeric(1))
+
+  ens_rep <- per_rep(ens_mat)
+  prior_rep <- per_rep(ens_prior_mat)
+
+  list(
+    n_rep = n_rep,
+    k = folds$k,
+    delta_preds = pool(delta_mat),
+    ensemble_preds = pool(ens_mat),
+    ensemble_prior_preds = pool(ens_prior_mat),
+    tcr_auc_rep = tcr_rep,
+    delta_auc_rep = per_rep(delta_mat),
+    ensemble_auc_rep = ens_rep,
+    ensemble_prior_auc_rep = prior_rep,
+    improvement_rep = ens_rep - tcr_rep,
+    improvement_prior_rep = prior_rep - tcr_rep,
+    weights_rep = weights_rep,
+    mean_weight = if (all(is.na(weights_rep))) NA_real_ else mean(weights_rep, na.rm = TRUE),
+    fold_coefs = fold_coefs,
+    selected_counts = selected_counts,
+    n_folds_fit = n_folds_fit
+  )
+}
+
 #' Evaluate TCR + Delta ensemble model vs TCR-only
 #'
 #' Uses a weighted average ensemble approach to evaluate whether longitudinal
@@ -880,12 +1141,18 @@ run_descriptive_delta_analysis <- function(delta_data, unified_df, cfg, viz_dir,
 #' from Step 7.
 #'
 #' Architecture:
-#'   - TCR sub-model: STATIC — reuses Step 6's per-patient LOPO predictions
+#'   - TCR sub-model: STATIC. Reuses Step 6's per-patient out-of-fold predictions
 #'     (no retraining). This ensures the baseline is identical to Step 6.
-#'   - Delta sub-model: Logistic regression LOPO-CV on top pre-selected delta
-#'     feature(s), trained fresh on the paired cohort.
-#'   - Combination: weighted average of predicted probabilities
-#'   Weight w optimized via grid search on OOF predictions.
+#'   - Delta sub-model: logistic regression under repeated stratified k-fold CV.
+#'     Feature ranking and imputation happen inside each training fold.
+#'   - Combination: weighted average of predicted probabilities. The weight is
+#'     chosen by an inner CV on training rows only, and an a priori w = 0.5
+#'     ensemble is reported alongside it.
+#'
+#' Three defects were removed here. Single-patient hold-out leaked the training
+#' base rate. Feature ranking and the weight grid both saw the held-out labels.
+#' The permutation test shuffled a frozen prediction vector instead of the labels,
+#' so it never priced the selection it was meant to test.
 #'
 #' @param cfg Configuration list
 #' @param unified_df Unified network metrics dataframe
@@ -1110,22 +1377,23 @@ evaluate_tcr_delta_ensemble <- function(cfg, unified_df, delta_data,
                       n_sig, length(available_delta_features)))
 
   # ===========================================================================
-  # 5. PRE-SELECT TOP DELTA FEATURES BY UNIVARIATE RANKING
+  # 5. FULL-COHORT REFERENCE RANKING (REPORTING ONLY)
   # ===========================================================================
+  # S2: this ranking no longer feeds the model. It saw every label, so using it
+  # to pick model features contaminated every fold. The modeling selection now
+  # runs inside each training fold in .run_delta_ensemble_once. What is left here
+  # is a descriptive table of which delta features look associated overall.
   all_delta_features <- available_delta_features
 
   if (length(univariate_results) > 0) {
-    # Combined ranking: lowest p-value + strongest OR (furthest from 1.0)
-    # Use -log10(p) * |log(OR)| as composite score (higher = better)
-    delta_scores <- sapply(univariate_results, function(x) {
+    # Rank by Wilcoxon p alone. The old score was -log10(p) * |log(OR)|, which
+    # rewards quasi-separation and picked features with odds ratios of 10150
+    # and 18047.
+    delta_pvals <- sapply(univariate_results, function(x) {
       p <- x$wilcox_p
-      or_val <- x$odds_ratio
-      if (is.na(p) || is.na(or_val) || or_val == 0) return(0)
-      neg_log_p <- -log10(p)
-      abs_log_or <- abs(log(or_val))
-      neg_log_p * abs_log_or
+      if (is.na(p)) 1 else p
     })
-    delta_ranked <- names(sort(delta_scores, decreasing = TRUE))
+    delta_ranked <- names(sort(delta_pvals, decreasing = FALSE))
 
     # EPV constraint: delta model is standalone (TCR is static), so
     # EPV budget applies only to delta features. Cap at 2 to keep simple.
@@ -1138,9 +1406,10 @@ evaluate_tcr_delta_ensemble <- function(cfg, unified_df, delta_data,
   }
   selected_delta_features <- stringr::str_remove(selected_delta_features, ".vals")
 
-  log_message(sprintf("      Pre-selected top %d delta feature(s) by univariate ranking: %s",
+  log_message(sprintf("      Full-cohort reference ranking, top %d delta feature(s) by Wilcoxon p: %s",
                       length(selected_delta_features),
                       paste(selected_delta_features, collapse = ", ")))
+  log_message("      This ranking is descriptive. Model features are selected inside each training fold.")
   for (sf in selected_delta_features) {
     uv <- univariate_results[[sf]]
     or_disp <- if (is.na(uv$odds_ratio)) "NA (separation)" else sprintf("%.2f", uv$odds_ratio)
@@ -1148,86 +1417,137 @@ evaluate_tcr_delta_ensemble <- function(cfg, unified_df, delta_data,
   }
 
   # ===========================================================================
-  # 6. WEIGHTED AVERAGE ENSEMBLE: STATIC TCR + LOPO DELTA
+  # 6. WEIGHTED AVERAGE ENSEMBLE: STATIC TCR + CROSS-VALIDATED DELTA
   # ===========================================================================
-  # The TCR sub-model is STATIC: we reuse Step 6's per-patient LOPO predictions
-  # as the fixed baseline. Only the delta sub-model is trained via LOPO-CV.
-  # This ensures an apples-to-apples comparison where TCR performance is
-  # identical to Step 6, and we measure only the marginal contribution of deltas.
-  log_message("    Building weighted average ensemble (static TCR + LOPO Delta)...")
+  # The TCR sub-model is STATIC: we reuse Step 6's per-patient out-of-fold
+  # predictions as the fixed baseline. The delta sub-model is trained under
+  # repeated stratified k-fold CV. That is S1. Single-patient hold-out made the
+  # training class balance an affine function of the held-out label, so the
+  # base rate alone could rank the hold-out.
+  log_message("    Building weighted average ensemble (static TCR + cross-validated delta)...")
 
   n_samples <- nrow(combined_data)
   y_vec <- as.integer(combined_data[[outcome_var]] == "NonStable")
 
-  # --- TCR sub-model: use Step 6 LOPO predictions directly ---
+  # --- TCR sub-model: use Step 6 out-of-fold predictions directly ---
   tcr_oof_preds <- combined_data$tcr_pred
   n_tcr_valid <- sum(!is.na(tcr_oof_preds))
-  log_message(sprintf("      TCR sub-model: Using %d/%d static Step 6 LOPO predictions (no retraining)",
+  log_message(sprintf("      TCR sub-model: Using %d/%d static Step 6 predictions (no retraining)",
                       n_tcr_valid, n_samples))
+
+  # The cached prediction_results.rds used to hold a FLIPPED prediction vector.
+  # The flip is gone from Step 6, so assume nothing about orientation. Diagnose
+  # what was loaded and log it.
+  tcr_orientation <- diagnose_prediction_orientation(y_vec, tcr_oof_preds)
+  log_message(sprintf("      Loaded TCR predictions: AUC natural %.3f, reversed %.3f, auto %.3f (auto direction '%s')",
+                      tcr_orientation$auc_natural, tcr_orientation$auc_reversed,
+                      tcr_orientation$auc_auto,
+                      tcr_orientation$auto_direction %||% "NA"))
+  log_message(sprintf("      Mean predicted P(NonStable): events %.3f, non-events %.3f, cor with outcome %.3f",
+                      tcr_orientation$mean_pred_event,
+                      tcr_orientation$mean_pred_nonevent,
+                      tcr_orientation$cor_pred_outcome))
+  if (isTRUE(tcr_orientation$anti_predictive)) {
+    log_warning("      Loaded TCR predictions are anti-predictive in the natural direction. Reported downstream as is, not flipped.")
+  }
+  if (!is.null(attr(tcr_orientation, "note"))) {
+    log_warning(sprintf("      TCR prediction diagnostic: %s", attr(tcr_orientation, "note")))
+  }
+  results$tcr_orientation <- tcr_orientation
 
   # Compute TCR AUC on this subset to report the baseline
   tcr_matched_auc_check <- tryCatch({
     roc_obj <- pROC::roc(y_vec[!is.na(tcr_oof_preds)],
-                          tcr_oof_preds[!is.na(tcr_oof_preds)], quiet = TRUE)
+                          tcr_oof_preds[!is.na(tcr_oof_preds)], quiet = TRUE, direction = "<")
     as.numeric(pROC::auc(roc_obj))
   }, error = function(e) NA_real_)
   log_message(sprintf("      TCR AUC on paired subset (from Step 6 predictions): %.3f",
                       tcr_matched_auc_check))
 
-  # --- Delta sub-model: LOPO-CV on pre-selected features ---
-  X_delta <- as.matrix(combined_data[, selected_delta_features, drop = FALSE])
+  # --- Delta sub-model: repeated stratified k-fold CV over ALL candidate deltas ---
+  # S1 and S2. The candidate matrix holds every available delta feature. Ranking
+  # and imputation happen inside each training fold, so no held-out label reaches
+  # the selection step.
+  X_delta_all <- as.matrix(combined_data[, available_delta_features, drop = FALSE])
 
-  # Handle NAs with median imputation
-  for (j in seq_len(ncol(X_delta))) {
-    na_idx <- is.na(X_delta[, j])
-    if (any(na_idx)) X_delta[na_idx, j] <- median(X_delta[!na_idx, j], na.rm = TRUE)
-  }
+  cv_spec <- resolve_cv_scheme(cfg)
+  weight_grid <- seq(0, 1, by = 0.1)
+  prior_weight <- cfg$longitudinal$ensemble_prior_weight %||% 0.5
+  max_delta_features <- max(1L, min(2L, floor(n_events / 5)))
 
-  delta_oof_preds <- rep(NA_real_, n_samples)
-  delta_fold_coefs <- list()
+  log_message(sprintf("      CV scheme: %s (k=%d, reps=%d), candidate delta features: %d, max selected per fold: %d",
+                      cv_spec$scheme, cv_spec$k %||% NA_integer_, cv_spec$reps,
+                      ncol(X_delta_all), max_delta_features))
+  log_message("      Combination: Weighted average of sub-model probabilities")
 
-  log_message(sprintf("      Delta sub-model: Logistic regression LOPO-CV on %d pre-selected feature(s): %s",
-                      ncol(X_delta), paste(selected_delta_features, collapse = ", ")))
-  log_message(sprintf("      Combination: Weighted average of sub-model probabilities"))
+  ens_fit <- .run_delta_ensemble_once(
+    y = y_vec, X_all = X_delta_all, tcr_preds = tcr_oof_preds,
+    cv_spec = cv_spec, seed = LONGITUDINAL_SEED,
+    max_features = max_delta_features, weight_grid = weight_grid,
+    prior_weight = prior_weight, inner_k = 5L, collect = TRUE
+  )
 
-  # -------------------------------------------------------------------------
-  # PHASE 1: LOPO-CV (delta sub-model only)
-  # -------------------------------------------------------------------------
-  for (i in seq_len(n_samples)) {
-    train_idx <- setdiff(seq_len(n_samples), i)
-    y_train <- y_vec[train_idx]
+  delta_oof_preds <- ens_fit$delta_preds
+  ensemble_oof_preds <- ens_fit$ensemble_preds
+  ensemble_prior_preds <- ens_fit$ensemble_prior_preds
 
-    # Skip if only one class in training
-    if (length(unique(y_train)) < 2) next
+  # S4. The reported weight is the mean of the weights chosen inside training
+  # folds. It is no longer read off a grid scored on the same predictions.
+  best_weight <- if (is.na(ens_fit$mean_weight)) 1.0 else ens_fit$mean_weight
 
-    # --- Delta sub-model (logistic regression on pre-selected features) ---
-    delta_train_df <- data.frame(y = y_train, X_delta[train_idx, , drop = FALSE])
-    delta_test_df <- data.frame(X_delta[i, , drop = FALSE])
+  # Align fold coefficients on a common feature set so downstream rbind works.
+  coef_feature_names <- sort(unique(unlist(lapply(ens_fit$fold_coefs, names))))
+  delta_fold_coefs <- lapply(ens_fit$fold_coefs, function(cf) {
+    out <- stats::setNames(rep(NA_real_, length(coef_feature_names)), coef_feature_names)
+    out[names(cf)] <- cf
+    out
+  })
 
-    delta_fit <- tryCatch({
-      suppressWarnings(glm(y ~ ., data = delta_train_df, family = binomial))
-    }, error = function(e) NULL)
+  selection_freq <- if (length(ens_fit$selected_counts) > 0) {
+    sort(table(ens_fit$selected_counts), decreasing = TRUE)
+  } else NULL
 
-    if (!is.null(delta_fit) && delta_fit$converged) {
-      fold_coefs <- coef(delta_fit)[-1]  # exclude intercept
-      # INTERCEPT-ONLY GUARD: Only use prediction if at least one coefficient is
-      # meaningfully non-zero. Floating-point near-zero coefficients (e.g. 1e-15)
-      # pass an exact != 0 check but produce LOPO predictions that encode the
-      # held-out patient's class through base-rate shift → spurious AUC ≈ 1.0.
-      if (any(abs(fold_coefs) > 1e-6)) {
-        delta_oof_preds[i] <- predict(delta_fit, newdata = delta_test_df, type = "response")
-        delta_fold_coefs[[length(delta_fold_coefs) + 1]] <- fold_coefs
-      }
-    }
-  }
-
-  n_delta_valid_folds <- length(delta_fold_coefs)
   n_delta_valid_preds <- sum(!is.na(delta_oof_preds))
   n_delta_unique <- if (n_delta_valid_preds > 0) {
     length(unique(round(delta_oof_preds[!is.na(delta_oof_preds)], 4)))
   } else 0
-  log_message(sprintf("      Delta sub-model: %d/%d folds had |coef| > 1e-6, %d valid OOF predictions (%d unique values)",
-                      n_delta_valid_folds, n_samples, n_delta_valid_preds, n_delta_unique))
+  log_message(sprintf("      Delta sub-model: %d folds fitted across %d repeats, %d patients with a pooled OOF prediction (%d unique values)",
+                      ens_fit$n_folds_fit, ens_fit$n_rep, n_delta_valid_preds, n_delta_unique))
+
+  if (!is.null(selection_freq)) {
+    log_message("      In-fold feature selection frequency:")
+    for (fn in names(selection_freq)) {
+      log_message(sprintf("        %s: %d/%d folds", fn, selection_freq[[fn]], ens_fit$n_folds_fit))
+    }
+  }
+
+  # Per-repeat AUCs. The per-repeat mean and sd are the estimator validated as
+  # unbiased here. The pooled value from averaged predictions is reported too.
+  rep_summary <- function(v, label) {
+    if (all(is.na(v))) {
+      log_warning(sprintf("      %s: no valid per-repeat AUC", label))
+      return(c(mean = NA_real_, sd = NA_real_))
+    }
+    m <- mean(v, na.rm = TRUE)
+    s <- stats::sd(v, na.rm = TRUE)
+    log_message(sprintf("      %s per-repeat AUC: mean %.3f, sd %.3f (%d repeats)",
+                        label, m, s, sum(!is.na(v))))
+    c(mean = m, sd = s)
+  }
+
+  tcr_rep_stats <- rep_summary(ens_fit$tcr_auc_rep, "TCR-only")
+  delta_rep_stats <- rep_summary(ens_fit$delta_auc_rep, "Delta-only")
+  ens_rep_stats <- rep_summary(ens_fit$ensemble_auc_rep, "Ensemble (nested weight)")
+  prior_rep_stats <- rep_summary(ens_fit$ensemble_prior_auc_rep,
+                                 sprintf("Ensemble (a priori w=%.2f)", prior_weight))
+  imp_rep_stats <- rep_summary(ens_fit$improvement_rep, "Improvement (nested weight)")
+  imp_prior_rep_stats <- rep_summary(ens_fit$improvement_prior_rep,
+                                     "Improvement (a priori weight)")
+
+  log_message(sprintf("      Weight chosen inside training folds: mean %.2f, range %.2f to %.2f",
+                      best_weight,
+                      suppressWarnings(min(ens_fit$weights_rep, na.rm = TRUE)),
+                      suppressWarnings(max(ens_fit$weights_rep, na.rm = TRUE))))
 
   if (n_delta_valid_preds == 0) {
     log_warning("      No delta folds produced meaningful coefficients - delta model is uninformative")
@@ -1235,18 +1555,14 @@ evaluate_tcr_delta_ensemble <- function(cfg, unified_df, delta_data,
   }
 
   # -------------------------------------------------------------------------
-  # PHASE 2: Optimize ensemble weight via grid search
+  # Degeneracy check on the pooled delta predictions
   # -------------------------------------------------------------------------
-  # Evaluate on ALL patients: for patients with both TCR and delta predictions,
-  # combine via weighted average. For patients with only TCR, use TCR-only.
-  # This avoids biased evaluation on the delta-available subset.
+  # The weight grid that used to live here scored every w on the same out-of-fold
+  # predictions it then picked from. That is S4 and it is now nested inside the
+  # training folds. Nothing here touches a held-out label.
   valid_both <- !is.na(tcr_oof_preds) & !is.na(delta_oof_preds)
   valid_tcr <- !is.na(tcr_oof_preds)
-  weight_grid <- seq(0, 1, by = 0.1)
-  best_weight <- 1.0  # default: TCR-only (safe fallback)
-  best_weight_auc <- -1
 
-  # Check if delta predictions are degenerate
   delta_pred_sd <- if (sum(valid_both) > 0) {
     sd(delta_oof_preds[valid_both], na.rm = TRUE)
   } else NA_real_
@@ -1256,44 +1572,20 @@ evaluate_tcr_delta_ensemble <- function(cfg, unified_df, delta_data,
                       sum(valid_both), n_samples))
 
   if (delta_degenerate) {
-    log_warning("      Delta predictions are near-constant (degenerate) - defaulting to TCR-only")
+    log_warning("      Delta predictions are near-constant (degenerate) - falling back to TCR-only")
     best_weight <- 1.0
-  } else if (sum(valid_both) >= 15) {
-    for (w in weight_grid) {
-      # For ALL patients: blend where possible, use TCR-only otherwise
-      ens_preds <- rep(NA_real_, n_samples)
-      ens_preds[valid_both] <- w * tcr_oof_preds[valid_both] +
-        (1 - w) * delta_oof_preds[valid_both]
-      ens_preds[valid_tcr & !valid_both] <- tcr_oof_preds[valid_tcr & !valid_both]
-
-      valid_ens <- !is.na(ens_preds)
-      ens_auc <- tryCatch({
-        roc_obj <- pROC::roc(y_vec[valid_ens], ens_preds[valid_ens], quiet = TRUE)
-        as.numeric(pROC::auc(roc_obj))
-      }, error = function(e) NA_real_)
-
-      if (!is.na(ens_auc) && ens_auc > best_weight_auc) {
-        best_weight_auc <- ens_auc
-        best_weight <- w
-      }
-    }
-    log_message(sprintf("      Optimal ensemble weight: w=%.1f (TCR) / %.1f (Delta), grid-search AUC=%.3f",
-                        best_weight, 1 - best_weight, best_weight_auc))
-  } else {
-    log_warning("      Insufficient valid predictions for grid search - defaulting to TCR-only")
+    ensemble_oof_preds <- tcr_oof_preds
+    ensemble_prior_preds <- tcr_oof_preds
   }
-
-  # Compute ensemble OOF predictions for ALL patients
-  ensemble_oof_preds <- rep(NA_real_, n_samples)
-  ensemble_oof_preds[valid_both] <- best_weight * tcr_oof_preds[valid_both] +
-    (1 - best_weight) * delta_oof_preds[valid_both]
-  # For patients with only TCR predictions, use TCR-only
-  tcr_only_valid <- valid_tcr & !valid_both
-  ensemble_oof_preds[tcr_only_valid] <- tcr_oof_preds[tcr_only_valid]
 
   # -------------------------------------------------------------------------
   # Calculate AUCs
   # -------------------------------------------------------------------------
+  # The guards below are cheap tripwires, not a fix. They are kept because they
+  # cost nothing, but none of them caught the base-rate leak: the coefficient
+  # check passed almost every leaking fold (median max|coef| around 1.98) and the
+  # unique-value check would have missed the HLA-only artifact by one value. The
+  # fix is the fold scheme in .run_delta_ensemble_once.
   calc_lopo_auc <- function(preds, y, label) {
     valid <- !is.na(preds)
     if (sum(valid) < 10 || length(unique(y[valid])) < 2) {
@@ -1340,7 +1632,7 @@ evaluate_tcr_delta_ensemble <- function(cfg, unified_df, delta_data,
     }
 
     roc_obj <- tryCatch({
-      pROC::roc(y[valid], preds[valid], quiet = TRUE)
+      pROC::roc(y[valid], preds[valid], quiet = TRUE, direction = "<")
     }, error = function(e) NULL)
 
     if (is.null(roc_obj)) {
@@ -1361,19 +1653,26 @@ evaluate_tcr_delta_ensemble <- function(cfg, unified_df, delta_data,
   tcr_result <- calc_lopo_auc(tcr_oof_preds, y_vec, "TCR-only")
   delta_result <- calc_lopo_auc(delta_oof_preds, y_vec, "Delta-only")
   ensemble_result <- calc_lopo_auc(ensemble_oof_preds, y_vec, "Ensemble (TCR+Delta)")
+  ensemble_prior_result <- calc_lopo_auc(ensemble_prior_preds, y_vec,
+                                         sprintf("Ensemble (a priori w=%.2f)", prior_weight))
 
   tcr_matched_auc <- tcr_result$auc
   delta_only_auc <- delta_result$auc
   combined_auc <- ensemble_result$auc
+  combined_prior_auc <- ensemble_prior_result$auc
 
   # ---------------------------------------------------------------------------
   # POST-HOC SANITY CHECK: Perfect AUC with non-significant features is artifact
   # ---------------------------------------------------------------------------
-  # With LOPO on small samples, quasi-complete separation can produce AUC ≈ 1.0
-  # even when no feature is significant. If Delta AUC >= 0.95 but the best
-  # univariate delta feature has p > 0.05, override to NA.
+  # On small samples, quasi-complete separation can produce AUC near 1.0 even
+  # when no feature is significant. If Delta AUC >= 0.95 but the best univariate
+  # delta feature has p > 0.05, override to NA. Another tripwire, not a fix.
   if (!is.na(delta_only_auc) && delta_only_auc >= 0.95) {
-    best_delta_p <- min(sapply(univariate_results[selected_delta_features],
+    posthoc_feats <- intersect(
+      unique(c(names(selection_freq), selected_delta_features)),
+      names(univariate_results))
+    if (length(posthoc_feats) == 0) posthoc_feats <- selected_delta_features
+    best_delta_p <- min(sapply(univariate_results[posthoc_feats],
                                 function(x) x$wilcox_p), na.rm = TRUE)
     if (best_delta_p > 0.05) {
       log_warning(sprintf(
@@ -1390,17 +1689,20 @@ evaluate_tcr_delta_ensemble <- function(cfg, unified_df, delta_data,
     }
   }
 
-  # Log delta model coefficients
+  # Log delta model coefficients. Features now vary across folds, so average
+  # each feature over the folds that selected it.
   if (length(delta_fold_coefs) > 0) {
-    avg_coefs <- Reduce(`+`, delta_fold_coefs) / length(delta_fold_coefs)
-    names(avg_coefs) <- selected_delta_features
+    coef_mat <- do.call(rbind, delta_fold_coefs)
+    avg_coefs <- colMeans(coef_mat, na.rm = TRUE)
     n_delta_valid <- sum(!is.na(delta_oof_preds))
     log_message(sprintf("      Delta logistic regression coefficients (mean across %d converged folds):",
                         length(delta_fold_coefs)))
-    log_message(sprintf("        %d valid OOF predictions out of %d patients",
+    log_message(sprintf("        %d patients with a pooled OOF prediction out of %d",
                         n_delta_valid, n_samples))
     for (k in order(abs(avg_coefs), decreasing = TRUE)) {
-      log_message(sprintf("        %s: %.6f", selected_delta_features[k], avg_coefs[k]))
+      log_message(sprintf("        %s: %.6f (selected in %d folds)",
+                          colnames(coef_mat)[k], avg_coefs[k],
+                          sum(!is.na(coef_mat[, k]))))
     }
   }
 
@@ -1436,7 +1738,7 @@ evaluate_tcr_delta_ensemble <- function(cfg, unified_df, delta_data,
   results$tcr_only_auc <- tcr_matched_auc
   results$delta_only_auc <- delta_only_auc
   results$combined_auc <- combined_auc
-  results$combined_model_name <- sprintf("Weighted Average Ensemble (w=%.1f TCR + %.1f Delta)",
+  results$combined_model_name <- sprintf("Weighted Average Ensemble (nested weight, mean w=%.2f TCR + %.2f Delta)",
                                           best_weight, 1 - best_weight)
   results$combined_features <- c(tcr_features, selected_delta_features)
   results$delta_features_added <- selected_delta_features
@@ -1446,6 +1748,41 @@ evaluate_tcr_delta_ensemble <- function(cfg, unified_df, delta_data,
   } else NA_real_
   results$n_matched <- n_matched
   results$ensemble_weight <- best_weight
+
+  # Added fields. Nothing above was renamed or removed. The per-repeat mean and
+  # sd are the honest estimator here. The pooled values come from predictions
+  # averaged across repeats and are kept for the figures and the CSV.
+  results$cv_scheme <- cv_spec$scheme
+  results$cv_k <- ens_fit$k
+  results$cv_reps <- ens_fit$n_rep
+  results$tcr_auc_per_rep_mean <- unname(tcr_rep_stats["mean"])
+  results$tcr_auc_per_rep_sd <- unname(tcr_rep_stats["sd"])
+  results$delta_auc_per_rep_mean <- unname(delta_rep_stats["mean"])
+  results$delta_auc_per_rep_sd <- unname(delta_rep_stats["sd"])
+  results$combined_auc_per_rep_mean <- unname(ens_rep_stats["mean"])
+  results$combined_auc_per_rep_sd <- unname(ens_rep_stats["sd"])
+  results$combined_auc_pooled <- combined_auc
+  results$auc_improvement_per_rep_mean <- unname(imp_rep_stats["mean"])
+  results$auc_improvement_per_rep_sd <- unname(imp_rep_stats["sd"])
+  results$ensemble_weight_prior <- prior_weight
+  results$combined_auc_prior <- combined_prior_auc
+  results$combined_auc_prior_per_rep_mean <- unname(prior_rep_stats["mean"])
+  results$combined_auc_prior_per_rep_sd <- unname(prior_rep_stats["sd"])
+  results$auc_improvement_prior_per_rep_mean <- unname(imp_prior_rep_stats["mean"])
+  results$auc_improvement_prior_per_rep_sd <- unname(imp_prior_rep_stats["sd"])
+  results$auc_improvement_prior <- if (!is.na(combined_prior_auc) && !is.na(tcr_matched_auc)) {
+    combined_prior_auc - tcr_matched_auc
+  } else NA_real_
+  results$per_rep_auc <- list(
+    tcr = ens_fit$tcr_auc_rep,
+    delta = ens_fit$delta_auc_rep,
+    ensemble = ens_fit$ensemble_auc_rep,
+    ensemble_prior = ens_fit$ensemble_prior_auc_rep,
+    improvement = ens_fit$improvement_rep,
+    improvement_prior = ens_fit$improvement_prior_rep,
+    weights = ens_fit$weights_rep
+  )
+  results$delta_feature_selection_freq <- if (is.null(selection_freq)) NULL else as.list(selection_freq)
 
   # Model result objects for downstream
   tcr_only_matched <- list(auc = tcr_matched_auc, predictions = tcr_pred_df,
@@ -1460,56 +1797,122 @@ evaluate_tcr_delta_ensemble <- function(cfg, unified_df, delta_data,
   # ===========================================================================
   # 7. PERMUTATION TEST FOR DELTA CONTRIBUTION
   # ===========================================================================
-  log_message("    Running permutation test for delta ensemble contribution...")
+  log_message("    Running label permutation test for delta ensemble contribution...")
 
-  set.seed(LONGITUDINAL_SEED)
+  # S5. The old test shuffled a frozen prediction vector with the weight held
+  # fixed. It never permuted labels, never re-ran the fold loop, and never
+  # re-ran the weight grid, so it priced none of the selection it was meant to
+  # test. The audit measured the real null for the published statistic at +0.121
+  # with a 95th percentile of +0.417, which puts the reported +0.027 below the
+  # noise floor of its own selection procedure.
+  #
+  # Here each permutation shuffles the LABELS and re-runs everything: fold
+  # construction, in-fold feature ranking, imputation, model fitting and the
+  # nested weight search.
   n_perms <- cfg$longitudinal$n_permutations %||% 1000
+  n_perms_pipeline <- cfg$longitudinal$n_permutations_pipeline %||% min(n_perms, 200L)
+  perm_reps <- cfg$longitudinal$permutation_reps %||% min(2L, ens_fit$n_rep)
 
-  valid_ensemble <- !is.na(tcr_oof_preds) & !is.na(delta_oof_preds)
-  perm_auc_deltas <- numeric(n_perms)
+  # Pre-generate every permutation BEFORE the first model fit. set.seed is called
+  # inside the fold and fitting helpers, so a naive loop would redraw the same
+  # permutation over and over.
+  set.seed(LONGITUDINAL_SEED + 77L)
+  perm_labels <- lapply(seq_len(n_perms_pipeline), function(i) sample(y_vec))
 
-  for (perm_i in seq_len(n_perms)) {
-    perm_delta <- delta_oof_preds
-    valid_idx <- which(valid_ensemble)
-    perm_delta[valid_idx] <- delta_oof_preds[sample(valid_idx)]
+  log_message(sprintf("      Permuting labels and re-running the full pipeline: %d permutations x %d repeats",
+                      n_perms_pipeline, perm_reps))
 
-    perm_ens_preds <- best_weight * tcr_oof_preds + (1 - best_weight) * perm_delta
-    perm_ens_preds <- perm_ens_preds[valid_ensemble]
-
-    perm_auc <- tryCatch({
-      roc_obj <- pROC::roc(y_vec[valid_ensemble], perm_ens_preds, quiet = TRUE)
-      as.numeric(pROC::auc(roc_obj))
-    }, error = function(e) NA_real_)
-
-    perm_auc_deltas[perm_i] <- if (!is.na(perm_auc) && !is.na(combined_auc)) {
-      perm_auc - tcr_matched_auc
-    } else NA_real_
-  }
-
-  obs_delta <- if (!is.na(combined_auc) && !is.na(tcr_matched_auc)) {
+  obs_delta <- if (!is.na(imp_rep_stats["mean"])) {
+    unname(imp_rep_stats["mean"])
+  } else if (!is.na(combined_auc) && !is.na(tcr_matched_auc)) {
     combined_auc - tcr_matched_auc
   } else 0
 
+  obs_delta_prior <- unname(imp_prior_rep_stats["mean"])
+
+  perm_auc_deltas <- rep(NA_real_, n_perms_pipeline)
+  perm_auc_deltas_prior <- rep(NA_real_, n_perms_pipeline)
+  perm_ens_aucs <- rep(NA_real_, n_perms_pipeline)
+  perm_delta_aucs <- rep(NA_real_, n_perms_pipeline)
+
+  for (perm_i in seq_len(n_perms_pipeline)) {
+    y_perm <- perm_labels[[perm_i]]
+    pf <- tryCatch(
+      .run_delta_ensemble_once(
+        y = y_perm, X_all = X_delta_all, tcr_preds = tcr_oof_preds,
+        cv_spec = cv_spec, seed = LONGITUDINAL_SEED + 10000L * perm_i,
+        max_features = max_delta_features, weight_grid = weight_grid,
+        prior_weight = prior_weight, inner_k = 5L, reps = perm_reps,
+        collect = FALSE),
+      error = function(e) NULL)
+    if (is.null(pf)) next
+    perm_auc_deltas[perm_i] <- mean(pf$improvement_rep, na.rm = TRUE)
+    perm_auc_deltas_prior[perm_i] <- mean(pf$improvement_prior_rep, na.rm = TRUE)
+    perm_ens_aucs[perm_i] <- mean(pf$ensemble_auc_rep, na.rm = TRUE)
+    perm_delta_aucs[perm_i] <- mean(pf$delta_auc_rep, na.rm = TRUE)
+  }
+  perm_auc_deltas[is.nan(perm_auc_deltas)] <- NA_real_
+  perm_auc_deltas_prior[is.nan(perm_auc_deltas_prior)] <- NA_real_
+  perm_ens_aucs[is.nan(perm_ens_aucs)] <- NA_real_
+  perm_delta_aucs[is.nan(perm_delta_aucs)] <- NA_real_
+
   n_valid_perms <- sum(!is.na(perm_auc_deltas))
-  if (n_valid_perms >= 100) {
+  if (n_valid_perms >= 50) {
     perm_p <- (sum(perm_auc_deltas >= obs_delta, na.rm = TRUE) + 1) / (n_valid_perms + 1)
-    log_message(sprintf("      Permutation test: observed ensemble AUC delta = %+.3f, p = %.4f (%d perms)",
-                        obs_delta, perm_p, n_perms))
+    null_mean <- mean(perm_auc_deltas, na.rm = TRUE)
+    null_p95 <- as.numeric(stats::quantile(perm_auc_deltas, 0.95, na.rm = TRUE))
+    null_delta_auc_median <- stats::median(perm_delta_aucs, na.rm = TRUE)
+
+    perm_p_prior <- if (sum(!is.na(perm_auc_deltas_prior)) >= 50 && !is.na(obs_delta_prior)) {
+      (sum(perm_auc_deltas_prior >= obs_delta_prior, na.rm = TRUE) + 1) /
+        (sum(!is.na(perm_auc_deltas_prior)) + 1)
+    } else NA_real_
+
+    log_message(sprintf("      Label permutation: observed improvement %+.3f, null mean %+.3f, null 95th pct %+.3f, p = %.4f (%d perms)",
+                        obs_delta, null_mean, null_p95, perm_p, n_valid_perms))
+    log_message(sprintf("      A priori w=%.2f ensemble: observed improvement %+.3f, p = %.4f",
+                        prior_weight, obs_delta_prior, perm_p_prior))
+    log_message(sprintf("      Permuted delta-only AUC: median %.3f (compare against the reported delta-only AUC)",
+                        null_delta_auc_median))
+    if (!is.na(null_mean) && null_mean >= obs_delta) {
+      log_warning("      Observed improvement sits at or below the mean of its own permuted null. The ensemble adds nothing detectable.")
+    }
+
     results$statistics$permutation_test <- list(
       p_value = perm_p,
       observed_delta = obs_delta,
-      n_permutations = n_perms,
-      n_valid = n_valid_perms
+      n_permutations = n_perms_pipeline,
+      n_valid = n_valid_perms,
+      # Added fields
+      test_type = "label permutation, full pipeline re-run (selection and weight search included)",
+      null_mean = null_mean,
+      null_sd = stats::sd(perm_auc_deltas, na.rm = TRUE),
+      null_p95 = null_p95,
+      null_delta_auc_median = null_delta_auc_median,
+      null_ensemble_auc_median = stats::median(perm_ens_aucs, na.rm = TRUE),
+      observed_delta_prior_weight = obs_delta_prior,
+      p_value_prior_weight = perm_p_prior,
+      permutation_reps = perm_reps,
+      null_distribution = perm_auc_deltas
     )
   } else {
-    log_warning(sprintf("      Permutation test: insufficient data (%d valid perms)", n_valid_perms))
-    results$statistics$permutation_test <- list(p_value = NA, n_permutations = n_valid_perms)
+    log_warning(sprintf("      Permutation test: insufficient valid permutations (%d)", n_valid_perms))
+    results$statistics$permutation_test <- list(
+      p_value = NA, n_permutations = n_valid_perms,
+      test_type = "label permutation, full pipeline re-run",
+      observed_delta = obs_delta
+    )
   }
 
   # ===========================================================================
   # 8. DeLong TEST (ensemble vs TCR-only)
   # ===========================================================================
   log_message("    Comparing models using DeLong test...")
+
+  # DeLong compares two fixed ROC curves. It knows nothing about the feature
+  # ranking or the weight search that produced the ensemble curve, so it cannot
+  # price them. The label permutation above is the primary test. Read this as a
+  # secondary, anti-conservative number.
 
   delong_result <- list(p_value = NA_real_, z_statistic = NA_real_)
   tryCatch({
@@ -1539,9 +1942,11 @@ evaluate_tcr_delta_ensemble <- function(cfg, unified_df, delta_data,
   pct_delta <- if (!is.na(tcr_matched_auc) && tcr_matched_auc > 0 && !is.na(auc_delta)) {
     100 * auc_delta / tcr_matched_auc
   } else NA_real_
-  log_message(sprintf("      AUC improvement: %+.3f (%+.1f%%)",
+  log_message(sprintf("      AUC improvement (pooled): %+.3f (%+.1f%%)",
                       ifelse(is.na(auc_delta), 0, auc_delta),
                       ifelse(is.na(pct_delta), 0, pct_delta)))
+  log_message(sprintf("      AUC improvement (per-repeat): mean %+.3f, sd %.3f",
+                      unname(imp_rep_stats["mean"]), unname(imp_rep_stats["sd"])))
 
   # ===========================================================================
   # 9. GENERATE ENSEMBLE VISUALIZATIONS
@@ -1573,7 +1978,7 @@ evaluate_tcr_delta_ensemble <- function(cfg, unified_df, delta_data,
   roc_path <- file.path(output_dir, "tcr_vs_tcr_delta_roc_comparison.pdf")
   tryCatch({
     tcr_y <- as.integer(tcr_only_matched$predictions$outcome == "NonStable")
-    tcr_roc <- pROC::roc(tcr_y, tcr_only_matched$predictions$.pred_NonStable, quiet = TRUE)
+    tcr_roc <- pROC::roc(tcr_y, tcr_only_matched$predictions$.pred_NonStable, quiet = TRUE, direction = "<")
 
     roc_list <- list(
       list(roc = tcr_roc, name = "TCR-only", auc = tcr_matched_auc, color = tcr_col)
@@ -1581,7 +1986,7 @@ evaluate_tcr_delta_ensemble <- function(cfg, unified_df, delta_data,
 
     if (!is.null(delta_only_model$predictions) && !is.na(delta_only_auc)) {
       delta_y <- as.integer(delta_only_model$predictions$outcome == "NonStable")
-      delta_roc <- pROC::roc(delta_y, delta_only_model$predictions$.pred_NonStable, quiet = TRUE)
+      delta_roc <- pROC::roc(delta_y, delta_only_model$predictions$.pred_NonStable, quiet = TRUE, direction = "<")
       roc_list <- c(roc_list, list(
         list(roc = delta_roc, name = "Delta-only", auc = delta_only_auc, color = delta_col)
       ))
@@ -1589,7 +1994,7 @@ evaluate_tcr_delta_ensemble <- function(cfg, unified_df, delta_data,
 
     if (!is.null(combined_model$predictions) && !is.na(combined_auc)) {
       comb_y <- as.integer(combined_model$predictions$outcome == "NonStable")
-      comb_roc <- pROC::roc(comb_y, combined_model$predictions$.pred_NonStable, quiet = TRUE)
+      comb_roc <- pROC::roc(comb_y, combined_model$predictions$.pred_NonStable, quiet = TRUE, direction = "<")
       roc_list <- c(roc_list, list(
         list(roc = comb_roc, name = "Ensemble", auc = combined_auc, color = comb_col)
       ))
@@ -1619,7 +2024,8 @@ evaluate_tcr_delta_ensemble <- function(cfg, unified_df, delta_data,
       ggplot2::scale_color_manual(values = color_map) +
       ggplot2::labs(
         title = "ROC Comparison: TCR-only (Step 6) vs TCR+Delta Ensemble",
-        subtitle = sprintf("TCR: Step 6 static LOPO | Delta: LOPO-CV (n=%d paired patients)", n_matched),
+        subtitle = sprintf("TCR: Step 6 static OOF | Delta: repeated stratified %d-fold x %d (n=%d paired patients)",
+                            ens_fit$k, ens_fit$n_rep, n_matched),
         x = "1 - Specificity (FPR)", y = "Sensitivity (TPR)",
         color = "Model"
       ) +
@@ -1667,7 +2073,7 @@ evaluate_tcr_delta_ensemble <- function(cfg, unified_df, delta_data,
       ggplot2::scale_color_manual(values = outcome_colors, name = "True Outcome") +
       ggplot2::labs(
         title = "Predicted Probability Distribution by Outcome",
-        subtitle = sprintf("Matched cohort (n=%d), LOPO-CV", n_matched),
+        subtitle = sprintf("Matched cohort (n=%d), repeated stratified %d-fold x %d", n_matched, ens_fit$k, ens_fit$n_rep),
         x = "Model", y = "Predicted P(Non-Stable)"
       ) +
       ggplot2::scale_y_continuous(limits = c(0, 1), breaks = seq(0, 1, 0.2)) +
@@ -1711,7 +2117,7 @@ evaluate_tcr_delta_ensemble <- function(cfg, unified_df, delta_data,
       ggplot2::scale_fill_manual(values = bar_colors) +
       ggplot2::scale_y_continuous(limits = c(0, 1.1), breaks = seq(0, 1, 0.2)) +
       ggplot2::labs(
-        title = "Model Performance Comparison (LOPO-CV AUC)",
+        title = "Model Performance Comparison (repeated stratified k-fold AUC)",
         subtitle = sub_parts,
         x = "Model", y = "AUC"
       ) +
@@ -1774,7 +2180,7 @@ evaluate_tcr_delta_ensemble <- function(cfg, unified_df, delta_data,
       ggplot2::scale_size_continuous(range = c(2, 6), name = "Patients per bin") +
       ggplot2::labs(
         title = "Calibration Plot: Predicted vs Observed Probability",
-        subtitle = sprintf("Matched cohort (n=%d), LOPO-CV, 5 bins", n_matched),
+        subtitle = sprintf("Matched cohort (n=%d), repeated stratified %d-fold x %d, 5 bins", n_matched, ens_fit$k, ens_fit$n_rep),
         x = "Mean Predicted Probability",
         y = "Observed Event Rate",
         color = "Model"
@@ -1861,7 +2267,7 @@ evaluate_tcr_delta_ensemble <- function(cfg, unified_df, delta_data,
       ggplot2::scale_color_manual(values = pr_color_vals, labels = pr_label_vals) +
       ggplot2::labs(
         title = "Precision-Recall Curve Comparison",
-        subtitle = sprintf("Matched cohort (n=%d), LOPO-CV", n_matched),
+        subtitle = sprintf("Matched cohort (n=%d), repeated stratified %d-fold x %d", n_matched, ens_fit$k, ens_fit$n_rep),
         x = "Recall (Sensitivity)",
         y = "Precision (PPV)",
         color = "Model"
@@ -1873,7 +2279,19 @@ evaluate_tcr_delta_ensemble <- function(cfg, unified_df, delta_data,
     save_plot(pr_path, p_pr, width = 7, height = 6)
     results$figures$pr_comparison <- pr_path
     results$statistics$tcr_auprc <- tcr_auprc
-    log_message(sprintf("      Created PR comparison plot (AUPRC: TCR=%.3f)", tcr_auprc))
+    results$statistics$auprc_no_skill <- prevalence
+    log_message(sprintf("      Created PR comparison plot (AUPRC: TCR=%.3f, no-skill baseline=%.3f)",
+                        tcr_auprc, prevalence))
+    # An AUPRC under the prevalence baseline is worse than no skill. The reported
+    # delta-only AUPRC of 0.307 against a 0.38 prevalence was exactly that while
+    # its ROC read 0.586, so log the comparison instead of printing AUPRC alone.
+    for (nm in c("Delta-only", "Ensemble")) {
+      v <- if (nm == "Delta-only") results$statistics$delta_auprc else results$statistics$ensemble_auprc
+      if (!is.null(v) && !is.na(v)) {
+        log_message(sprintf("      %s AUPRC %.3f vs no-skill %.3f%s", nm, v, prevalence,
+                            if (v < prevalence) " (below no-skill)" else ""))
+      }
+    }
   }, error = function(e) {
     log_warning(sprintf("      PR comparison plot failed: %s", e$message))
   })
@@ -1949,15 +2367,17 @@ evaluate_tcr_delta_ensemble <- function(cfg, unified_df, delta_data,
     log_warning(sprintf("      Per-patient waterfall plot failed: %s", e$message))
   })
 
-  # 9g. Delta Coefficient Plot (mean ± SD across LOPO folds)
+  # 9g. Delta Coefficient Plot (mean ± SD across CV folds)
   coef_path <- file.path(output_dir, "delta_coefficient_plot.pdf")
   tryCatch({
     if (length(delta_fold_coefs) > 0) {
       coef_matrix <- do.call(rbind, delta_fold_coefs)
       coef_means <- colMeans(coef_matrix, na.rm = TRUE)
       coef_sds <- apply(coef_matrix, 2, sd, na.rm = TRUE)
+      # Features are selected inside folds now, so name columns from the
+      # coefficient matrix rather than the full-cohort reference ranking.
       coef_df <- data.frame(
-        feature = selected_delta_features,
+        feature = colnames(coef_matrix),
         mean_coef = coef_means,
         sd_coef = coef_sds,
         stringsAsFactors = FALSE
@@ -1993,7 +2413,7 @@ evaluate_tcr_delta_ensemble <- function(cfg, unified_df, delta_data,
         ggplot2::coord_flip() +
         ggplot2::labs(
           title = "Delta Feature Coefficients (Logistic Regression)",
-          subtitle = sprintf("Mean ± SD across %d LOPO folds\nPositive = increases P(Non-Stable), Negative = decreases",
+          subtitle = sprintf("Mean ± SD across %d CV folds\nPositive = increases P(Non-Stable), Negative = decreases",
                               length(delta_fold_coefs)),
           x = "Delta Feature",
           y = "Coefficient (log-odds)"
@@ -2148,12 +2568,12 @@ evaluate_tcr_delta_ensemble <- function(cfg, unified_df, delta_data,
   # ===========================================================================
   comparison_output <- list(
     tcr_only_matched = list(
-      model = sprintf("Step 6 %s (static LOPO predictions)", tcr_model_name),
+      model = sprintf("Step 6 %s (static OOF predictions)", tcr_model_name),
       auc = tcr_matched_auc,
       n_features = length(tcr_features),
       features = tcr_features,
       n_patients = n_matched,
-      note = "Uses pre-computed Step 6 LOPO predictions (not retrained)"
+      note = "Uses pre-computed Step 6 out-of-fold predictions (not retrained)"
     ),
     tcr_only_full_cohort = list(
       model = tcr_model_name,
@@ -2168,7 +2588,7 @@ evaluate_tcr_delta_ensemble <- function(cfg, unified_df, delta_data,
       n_patients = n_matched
     ),
     tcr_delta_ensemble = list(
-      model = sprintf("Weighted Average Ensemble (w=%.1f TCR + %.1f Delta)",
+      model = sprintf("Weighted Average Ensemble (nested weight, mean w=%.2f TCR + %.2f Delta)",
                       best_weight, 1 - best_weight),
       auc = combined_auc,
       n_tcr_features = length(tcr_features),
@@ -2184,8 +2604,19 @@ evaluate_tcr_delta_ensemble <- function(cfg, unified_df, delta_data,
       delong_significant = results$delong_significant,
       permutation_p = results$statistics$permutation_test$p_value,
       perfect_separation = perfect_separation,
-      method = "Weighted Average Ensemble (permutation + DeLong)",
-      ensemble_weight = best_weight
+      method = "Weighted Average Ensemble (label permutation + DeLong)",
+      ensemble_weight = best_weight,
+      # Added fields
+      cv_scheme = results$cv_scheme,
+      cv_k = results$cv_k,
+      cv_reps = results$cv_reps,
+      auc_improvement_per_rep_mean = results$auc_improvement_per_rep_mean,
+      auc_improvement_per_rep_sd = results$auc_improvement_per_rep_sd,
+      auc_improvement_prior_weight = results$auc_improvement_prior,
+      permutation_null_mean = results$statistics$permutation_test$null_mean,
+      permutation_null_p95 = results$statistics$permutation_test$null_p95,
+      permutation_p_prior_weight = results$statistics$permutation_test$p_value_prior_weight,
+      tcr_orientation = results$tcr_orientation
     ),
     univariate_delta = univariate_results,
     permutation_test = results$statistics$permutation_test
@@ -2199,9 +2630,10 @@ evaluate_tcr_delta_ensemble <- function(cfg, unified_df, delta_data,
 
   summary_df <- tibble::tibble(
     model = c("TCR-only (Step 6 static)", "Delta-only", "Ensemble (TCR+Delta)"),
-    algorithm = c("Step 6 LOPO predictions (static, not retrained)",
-                  sprintf("Logistic Regression (%d pre-selected)", length(selected_delta_features)),
-                  sprintf("Weighted Average (w=%.1f/%.1f)", best_weight, 1 - best_weight)),
+    algorithm = c("Step 6 out-of-fold predictions (static, not retrained)",
+                  sprintf("Logistic Regression (<=%d selected inside each training fold)",
+                          max_delta_features),
+                  sprintf("Weighted Average (nested weight, mean w=%.2f)", best_weight)),
     n_patients = rep(n_matched, 3),
     cv_auc = c(tcr_matched_auc, delta_only_auc, combined_auc),
     n_features = c(length(tcr_features), length(selected_delta_features),
@@ -2210,7 +2642,21 @@ evaluate_tcr_delta_ensemble <- function(cfg, unified_df, delta_data,
                         paste(selected_delta_features, collapse = ", ")),
     delong_p = c(NA_real_, NA_real_, delong_result$p_value),
     permutation_p = c(NA_real_, NA_real_, perm_p_val),
-    near_perfect_separation = rep(perfect_separation, 3)
+    near_perfect_separation = rep(perfect_separation, 3),
+    # Added columns. cv_auc above is the pooled value from averaged predictions.
+    # These are the per-repeat mean and sd, which is the unbiased estimator here.
+    cv_scheme = rep(results$cv_scheme %||% NA_character_, 3),
+    auc_per_rep_mean = c(results$tcr_auc_per_rep_mean,
+                         results$delta_auc_per_rep_mean,
+                         results$combined_auc_per_rep_mean),
+    auc_per_rep_sd = c(results$tcr_auc_per_rep_sd,
+                       results$delta_auc_per_rep_sd,
+                       results$combined_auc_per_rep_sd),
+    auc_prior_weight = c(NA_real_, NA_real_, results$combined_auc_prior),
+    permutation_null_mean = c(NA_real_, NA_real_,
+                              results$statistics$permutation_test$null_mean %||% NA_real_),
+    permutation_null_p95 = c(NA_real_, NA_real_,
+                             results$statistics$permutation_test$null_p95 %||% NA_real_)
   )
   readr::write_csv(summary_df, file.path(summary_dir, "tcr_delta_model_comparison.csv"))
 
@@ -2607,8 +3053,15 @@ run_longitudinal_analysis <- function(cfg, unified_df) {
                         results$ensemble$combined_auc %||% NA,
                         results$ensemble$ensemble_weight %||% 1,
                         1 - (results$ensemble$ensemble_weight %||% 1)))
-    log_message(sprintf("  AUC improvement: %+.3f",
+    log_message(sprintf("  AUC improvement (pooled): %+.3f",
                         results$ensemble$auc_improvement %||% 0))
+    log_message(sprintf("  AUC improvement (per-repeat): mean %+.3f, sd %.3f",
+                        results$ensemble$auc_improvement_per_rep_mean %||% NA_real_,
+                        results$ensemble$auc_improvement_per_rep_sd %||% NA_real_))
+    log_message(sprintf("  Label permutation p: %.4f (null mean %+.3f, 95th pct %+.3f)",
+                        results$ensemble$statistics$permutation_test$p_value %||% NA_real_,
+                        results$ensemble$statistics$permutation_test$null_mean %||% NA_real_,
+                        results$ensemble$statistics$permutation_test$null_p95 %||% NA_real_))
   }
 
   log_message("=============================================================")

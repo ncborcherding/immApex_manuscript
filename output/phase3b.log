@@ -1,0 +1,14 @@
+Warning message:
+package ‘dplyr’ was built under R version 4.5.2 
+pairs: 93 (44 AR, 49 STA), prep standard on both draws for every patient
+both files present: 93
+delta features built for 85 patients (36 AR, 49 STA) | common depth median 20,000
+
+================ PHASE 3b, DIAGNOSTIC ================
+  AR-at-rejection vs STA-at-6M, delta from D0, depth-matched within patient
+  n = 85 (36 events) | AUC 0.4850 | permutation p = 0.6872 (null mean 0.4863)
+
+  This is a DIAGNOSTIC contrast. It is not prediction, and it is never merged
+  with the prognostic D0 result. F15 could not be evaluated: Sigdel records no
+  draw time for the at-rejection samples, so the timing of the AR draw and the
+  biology of the rejection episode cannot be separated in these data.

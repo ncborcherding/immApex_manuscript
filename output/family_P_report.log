@@ -1,0 +1,239 @@
+Warning messages:
+1: package ‘dplyr’ was built under R version 4.5.2 
+2: package ‘readr’ was built under R version 4.5.2 
+
+================ FAMILY P COHORT GATE ================
+P        n=205 p=42   AUC 0.7337 [0.698, 0.837] p=0.00498 | single in-fold 0.6392 | FAIL
+         multivariate AUC 0.734 >= 0.70; p=0.00498 with AUC 0.734 >= 0.65
+P_abs    n=205 p=33   AUC 0.7352 [0.701, 0.840] p=0.00498 | single in-fold 0.6387 | FAIL
+         multivariate AUC 0.735 >= 0.70; p=0.00498 with AUC 0.735 >= 0.65
+
+reference: T FAIL 0.8334 | V FAIL 0.9951 | J FAIL 0.7046 | N FAIL 0.7201 
+           D PASS 0.5283 | depth PASS 0.5675 | K3 PASS 0.4973 | E_wmean PASS 0.5008
+noise floor: n_nodes alone reads cohort at 0.6497, and depth's single_oof is 0.6439,
+so any feature roughly monotone in graph size inherits cohort AUC around 0.65.
+
+---- per-feature cohort AUC, overlap with N and T, and size share ----
+                           feature cohort_auc                    best_T
+    res0.01_max_community_fraction     0.6858                   density
+     res0.05_paga_max_connectivity     0.6657                   density
+     res0.25_paga_max_connectivity     0.6657                   density
+     res0.01_paga_max_connectivity     0.6653                   density
+    res0.01_community_size_entropy     0.6637                 max_kcore
+                     nmi_0.05_0.25     0.6500                 sd_degree
+             res0.25_n_communities     0.6494                 sd_degree
+              res0.25_paga_n_edges     0.6494                 sd_degree
+             res0.05_n_communities     0.6479                 sd_degree
+  res0.25_community_degree_entropy     0.6479            degree_entropy
+       res0.05_community_size_gini     0.6477            degree_entropy
+       res0.01_community_size_gini     0.6464            degree_entropy
+              res0.01_paga_n_edges     0.6458                 sd_degree
+              res0.05_paga_n_edges     0.6458                 sd_degree
+             res0.01_n_communities     0.6453                 sd_degree
+       res0.25_community_size_gini     0.6447            degree_entropy
+    res0.25_community_size_entropy     0.6445                 sd_degree
+              res0.25_paga_density     0.6430                 max_kcore
+    res0.05_community_size_entropy     0.6392                 sd_degree
+ res0.05_mean_community_clustering     0.6378            degree_entropy
+                     ari_0.01_0.05     0.6355         global_clust_coef
+  res0.01_community_degree_entropy     0.6333               mean_degree
+ res0.25_mean_community_clustering     0.6329 mean_local_clust_weighted
+ res0.01_mean_community_clustering     0.6315            degree_entropy
+              res0.05_paga_density     0.6212                mean_kcore
+    res0.01_paga_mean_connectivity     0.6192                   density
+    res0.05_max_community_fraction     0.6065                   density
+  res0.01_inter_community_fraction     0.6041                 sd_degree
+                     nmi_0.01_0.25     0.5991                 sd_degree
+  res0.25_inter_community_fraction     0.5867         global_clust_coef
+                res0.25_modularity     0.5825         global_clust_coef
+    res0.05_paga_mean_connectivity     0.5802             n_communities
+              res0.01_paga_density     0.5714               sd_strength
+                     nmi_0.01_0.05     0.5692                 sd_degree
+                     ari_0.05_0.25     0.5678         global_clust_coef
+  res0.05_inter_community_fraction     0.5475         global_clust_coef
+                     ari_0.01_0.25     0.5445         global_clust_coef
+                res0.01_modularity     0.5399                modularity
+                res0.05_modularity     0.5373         global_clust_coef
+    res0.25_paga_mean_connectivity     0.5332             n_communities
+    res0.25_max_community_fraction     0.5201                   density
+  res0.05_community_degree_entropy     0.5123                 sd_degree
+ max_abs_r_T               best_N max_abs_r_N                      stem   block
+       0.549    r001_frac_largest       1.000    max_community_fraction shared5
+       1.000              density       1.000     paga_max_connectivity    new7
+       1.000              density       1.000     paga_max_connectivity    new7
+       1.000              density       1.000     paga_max_connectivity    new7
+       0.898    r001_size_entropy       1.000    community_size_entropy shared5
+       0.986              n_edges       0.985             nmi_0.05_0.25   other
+       0.989               r025_K       1.000             n_communities shared5
+       0.991               r025_K       0.999              paga_n_edges    new7
+       0.987               r005_K       1.000             n_communities shared5
+       0.991        median_degree       0.993  community_degree_entropy    new7
+       0.992       r005_size_gini       1.000       community_size_gini shared5
+       0.989       r001_size_gini       1.000       community_size_gini shared5
+       0.983               r001_K       0.999              paga_n_edges    new7
+       0.987               r025_K       0.999              paga_n_edges    new7
+       0.987               r001_K       1.000             n_communities shared5
+       0.993       r025_size_gini       1.000       community_size_gini shared5
+       0.947    r025_size_entropy       1.000    community_size_entropy shared5
+       0.916               r005_K       0.943              paga_density    new7
+       0.898    r005_size_entropy       1.000    community_size_entropy shared5
+       0.915       r025_size_gini       0.941 mean_community_clustering    new7
+       0.551               r005_Q       0.592             ari_0.01_0.05   other
+       0.812 degree_assortativity       0.849  community_degree_entropy    new7
+       0.960       r025_size_gini       0.828 mean_community_clustering    new7
+       0.944       r025_size_gini       0.957 mean_community_clustering    new7
+       0.831 degree_assortativity       0.852              paga_density    new7
+       0.748              density       0.748    paga_mean_connectivity    new7
+       0.647    r005_frac_largest       1.000    max_community_fraction shared5
+       0.953           max_degree       0.958  inter_community_fraction    new7
+       0.945               r005_Q       0.949             nmi_0.01_0.25   other
+       0.913               r025_Q       0.998  inter_community_fraction    new7
+       0.913               r025_Q       1.000                modularity shared5
+       0.501        n_communities       0.494    paga_mean_connectivity    new7
+       0.719 degree_assortativity       0.786              paga_density    new7
+       0.900               r025_Q       0.970             nmi_0.01_0.05   other
+       0.733               r025_Q       0.826             ari_0.05_0.25   other
+       0.905               r005_Q       0.992  inter_community_fraction    new7
+       0.779               r025_Q       0.829             ari_0.01_0.25   other
+       0.975               r001_Q       1.000                modularity shared5
+       0.905               r005_Q       1.000                modularity shared5
+       0.608        n_communities       0.614    paga_mean_connectivity    new7
+       0.660    r025_frac_largest       1.000    max_community_fraction shared5
+       0.384               r005_Q       0.384  community_degree_entropy    new7
+ r2_log_nodes rho_nodes
+        0.562    -0.399
+        0.875     0.696
+        0.875     0.696
+        0.876     0.697
+        0.949     0.925
+        0.976    -0.983
+        0.628     0.998
+        0.391     0.998
+        0.651     0.997
+        0.982     0.986
+        0.942     0.981
+        0.919     0.976
+        0.548     0.995
+        0.455     0.996
+        0.537     0.997
+        0.979     0.981
+        0.964     0.968
+        0.716    -0.929
+        0.943     0.928
+        0.808     0.897
+        0.506    -0.314
+        0.224    -0.825
+        0.791     0.745
+        0.744     0.927
+        0.380    -0.840
+        0.701     0.181
+        0.623    -0.511
+        0.910     0.955
+        0.898    -0.934
+        0.908     0.873
+        0.910    -0.871
+        0.486    -0.163
+        0.108    -0.725
+        0.908    -0.902
+        0.704    -0.598
+        0.918     0.891
+        0.603    -0.547
+        0.648    -0.854
+        0.850    -0.877
+        0.164    -0.374
+        0.602    -0.477
+        0.184     0.382
+
+---- redundancy, by block ----
+   block  n auc_med auc_max r2size_med vsT_med vsN_med
+    new7 21  0.6329  0.6657      0.716   0.916   0.957
+   other  6  0.5841  0.6500      0.801   0.840   0.889
+ shared5 15  0.6447  0.6858      0.850   0.947   1.000
+
+---- the correctness check: the 15 shared scalars must BE family N ----
+                        feature            best_N max_abs_r_N
+ res0.01_max_community_fraction r001_frac_largest           1
+ res0.01_community_size_entropy r001_size_entropy           1
+          res0.25_n_communities            r025_K           1
+          res0.05_n_communities            r005_K           1
+    res0.05_community_size_gini    r005_size_gini           1
+    res0.01_community_size_gini    r001_size_gini           1
+          res0.01_n_communities            r001_K           1
+    res0.25_community_size_gini    r025_size_gini           1
+ res0.25_community_size_entropy r025_size_entropy           1
+ res0.05_community_size_entropy r005_size_entropy           1
+ res0.05_max_community_fraction r005_frac_largest           1
+             res0.25_modularity            r025_Q           1
+             res0.01_modularity            r001_Q           1
+             res0.05_modularity            r005_Q           1
+ res0.25_max_community_fraction r025_frac_largest           1
+  15 of 15 shared scalars reach |rho| >= 0.999 against family N
+
+---- the question this phase exists for: the seven NEW scalars ----
+                           feature cohort_auc max_abs_r_N max_abs_r_T
+     res0.05_paga_max_connectivity     0.6657       1.000       1.000
+     res0.25_paga_max_connectivity     0.6657       1.000       1.000
+     res0.01_paga_max_connectivity     0.6653       1.000       1.000
+              res0.25_paga_n_edges     0.6494       0.999       0.991
+  res0.25_community_degree_entropy     0.6479       0.993       0.991
+              res0.01_paga_n_edges     0.6458       0.999       0.983
+              res0.05_paga_n_edges     0.6458       0.999       0.987
+              res0.25_paga_density     0.6430       0.943       0.916
+ res0.05_mean_community_clustering     0.6378       0.941       0.915
+  res0.01_community_degree_entropy     0.6333       0.849       0.812
+ res0.25_mean_community_clustering     0.6329       0.828       0.960
+ res0.01_mean_community_clustering     0.6315       0.957       0.944
+              res0.05_paga_density     0.6212       0.852       0.831
+    res0.01_paga_mean_connectivity     0.6192       0.748       0.748
+  res0.01_inter_community_fraction     0.6041       0.958       0.953
+  res0.25_inter_community_fraction     0.5867       0.998       0.913
+    res0.05_paga_mean_connectivity     0.5802       0.494       0.501
+              res0.01_paga_density     0.5714       0.786       0.719
+  res0.05_inter_community_fraction     0.5475       0.992       0.905
+    res0.25_paga_mean_connectivity     0.5332       0.614       0.608
+  res0.05_community_degree_entropy     0.5123       0.384       0.384
+ r2_log_nodes rho_nodes
+        0.875     0.696
+        0.875     0.696
+        0.876     0.697
+        0.391     0.998
+        0.982     0.986
+        0.548     0.995
+        0.455     0.996
+        0.716    -0.929
+        0.808     0.897
+        0.224    -0.825
+        0.791     0.745
+        0.744     0.927
+        0.380    -0.840
+        0.701     0.181
+        0.910     0.955
+        0.908     0.873
+        0.486    -0.163
+        0.108    -0.725
+        0.918     0.891
+        0.164    -0.374
+        0.184     0.382
+
+  of 21 new scalars: 0 reach cohort AUC 0.70, 3 clear 0.65, 15 clear 0.60
+  3 are below |rho| 0.70 against BOTH family N and family T, and below R^2 0.50 on size
+  genuinely independent of N, T and size:
+                          feature cohort_auc max_abs_r_N max_abs_r_T
+   res0.05_paga_mean_connectivity     0.5802       0.494       0.501
+   res0.25_paga_mean_connectivity     0.5332       0.614       0.608
+ res0.05_community_degree_entropy     0.5123       0.384       0.384
+ r2_log_nodes rho_nodes
+        0.486    -0.163
+        0.164    -0.374
+        0.184     0.382
+
+---- G13 / P_rare: did rarefaction flatten the size gradient? ----
+                   quantity   n median  min    max    CV
+ native distinct clonotypes 175  66255 9989 381147 0.679
+       rarefied graph nodes 175  14517 2845  18066 0.226
+  CV reduction 3.00x | 30 of 205 units dropped at the 20,000-template floor
+  That subset is OUTCOME-SELECTED. No outcome label is read here.
+
+build: 205 samples, 160.2 min of feature time, slowest AR_073 at 715s (79,602,232 edges)
+
+wrote output/Summaries/Gates/family_P_report.rds

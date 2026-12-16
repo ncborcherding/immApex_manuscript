@@ -1,0 +1,11 @@
+quantity,effect_Sigdel_SD,auc,vs_ceiling,source
+OBSERVED Sigdel AR-vs-STA contrast,0.464,0.629,0.64,"measured, n=122"
+REQUIRED of Hispanic acting alone,1.785,0.897,2.44,requirement
+REQUIRED of CMV-naive acting alone,1.856,0.905,2.54,requirement
+REQUIRED of sex acting alone,2.018,0.923,2.76,requirement
+REQUIRED of paediatric status acting alone,4.735,1,6.48,requirement
+"REQUIRED, largest component of the joint min-norm config, no age deduction",0.589,0.662,0.81,requirement
+"REQUIRED, largest component of the joint min-norm config, 33.6% age deduction",0.391,0.609,0.54,requirement
+CEILING: largest covariate effect measured in Sanders (induction Simulect),0.73,0.697,1,"measured, n=53, p=0.0011"
+median covariate effect measured in Sanders (9 covariates),0.158,0.544,0.22,"measured, n=53"
+"age across the 10.4-year gap, marginal slope",0.164,0.546,0.22,"transported, slope p=0.045"

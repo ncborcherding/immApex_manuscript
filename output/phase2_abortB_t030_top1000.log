@@ -1,0 +1,62 @@
+Warning messages:
+1: package ‘dplyr’ was built under R version 4.5.2 
+2: package ‘readr’ was built under R version 4.5.2 
+=== abort B: coarse cost geometry, 181,544-node reference ===
+reference built in 40.1 min, 186,674,133 edges, 835 components
+components 835 | giant 180,708 (99.5%) | n_other floor 834 | limit 1,250
+component-count form of abort B: FEASIBLE, searching for r*
+  res 1e-05      K 1,328     (294 s)
+    K_giant 494      n_other 834      m 0.59  
+  res 0.0001     K 3,332     (285 s)
+    K_giant 2,498    n_other 834      m 3.00  
+  res 0.001      K 5,569     (252 s)
+    K_giant 4,735    n_other 834      m 5.68  (over the K cap)
+NO COMPLIANT r*: best m reached is 5.68 against the required 3.00
+r* = 0.001  ->  K = 5,569  (K_giant 4,735, n_other 834, m 5.68, 3 probes)
+community size: min 1  median 1  max 73,739  | singletons 4,889
+coarse graph: 835 components, giant 4,735, 6,332 inter-community edges
+materialising the dense coarse cost at K = 5,569 ...
+coarse cost in 131 s
+
+==================== ABORT B (G5) ====================
+  reference         181,544 nodes, 186,674,133 edges, threshold 0.30, top_k 1000
+  isolated nodes    832 (0.5%) | fine components 835
+  K floor           835  (one community per component, any r)
+  r*                0.001  ->  K = 5,569   <- NO COMPLIANT r* EXISTS
+  rule              K_giant >= 3.0 x n_other, K <= 5,000
+  m reached         5.68  (K_giant 4,735 / n_other 834)  <- complies
+  component form    n_other floor 834 vs limit 1,250 -> FEASIBLE
+  mean comm size    38.2 nodes in the giant
+  closed form check 1 - m^2/(m+1)^2 = 0.2771 vs measured 0.2771
+  coarse components 835 (giant 4,735 of 5,569 communities)
+  verification      CONFIRMED (8,592,702 far entries, both routes agree)
+  finite distances  min 0.000  median 3.000  max 3.000 | far 6.000
+  epsilon floor     max(C)/700 = 0.0086
+
+  mean(C == 2*max(finite))        0.2771   <- the pre-registered stat
+  same, off-diagonal only         0.2771
+  closed form                     1 - sum_c K_c^2 / K^2, and
+    coarse components == fine components   CONFIRMED (the bijection holds)
+    communities in the giant component     4,735
+    communities elsewhere (one per island) 834
+    to clear 0.5 the giant would need      > 2,014 communities
+    giant component holds                  180,708 nodes
+    => mean community size needed          89.7 nodes
+
+  best frac_far any admissible partition reaches, by cap on K:
+    K cap     feasible  best frac  K_giant   mean size   dense cost
+    5,000     yes       0.3057     4,166     43.4 nodes  0.19 GB
+    20,000    yes       0.0817     19,166    9.4 nodes   2.98 GB
+    50,000    yes       0.0331     49,166    3.7 nodes   18.63 GB
+  A cap that clears 0.5 only by driving mean community size toward 1 has
+  abandoned the abstraction: coarse = TRUE exists to avoid that dense cost.
+
+  rule: fraction > 0.5  =>  the cost carries no geometry
+  ABORT B: CLEAR (0.2771 against the 0.50 rule)
+
+  Separately, and independently of the 0.5 rule: the plan's coarse
+  recipe is infeasible here.  K cannot go below 835, so
+  stopifnot(K <= 5000) and the K ~ 2000 target both fail on the
+  reference's component structure, not on tuning.
+
+wrote output/Summaries/Gates/phase2_abortB_top1000_t030.rds

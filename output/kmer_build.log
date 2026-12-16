@@ -1,0 +1,7 @@
+Warning messages:
+1: package ‘dplyr’ was built under R version 4.5.2 
+2: package ‘readr’ was built under R version 4.5.2 
+k-mer build: Sanders 54, Sigdel 151, total 205 (target 205)
+  205/205 built in 0.1 min
+  dropping 5 constant k-mers
+wrote output/Objects/Features/kmer3_trimmed.rds : 205 x 7995

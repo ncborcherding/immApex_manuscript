@@ -1,0 +1,58 @@
+Warning messages:
+1: package ‘dplyr’ was built under R version 4.5.2 
+2: package ‘readr’ was built under R version 4.5.2 
+units: 205 (Sanders 54, Sigdel 151)
+# A tibble: 4 × 3
+   band     n cores
+  <int> <int> <int>
+1     1    11     3
+2     2    47    10
+3     3    81    16
+4     4    66    20
+band 1: 11 samples on 3 cores (max 79,602,232 edges) ...
+band 1 done in 17.9 min
+band 2: 47 samples on 10 cores (max 19,945,680 edges) ...
+band 2 done in 7.5 min
+band 3: 81 samples on 16 cores (max 4,915,954 edges) ...
+band 3 done in 2.8 min
+band 4: 66 samples on 20 cores (max 987,756 edges) ...
+band 4 done in 0.3 min
+
+=============== G3: degeneracy ===============
+  resolution n_rows n_degenerate K_min K_med K_max
+1       0.01    205            0    22  3625 19970
+2       0.05    205            0    22  5671 21880
+3       0.25    205            0    23  9314 40052
+
+  no resolution is degenerate for any row; the full grid stands
+
+==================== family P built ====================
+X: 205 x 42
+edge counts reproduce unified_graph_metrics: 205 / 205
+
+columns with non-finite values:
+  none
+
+rows with any non-finite: 0
+total feature time: 160.2 min | slowest sample AR_073 at 715s
+
+=============== overlap check vs family N ===============
+  res0.01_n_communities              vs r001_K                  max |diff| 0  rel 0
+  res0.01_modularity                 vs r001_Q                  max |diff| 0  rel 0
+  res0.01_community_size_entropy     vs r001_size_entropy       max |diff| 0  rel 0
+  res0.01_community_size_gini        vs r001_size_gini          max |diff| 0  rel 0
+  res0.01_max_community_fraction     vs r001_frac_largest       max |diff| 0  rel 0
+  res0.05_n_communities              vs r005_K                  max |diff| 0  rel 0
+  res0.05_modularity                 vs r005_Q                  max |diff| 0  rel 0
+  res0.05_community_size_entropy     vs r005_size_entropy       max |diff| 0  rel 0
+  res0.05_community_size_gini        vs r005_size_gini          max |diff| 0  rel 0
+  res0.05_max_community_fraction     vs r005_frac_largest       max |diff| 0  rel 0
+  res0.25_n_communities              vs r025_K                  max |diff| 0  rel 0
+  res0.25_modularity                 vs r025_Q                  max |diff| 0  rel 0
+  res0.25_community_size_entropy     vs r025_size_entropy       max |diff| 0  rel 0
+  res0.25_community_size_gini        vs r025_size_gini          max |diff| 0  rel 0
+  res0.25_max_community_fraction     vs r025_frac_largest       max |diff| 0  rel 0
+
+  worst relative difference across all 15 shared scalars: 0 -> IDENTICAL partitions
+
+wrote output/Objects/Features/family_P.rds

@@ -1,0 +1,16 @@
+Warning messages:
+1: package ‘dplyr’ was built under R version 4.5.2 
+2: package ‘readr’ was built under R version 4.5.2 
+floor 2500: n = 138 (62 events, 44.9%) | floor 20000 was 122 (53, 43.4%)
+
+  C(depth+D)     = 0.4782
+  C(depth+D+E)   = 0.7009
+  Delta_E        = +0.2227   (floor 20000 gave +0.0743)
+  permutation p  = 0.0020 (null mean +0.0043 sd 0.0216)
+
+(cohort gate at floor 2500 not re-run: Sanders corpus is unchanged at 20000, so the
+ comparison would mix floors. The 20000 gate result stands for the gate question.)
+
+================ VERDICT ================
+Error: unexpected 'else' in "else"
+Execution halted

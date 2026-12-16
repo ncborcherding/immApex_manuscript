@@ -14,3 +14,6 @@ output/Summaries/QC/samples_below_threshold.csv
 .Rhistory
 /data/VDJdb
 /data/Sigdel2022
+/data/Fu_2026/sampleExport.2026-12-15_19-16-29
+/data/Savage_2020/sampleExport.2026-12-15_19-20-33
+output/Objects/ESM/emb_cache.npz

@@ -1,0 +1,15 @@
+Warning messages:
+1: package ‘dplyr’ was built under R version 4.5.2 
+2: package ‘readr’ was built under R version 4.5.2 
+family E: 175 patients (122 Sigdel / 53 Sanders), 1440 features, all finite, range -1.743 to 6.309
+
+  E_wmean   480 feat | AUC 0.5008 [0.495, 0.676] p 0.0149  | single in-fold 0.532 | PASS
+  E_umean   480 feat | AUC 0.8858 [0.840, 0.946] p 0.00498 | single in-fold 0.843 | FAIL
+  E_sd      480 feat | AUC 0.8100 [0.776, 0.902] p 0.00498 | single in-fold 0.712 | FAIL
+  E_all    1440 feat | AUC 0.8805 [0.841, 0.943] p 0.00498 | single in-fold 0.843 | FAIL
+
+================ PHASE 4 GATE ================
+  primary block (abundance-weighted mean): PASS
+  -> an outcome model on E_wmean is permitted. Pre-stated expectation: no outcome signal.
+
+wrote output/Summaries/Gates/cohort_gate_registry.csv

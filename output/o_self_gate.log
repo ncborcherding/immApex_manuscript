@@ -1,0 +1,90 @@
+Warning messages:
+1: package ‘dplyr’ was built under R version 4.5.2 
+2: package ‘readr’ was built under R version 4.5.2 
+3: package ‘yaml’ was built under R version 4.5.2 
+4: package ‘digest’ was built under R version 4.5.2 
+spec: thr 0.30 | proj 0.20 | top_k 500 | margin 3.0 | K cap 5000
+abort B' CLEAR: frac_far 0.4339 | r* 0.000205353 | K 2439 | m 3.038
+G9 PASS: shrinkage_hat 0.0149 -> fail_auc_nested 0.6851 (and 0.70)
+standing calibration OK (T/V/J/K3)
+units 205 | query union 93,726 unique sequences
+building the all-pairs neighbourhood at 0.20 (once) ...
+  5,343,142 edges in 5.2 min
+VERIFY: lookup vs the direct stringdist projection on one fold ...
+  direct search 545.8 s
+
+  matched-or-not agreement   1.0000
+  identical index            0.9603
+  max |distance difference|  0  <- must be 0: same nearest distance
+  VERIFIED: the lookup is exact.
+           used  (Mb) gc trigger  (Mb) limit (Mb)  max used  (Mb)
+Ncells  7404770 395.5   14147345 755.6         NA   9256854 494.4
+Vcells 36437063 278.0  119153393 909.1     921600 119090620 908.6
+building screen_X on an all-rows reference (descriptive only) ...
+  ref 93,726 nodes | K 2,439 m 3.04 frac_far 0.434 | mass_unmatched med 0.000
+
+=============== STAGE 1: reps = 2 ===============
+  [O_self/cohort] NESTED n=205 (151/54) | k=5 reps=2 | featurising 10 folds ...
+     r01_k01  n_train 163  cached  485s  ref 75,551 nodes | K 2,041 m 2.63 frac_far 0.475 | mass_unmatched med 0.000
+     r01_k02  n_train 164  cached  518s  ref 75,302 nodes | K 2,006 m 2.54 frac_far 0.485 | mass_unmatched med 0.000
+     r01_k03  n_train 164  cached  506s  ref 75,984 nodes | K 1,948 m 2.69 frac_far 0.468 | mass_unmatched med 0.000
+     r01_k04  n_train 164  cached  512s  ref 75,690 nodes | K 1,969 m 2.61 frac_far 0.477 | mass_unmatched med 0.000
+     r01_k05  n_train 165  cached  487s  ref 75,766 nodes | K 1,921 m 2.57 frac_far 0.482 | mass_unmatched med 0.000
+     r02_k01  n_train 163  cached  499s  ref 74,979 nodes | K 1,982 m 2.50 frac_far 0.489 | mass_unmatched med 0.000
+     r02_k02  n_train 164  cached  492s  ref 75,925 nodes | K 1,992 m 2.60 frac_far 0.479 | mass_unmatched med 0.000
+     r02_k03  n_train 164  cached  511s  ref 75,528 nodes | K 2,005 m 2.55 frac_far 0.483 | mass_unmatched med 0.000
+     r02_k04  n_train 164  cached  529s  ref 75,678 nodes | K 1,971 m 2.73 frac_far 0.465 | mass_unmatched med 0.000
+     r02_k05  n_train 165  cached  533s  ref 76,197 nodes | K 1,924 m 2.60 frac_far 0.479 | mass_unmatched med 0.000
+     point estimate ...
+     permutation null (200, within_fold, folds frozen) ...
+     per-feature screen (screen_X, all rows, descriptive) ...
+     single-feature, selected in-fold ...
+
+  AUC 0.5121 | binding threshold 0.6851 | margin 0.1730 vs 3*sd/sqrt(2) = 0.0118
+  margin clears the noise -> verdict recorded at stage 1
+
+================ G7 / FAMILY O GATE ================
+  O_self  11 feat | n 205 | NESTED AUC 0.5121 [0.414, 0.593] | p 0.00498
+          single in-fold 0.4910 | sd_rep 0.0056 | stage 1 | reps 2
+          thresholds: pre-registered 0.70, shrinkage-corrected 0.6851
+  VERDICT: PASS
+          below both thresholds: 0.70 and the shrinkage-corrected 0.685
+
+---- per-fold reference stability (G17 / the verification list) ----
+      fold n_train n_ref_nodes n_ref_edges n_components    K K_giant n_other
+1  r01_k01     163       75551    36859130          563 2041    1479     562
+2  r01_k02     164       75302    38219119          567 2006    1440     566
+3  r01_k03     164       75984    38141453          529 1948    1420     528
+4  r01_k04     164       75690    38078955          546 1969    1424     545
+5  r01_k05     165       75766    38153270          539 1921    1383     538
+6  r02_k01     163       74979    37621656          567 1982    1416     566
+7  r02_k02     164       75925    37526607          555 1992    1438     554
+8  r02_k03     164       75528    37713863          565 2005    1441     564
+9  r02_k04     164       75678    37996211          530 1971    1442     529
+10 r02_k05     165       76197    38621402          536 1924    1389     535
+        m frac_far proj_rate mass_unmatched    secs
+1  2.6317   0.4748    0.9814              0 484.644
+2  2.5442   0.4846    0.9795              0 517.626
+3  2.6894   0.4685    0.9806              0 506.455
+4  2.6128   0.4768    0.9798              0 512.290
+5  2.5706   0.4815    0.9799              0 487.027
+6  2.5018   0.4894    0.9791              0 498.588
+7  2.5957   0.4787    0.9813              0 491.661
+8  2.5550   0.4833    0.9814              0 511.214
+9  2.7259   0.4646    0.9795              0 529.325
+10 2.5963   0.4787    0.9802              0 533.375
+
+  n_ref_nodes range 1.02x (G17 wants < 2x)
+  m = K_giant/n_other range 1.09x (G17 wants < 2x)
+  frac_far max 0.4894 (every fold must stay under 0.50)
+  median mass_unmatched max 0.0000 (G6 wants <= 0.25)
+
+  G17 fold stability  OK
+  G6  coverage        OK
+  G5' per-fold geom   OK
+
+  O_self is PASS. O_land may now run (pre-stated to FAIL on reference
+  composition at 74% Sigdel; per G8 that FAIL is uninformative).
+
+wrote cohort_gate_registry.csv, family_O_gate_detail.rds,
+      family_O_fold_diagnostics.csv

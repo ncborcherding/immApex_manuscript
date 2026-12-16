@@ -1,0 +1,26 @@
+Warning messages:
+1: package ‘dplyr’ was built under R version 4.5.2 
+2: package ‘readr’ was built under R version 4.5.2 
+=== union: top-2000 per patient, depth 20,000 ===
+units: 205 (Sanders 54, Sigdel 151)
+pulling top-2000 per patient on 12 cores ...
+pull done in 0.3 min
+wrote output/Objects/family_O_pull_top2000.rds
+
+============ union size, the quantity abort A turns on ============
+top_k              rows    unique, 205    unique, 164
+500             101,687         93,726         75,773
+1000            200,259        181,544        147,059
+2000            389,913        358,939        290,093
+
+The plan assumed 164 x 2000 -> ~150k unique (46% unique).  P2.1's own
+measurements say 85-92% unique at top-1000 and top-5000, so that figure
+was an underestimate.  Abort A is read against the MEASURED union.
+
+measured cost basis: 58.9 s at 40,000 sequences, threshold 0.20,
+filter_v = FALSE.  n^2 projection for each top_k, per fold:
+  top_k 500    75,773 unique  ->  3.5 min projected
+  top_k 1000   147,059 unique  ->  13.3 min projected
+  top_k 2000   290,093 unique  ->  51.6 min projected
+
+wrote output/Summaries/Gates/phase2_union_sizes.csv

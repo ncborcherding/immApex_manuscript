@@ -1,0 +1,22 @@
+Warning messages:
+1: package ‘dplyr’ was built under R version 4.5.2 
+2: package ‘purrr’ was built under R version 4.5.2 
+3: package ‘tidyr’ was built under R version 4.5.2 
+4: package ‘readr’ was built under R version 4.5.2 
+
+==== WRITTEN | 297 files, 297 ok ====
+column                         before      after    changed
+CD4_DRTC_fraction           297/297    297/297         0
+CD8_DRTC_fraction           290/297    290/297         0
+CD4_DRTC_connectivity       236/297    236/297         0
+CD8_DRTC_connectivity       230/297    230/297         0
+assortativity_drtc          265/297    265/297         0
+mix_drtc_drtc               265/297    297/297        32
+mix_drtc_nond               265/297    297/297        32
+EBV_viral_fraction          297/297    297/297       140
+CMV_viral_fraction          297/297    297/297       189
+EBV_viral_connectivity      297/297    168/297       219
+CMV_viral_connectivity      297/297    173/297       243
+assortativity_viral         211/297    246/297        35
+mix_viral_viral             211/297    297/297        86
+mix_viral_nonv              211/297    297/297        86

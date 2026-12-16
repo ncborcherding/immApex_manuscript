@@ -1,0 +1,12 @@
+Warning messages:
+1: package ‘dplyr’ was built under R version 4.5.2 
+2: package ‘readr’ was built under R version 4.5.2 
+gate: E_wmean, depth, D eligible. E_umean, E_sd, E_all blocked.
+
+n = 122 (53 events, 43.4%) | was 151 (73, 48.3%) before the depth floor
+features: 2 depth (forced), 11 Family D, 480 ESM wmean
+
+Error in matrix(NA_real_, nrow = length(tr), ncol = length(topo_cols),  : 
+  length of 'dimnames' [2] not equal to array extent
+Calls: build_fold_cache -> lapply -> FUN -> residualize_in_fold -> matrix
+Execution halted

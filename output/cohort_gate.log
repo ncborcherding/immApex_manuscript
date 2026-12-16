@@ -1,0 +1,35 @@
+Warning messages:
+1: package ‘dplyr’ was built under R version 4.5.2 
+2: package ‘readr’ was built under R version 4.5.2 
+3: package ‘yaml’ was built under R version 4.5.2 
+units: Sanders 54, Sigdel working 151 (holdout excluded)
+
+=== family T: baseline graph topology ===
+  205 rows x 21 features
+  [T/cohort] n=205 (151/54), p=21 | point estimate ...
+     AUC 0.8334 [0.785, 0.906] | permutation null (200 x 5 reps) ...
+     per-feature screen ...
+  -> AUC 0.8334 [0.785,0.906] p=0.00498 | top feature mean_edge_weight 0.723 (p=0.0005) | FAIL (target FAIL) OK
+
+=== family V: V-gene usage, CLR ===
+  205 rows x 55 features
+  [V/cohort] n=205 (151/54), p=55 | point estimate ...
+     AUC 0.9951 [0.990, 1.000] | permutation null (200 x 5 reps) ...
+     per-feature screen ...
+  -> AUC 0.9951 [0.990,1.000] p=0.00498 | top feature TCRBV11-02 0.988 (p=0.0005) | FAIL (target FAIL) OK
+
+=== family J: J-gene usage, CLR ===
+  205 rows x 13 features
+  [J/cohort] n=205 (151/54), p=13 | point estimate ...
+     AUC 0.7046 [0.663, 0.814] | permutation null (200 x 5 reps) ...
+     per-feature screen ...
+  -> AUC 0.7046 [0.663,0.814] p=0.00498 | top feature TCRBJ01-03 0.746 (p=0.0005) | FAIL (target CONDITIONAL) *** MISMATCH ***
+
+================ CALIBRATION ================
+  T   baseline graph topology    AUC 0.8334  verdict FAIL        target FAIL        OK
+  V   V-gene usage, CLR          AUC 0.9951  verdict FAIL        target FAIL        OK
+  J   J-gene usage, CLR          AUC 0.7046  verdict FAIL        target CONDITIONAL MISMATCH
+
+CALIBRATION FAILED. The thresholds are wrong. Do NOT gate anything new until this is resolved.
+
+wrote output/Summaries/Gates/cohort_gate_registry.csv

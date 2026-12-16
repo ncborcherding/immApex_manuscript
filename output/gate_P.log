@@ -1,0 +1,33 @@
+Warning messages:
+1: package ‘dplyr’ was built under R version 4.5.2 
+2: package ‘readr’ was built under R version 4.5.2 
+calibration precondition: T/V/J/K3 all OK (T 0.8334, V 0.9951, J 0.7046, K3 0.4973)
+
+=== P: immNephila PAGA abstraction, 3 CPM resolutions ===
+  205 rows x 42 features (Sanders 54 / Sigdel 151)
+  [P/cohort] n=205 (151/54), p=42 | point estimate ...
+     AUC 0.7337 [0.698, 0.837] | permutation null (200 x 5 reps) ...
+     per-feature screen ...
+     single-feature, selected in-fold ...
+  -> AUC 0.7337 [0.698, 0.837] p=0.00498 | single in-fold 0.6392 | FAIL
+
+=== P_abs: family P minus the 9 size-determined community scalars ===
+  P_abs: dropping 9 size-determined columns: res0.01_n_communities, res0.01_community_size_entropy, res0.01_community_size_gini, res0.05_n_communities, res0.05_community_size_entropy, res0.05_community_size_gini, res0.25_n_communities, res0.25_community_size_entropy, res0.25_community_size_gini
+  205 rows x 33 features (Sanders 54 / Sigdel 151)
+  [P_abs/cohort] n=205 (151/54), p=33 | point estimate ...
+     AUC 0.7352 [0.701, 0.840] | permutation null (200 x 5 reps) ...
+     per-feature screen ...
+     single-feature, selected in-fold ...
+  -> AUC 0.7352 [0.701, 0.840] p=0.00498 | single in-fold 0.6387 | FAIL
+
+================ G2 / PHASE 1 GATE ================
+  P         42 feat | n 205 | AUC 0.7337 [0.698, 0.837] | single 0.6392 | FAIL
+          multivariate AUC 0.734 >= 0.70; p=0.00498 with AUC 0.734 >= 0.65
+  P_abs     33 feat | n 205 | AUC 0.7352 [0.701, 0.840] | single 0.6387 | FAIL
+          multivariate AUC 0.735 >= 0.70; p=0.00498 with AUC 0.735 >= 0.65
+
+  NO ARM PASSES. No outcome AUC is computed for family P at all.
+  Computing one and caveating it is how 0.808 happened.
+
+wrote output/Summaries/Gates/cohort_gate_registry.csv
+     output/Summaries/Gates/family_P_gate_detail.rds

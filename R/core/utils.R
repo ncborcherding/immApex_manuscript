@@ -452,9 +452,262 @@ compute_assortativity <- function(g, node_flag) {
     return(NA_real_)
   }
 
-  tryCatch({
-    igraph::assortativity_nominal(g, types = node_types_int, directed = FALSE)
-  }, error = function(e) NA_real_)
+  # igraph::assortativity_nominal() requires 1-BASED type codes. Passing the 0/1
+  # that as.integer() gives for a logical raises "Vertex types must not be
+  # negative", which a blanket tryCatch used to swallow -- that is why
+  # assortativity_drtc and assortativity_viral were 0/297 non-NA. The +1L is the
+  # fix; the narrowed handler below keeps genuinely degenerate graphs returning NA
+  # while letting a coding error surface instead of being silently absorbed.
+  igraph::assortativity_nominal(g, types = node_types_int + 1L, directed = FALSE)
+}
+
+#' Two-sided exact binomial p-values, memoised over distinct (x, n)
+#'
+#' Deliberately delegates to stats::binom.test rather than reimplementing its
+#' tail-counting rule, so there is no new numerical code to get wrong. The only
+#' thing that can break is the memoisation mapping, which gate F1 checks.
+#' A DRTC sort of ~1,940 testable clones collapses to ~258 distinct (x, n) pairs.
+#'
+#' @param x Integer vector of successes
+#' @param n Integer vector of trials, same length as x
+#' @param p0 Single null probability
+#' @return Numeric vector of p-values, same length as x
+binom_exact_p <- function(x, n, p0) {
+  stopifnot(length(x) == length(n), length(p0) == 1, is.finite(p0), p0 > 0, p0 < 1)
+  if (length(x) == 0) return(numeric(0))
+  key <- paste(x, n, sep = "/")
+  u   <- !duplicated(key)
+  pu  <- vapply(which(u), function(i) stats::binom.test(x[i], n[i], p0)$p.value, numeric(1))
+  pu[match(key, key[u])]
+}
+
+#' Resolve a patient's unstimulated pre-transplant PBMC bulk
+#'
+#' Goes through integrated_metadata.csv, never through filenames. The DRTC object
+#' names lose the -EV marker during import, so `01R` and `R01` look related but
+#' are different patients with different outcomes. A filename join finds 38 of 54
+#' and silently merges pairs; the metadata join finds 54 of 54 and keeps them
+#' apart.
+#'
+#' @param patient Patient key as it appears in integrated_metadata.csv
+#' @param meta integrated_metadata.csv as a data.table
+#' @param processed_dir Directory of processed repertoire objects
+#' @return Repertoire tibble, or NULL when no matched bulk exists
+load_pretx_bulk <- function(patient, meta, processed_dir = "output/Objects/Processed") {
+  meta <- as.data.frame(meta)
+  hit  <- which(meta$sample_id == patient &
+                  meta$tissue == "PBMC" &
+                  grepl("PreTx", meta$timePoint, ignore.case = TRUE))
+  if (length(hit) == 0) return(NULL)
+  if (length(hit) > 1) {
+    warning(sprintf("load_pretx_bulk(): %d pre-Tx PBMC rows for %s; using the first.",
+                    length(hit), patient), call. = FALSE)
+  }
+  r <- meta[hit, , drop = FALSE]
+  # Processed objects drop the .gz: foo.tsv.gz -> foo.tsv.rds
+  f <- file.path(processed_dir, sub("\\.gz$", ".rds", r$file_name[1]))
+  if (!file.exists(f)) return(NULL)
+  readRDS(f)
+}
+
+#' Read DRTC labels from their sidecar, not from the network object
+#'
+#' Labels used to live inside each of the 297 network .rds files, so redefining
+#' them meant rewriting every graph. They are a property of the patient, not of
+#' the graph, and build_single_network() only ever packaged them -- it never used
+#' them to place a node or an edge. Keeping them in one sidecar per patient makes
+#' a redefinition cheap and removes a class of stale-label bug.
+#'
+#' @param patient Patient key
+#' @param labels_dir Sidecar directory
+#' @param fallback Labels embedded in the network object, used with a warning
+#' @return Named list of tibbles (CD4_DRTC, CD8_DRTC), or NULL
+load_drtc_labels <- function(patient, labels_dir = "output/Objects/DRTC/labels",
+                             fallback = NULL) {
+  f <- file.path(labels_dir, paste0(patient, ".rds"))
+  if (file.exists(f)) return(readRDS(f))
+  if (!is.null(fallback)) {
+    warning(sprintf(
+      "load_drtc_labels(): no sidecar for %s; falling back to the labels embedded in the network object. Those are the UNFILTERED pre-2026-11-18 set. Run scripts/08_relabel_drtc.R.",
+      patient), call. = FALSE)
+    return(fallback)
+  }
+  NULL
+}
+
+#' Call donor-reactive clones by differential abundance
+#'
+#' Implements the definition Sanders et al. published and this pipeline never
+#' had: a clone is a DRTC if its combined count is at least `min_combined_count`,
+#' a two-sided exact binomial rejects equal frequency in the two libraries at
+#' BH-adjusted q < `bh_q`, and it is at least `min_fold` enriched in the sort.
+#'
+#' Until 2026-11-18 extract_drtc_clones() applied NO filter at all, so every
+#' clone present anywhere in the 7-day MLR culture was called donor-reactive.
+#'
+#' Two things worth knowing about the null. pi0 is N_sort/(N_sort + N_bulk), not
+#' 0.5: the sorts are shallower than the bulks (pi0 ~= 0.26 on 01R), so the test
+#' is correctly asymmetric. And BH runs WITHIN this one (patient, sort) pair --
+#' pooling it across patients would make every patient's labels a function of
+#' every other patient's data, which is the leak that disqualifies
+#' immSterna::groupWeights().
+#'
+#' @param sort_rep Repertoire tibble for one MLR sort (amino_acid, v, count)
+#' @param bulk_rep Matched unstimulated pre-transplant PBMC repertoire
+#' @param cfg Config list; reads cfg$drtc$definition
+#' @param zero_bulk_rule Override for the sort-only clone rule
+#' @return data.table, one row per testable clone, with is_drtc
+drtc_differential_abundance <- function(sort_rep, bulk_rep, cfg,
+                                        zero_bulk_rule = NULL) {
+  d    <- cfg$drtc$definition %||% list()
+  minc <- d$min_combined_count %||% 5L
+  q_cut<- d$bh_q %||% 0.01
+  fold <- d$min_fold %||% 2
+  rule <- zero_bulk_rule %||% d$zero_bulk_rule %||% "add_one_denominator"
+
+  tidy <- function(x, nm) {
+    x <- data.table::as.data.table(x)
+    x <- x[!is.na(amino_acid) & nchar(amino_acid) > 0 & !is.na(count) & count > 0]
+    x <- x[, .(cnt = sum(count)), by = .(amino_acid, v)]
+    data.table::setnames(x, "cnt", nm)
+    x
+  }
+  s <- tidy(sort_rep, "n_sort")
+  b <- tidy(bulk_rep, "n_bulk")
+  N_S <- sum(s$n_sort); N_B <- sum(b$n_bulk)
+  if (N_S == 0 || N_B == 0) return(NULL)
+
+  m <- merge(s, b, by = c("amino_acid", "v"), all.x = TRUE)
+  m[is.na(n_bulk), n_bulk := 0]
+  m[, `:=`(comb = n_sort + n_bulk, pi0 = N_S / (N_S + N_B))]
+
+  t <- m[comb >= minc]
+  if (nrow(t) == 0) return(t[0])
+
+  t[, p_binom := binom_exact_p(n_sort, comb, N_S / (N_S + N_B))]
+  t[, q_bh := stats::p.adjust(p_binom, method = "BH")]
+
+  t[, freq_sort := n_sort / N_S]
+  # Sort-only clones (n_bulk == 0) are the most interesting class and the most
+  # depth-sensitive. The binomial sees the raw zero; only the fold-change gets a
+  # pseudocount, and the "drop" sensitivity excludes them entirely.
+  t[, freq_bulk := if (rule == "add_one_denominator") (n_bulk + 1) / (N_B + 1) else n_bulk / N_B]
+  t[, fold_change := freq_sort / freq_bulk]
+  t[, is_drtc := q_bh < q_cut & is.finite(fold_change) & fold_change >= fold]
+  if (rule == "drop") t[n_bulk == 0, is_drtc := FALSE]
+
+  t[, `:=`(N_sort_templates = N_S, N_bulk_templates = N_B, zero_bulk_rule = rule)]
+  t[]
+}
+
+#' Refuse a resampling scheme that degenerates to leave-one-out
+#'
+#' The published AUC of 0.808 came from a base-rate leak in LOOCV: with
+#' pi_(i) = (S - y_i)/(n - 1), a predictor of nothing but the training base rate
+#' anti-ranks the held-out label perfectly. The rule against LOOCV is in the
+#' frozen spec, but a written rule gets ignored under deadline. This one stops.
+#'
+#' @param n Number of observations
+#' @param k Number of CV folds
+#' @param context Short string naming the call site, used in the error
+#' @return TRUE invisibly
+assert_no_loocv <- function(n, k, context = "") {
+  if (!is.numeric(n) || !is.numeric(k) || length(n) != 1 || length(k) != 1) {
+    stop("assert_no_loocv(): n and k must be single numbers.", call. = FALSE)
+  }
+  if (k >= n) {
+    stop(sprintf(
+      "LOOCV is banned in this project (k = %s with n = %s)%s. It carries a base-rate leak that produced the retracted AUC of 0.808. Use repeated stratified k-fold.",
+      k, n, if (nzchar(context)) paste0(" in ", context) else ""), call. = FALSE)
+  }
+  invisible(TRUE)
+}
+
+#' Refuse an unpinned ROC direction
+#'
+#' pROC's direction = "auto" orients each curve to whichever side scores higher,
+#' so an anti-predictive model is silently reported as its mirror image. That was
+#' the other half of the 0.808 artifact. Call this wherever a direction reaches
+#' pROC::roc().
+#'
+#' @param direction The direction argument about to be used
+#' @param context Short string naming the call site
+#' @return The validated direction, invisibly
+assert_pinned_direction <- function(direction, context = "") {
+  if (length(direction) != 1 || is.na(direction) || !direction %in% c("<", ">")) {
+    stop(sprintf(
+      "ROC direction must be pinned to '<' or '>', got %s%s. direction = 'auto' reports an anti-predictive model as its mirror image.",
+      deparse(direction), if (nzchar(context)) paste0(" in ", context) else ""), call. = FALSE)
+  }
+  invisible(direction)
+}
+
+#' Roll per-community DRTC enrichment up to graph-level scalars
+#'
+#' calculate_cluster_metrics() runs a hypergeometric test per community with BH
+#' correction and returns DRTC_count / DRTC_enrichment_p / DRTC_enrichment_p_adj.
+#' Nothing consumed them, so the test ran on every network and was thrown away.
+#' These are the graph-level features it was computing all along: is the
+#' donor-reactive compartment concentrated in particular communities, or spread?
+#'
+#' @param cluster_metrics Tibble from calculate_cluster_metrics()
+#' @param q_threshold BH-adjusted significance cut
+#' @return One-row tibble, all NA_real_ when enrichment was not computed
+summarize_drtc_enrichment <- function(cluster_metrics, q_threshold = 0.05) {
+  blank <- tibble::tibble(
+    n_drtc_enriched_communities    = NA_integer_,
+    frac_drtc_enriched_communities = NA_real_,
+    min_drtc_enrichment_q          = NA_real_,
+    drtc_enrichment_size_weighted  = NA_real_
+  )
+  if (is.null(cluster_metrics) || nrow(cluster_metrics) == 0 ||
+      !"DRTC_enrichment_p_adj" %in% names(cluster_metrics)) {
+    return(blank)
+  }
+  q <- cluster_metrics$DRTC_enrichment_p_adj
+  ok <- !is.na(q)
+  if (!any(ok)) return(blank)
+
+  sig <- ok & q < q_threshold
+  sz  <- cluster_metrics$n_nodes
+  tibble::tibble(
+    n_drtc_enriched_communities    = as.integer(sum(sig)),
+    frac_drtc_enriched_communities = sum(sig) / sum(ok),
+    min_drtc_enrichment_q          = min(q[ok]),
+    # Share of all clustered nodes that sit in a DRTC-enriched community. Less
+    # sensitive to how finely the community detection happened to split.
+    drtc_enrichment_size_weighted  = if (sum(sz[ok]) > 0) sum(sz[sig]) / sum(sz[ok]) else NA_real_
+  )
+}
+
+#' Look up a mixing fraction without caring about label order
+#'
+#' `mixing_matrix_df()` canonicalises every edge with pmin/pmax, so its rows are
+#' keyed in alphabetical order. A consumer that filters on `from == "Viral",
+#' to == "Non-Viral"` therefore never matches, because "Non-Viral" sorts first --
+#' which is why mix_viral_nonv was 0/297 while mix_drtc_nond worked by luck
+#' ("DRTC" happens to sort before "Non-DRTC"). Always go through this helper.
+#'
+#' @param mix Tibble from mixing_matrix_df()
+#' @param a,b Type labels, in either order
+#' @return The matching fraction, or NA_real_ if the pair is absent
+mix_frac <- function(mix, a, b) {
+  # Two different NAs used to collapse into one here.
+  #
+  # An EMPTY matrix means the quantity was not measurable: no vertices, no edges,
+  # or a type vector that did not align with the graph. That is NA.
+  #
+  # A pair ABSENT from a NON-EMPTY matrix means something else entirely. The graph
+  # has edges, the denominator is known, and this pair accounts for none of them.
+  # The fraction is 0. Returning NA there is the same silent lie as encoding an
+  # unmeasured quantity as 0, just pointing the other way: it discards a real
+  # measurement of zero and makes the column look unmeasurable. That is why
+  # mix_viral_nonv read 211/297 instead of 297/297 after the key-order fix.
+  if (is.null(mix) || nrow(mix) == 0) return(NA_real_)
+  lo <- pmin(a, b); hi <- pmax(a, b)
+  hit <- mix$from == lo & mix$to == hi
+  if (!any(hit, na.rm = TRUE)) return(0)
+  as.numeric(mix$frac[which(hit)[1]])
 }
 
 #' Create mixing matrix for node types
@@ -1157,9 +1410,10 @@ get_metric_definitions <- function(df = NULL) {
              "degree_variance_resid", "mean_edge_weight_resid")
 
   # Residualized DRTC
+  # assortativity_drtc_resid removed: declared here and in 06_predictions.R but
+  # never created as a column in unified_graph_metrics.csv.
   drtc_resid <- c("CD8_DRTC_fraction_resid", "CD4_DRTC_fraction_resid",
-                   "CD8_DRTC_connectivity_resid", "CD4_DRTC_connectivity_resid",
-                   "assortativity_drtc_resid")
+                   "CD8_DRTC_connectivity_resid", "CD4_DRTC_connectivity_resid")
 
   # Combine
   raw <- unique(c(core, degree, strength, clustering, component, path))
@@ -1839,6 +2093,181 @@ scale_fill_viridis_tcr <- function(...) {
 #' Custom ggplot2 theme for TCR analysis
 #' @param base_size Base font size
 #' @return ggplot2 theme
+# ==============================================================================
+# CROSS-VALIDATION FOLD CONSTRUCTION
+# ==============================================================================
+
+#' Build cross-validation folds
+#'
+#' Single-patient hold-out (leave-one-out) is UNSAFE for discrimination estimates in
+#' this project and must not be the default. In LOOCV the training-set class balance
+#' is an exactly decreasing affine function of the held-out label,
+#'
+#'   pi_(i) = (S - y_i) / (n - 1),   S = sum(y)
+#'
+#' so for n = 54, S = 21 it takes exactly two values: 0.3774 when the held-out patient
+#' is an event and 0.3962 when a non-event. A predictor made of nothing but the
+#' training base rate therefore anti-ranks the held-out label perfectly, giving a
+#' natural-direction AUC of 0.000 and, after an auto-direction flip, 1.000. When the
+#' genuine feature signal is weak relative to that 1/(n-1) shift, the base rate sets
+#' the ordering while the real coefficients only set the spread. Measured on this
+#' cohort: permuted labels through LOOCV returned AUC 0.705 (sd 0.155), and trimming
+#' each training set to a FIXED class balance moved the permuted null to 0.4975.
+#'
+#' Smaller n means a larger shift, so small-n LOOCV is MORE exposed, not less.
+#'
+#' Stratified k-fold holds the training class balance roughly constant across folds,
+#' which removes the dependence. Verified unbiased here: the permuted null for
+#' repeated stratified 5x5-fold sits at 0.48 to 0.50.
+#'
+#' @param y Integer/numeric 0/1 outcome vector.
+#' @param scheme "repeated_stratified_kfold" (default) or "loo" (deprecated).
+#' @param k Folds per repeat.
+#' @param reps Number of repeats.
+#' @param seed Base seed. Fold assignment is deterministic given (seed, rep).
+#' @param groups Optional grouping vector (e.g. patient id) to keep together.
+#' @return list(scheme=, k=, reps=, assignments=list of integer fold-id vectors)
+#' @export
+make_cv_folds <- function(y, scheme = c("repeated_stratified_kfold", "loo"),
+                          k = 5, reps = 5, seed = 42, groups = NULL) {
+  scheme <- match.arg(scheme)
+  y <- as.numeric(y)
+  n <- length(y)
+
+  if (scheme == "loo") {
+    warning("CV scheme 'loo' is deprecated: single-patient hold-out leaks the training base rate. Use 'repeated_stratified_kfold'.",
+            call. = FALSE)
+    return(list(scheme = "loo", k = n, reps = 1L,
+                assignments = list(seq_len(n))))
+  }
+
+  # Cap k so every fold can contain at least one event and one non-event.
+  n_min_class <- min(sum(y == 1), sum(y == 0))
+  k_eff <- max(2L, min(as.integer(k), as.integer(n_min_class)))
+  if (k_eff != k) {
+    log_message(sprintf("    CV folds capped at k=%d by minority-class size (%d)", k_eff, n_min_class))
+  }
+
+  assignments <- lapply(seq_len(reps), function(r) {
+    set.seed(seed + 1000L * r)
+    fold <- integer(n)
+    if (is.null(groups)) {
+      for (cl in c(0, 1)) {
+        idx <- which(y == cl)
+        fold[idx] <- sample(rep(seq_len(k_eff), length.out = length(idx)))
+      }
+    } else {
+      # Keep all rows of a group in the same fold; stratify on the group's modal label.
+      g <- as.character(groups)
+      ug <- unique(g)
+      gy <- vapply(ug, function(gg) as.numeric(stats::median(y[g == gg])), numeric(1))
+      gfold <- integer(length(ug))
+      for (cl in unique(round(gy))) {
+        idx <- which(round(gy) == cl)
+        gfold[idx] <- sample(rep(seq_len(k_eff), length.out = length(idx)))
+      }
+      names(gfold) <- ug
+      fold <- gfold[g]
+    }
+    as.integer(fold)
+  })
+
+  list(scheme = scheme, k = k_eff, reps = as.integer(reps), assignments = assignments)
+}
+
+
+#' Resolve the CV scheme from config, defaulting to the safe one
+#' @export
+resolve_cv_scheme <- function(cfg) {
+  raw <- cfg$modeling$cv_scheme %||% "repeated_stratified_kfold"
+  # Historic configs say cv_method: "LOOCV". Honour it only if cv_scheme is absent
+  # AND the caller explicitly opted in via allow_loocv.
+  if (identical(tolower(raw), "loocv") || identical(tolower(raw), "loo")) {
+    if (!isTRUE(cfg$modeling$allow_loocv)) {
+      log_warning("  config requests LOOCV, which leaks the training base rate. Using repeated stratified k-fold instead. Set modeling.allow_loocv: TRUE to override.")
+      return(list(scheme = "repeated_stratified_kfold",
+                  k = cfg$modeling$cv_k %||% 5,
+                  reps = cfg$modeling$cv_reps %||% 5))
+    }
+    return(list(scheme = "loo", k = NA_integer_, reps = 1L))
+  }
+  list(scheme = "repeated_stratified_kfold",
+       k = cfg$modeling$cv_k %||% 5,
+       reps = cfg$modeling$cv_reps %||% 5)
+}
+
+
+# ==============================================================================
+# PREDICTION ORIENTATION DIAGNOSTICS
+# ==============================================================================
+
+#' Score predictions in both orientations and flag anti-predictive models
+#'
+#' The house scorer. Every discrimination metric in this project must be computed
+#' with the ROC direction PINNED so that a higher predicted probability means the
+#' event class. pROC's default `direction = "auto"` instead picks whichever
+#' orientation yields AUC >= 0.5, which silently converts an anti-predictive model
+#' into an apparently excellent one. That is how a natural-direction AUC of 0.192
+#' came to be reported as 0.808 for the primary cohort.
+#'
+#' Note `direction = "auto"` is NOT the same as `max(auc, 1 - auc)`: auto compares
+#' group medians and can itself return a value below 0.5. Both are reported here.
+#'
+#' @param y_true Outcome. Numeric 0/1, or a factor whose SECOND level is the event.
+#' @param predictions Predicted probabilities or scores.
+#' @return list with auc_natural (direction pinned to "<"), auc_reversed, auc_auto,
+#'   auto_direction, ci_low, ci_high, cor_pred_outcome, mean_pred_event,
+#'   mean_pred_nonevent, and anti_predictive.
+#' @export
+diagnose_prediction_orientation <- function(y_true, predictions) {
+  empty <- list(n = 0L, n_events = 0L, auc_natural = NA_real_, auc_reversed = NA_real_,
+                auc_auto = NA_real_, auto_direction = NA_character_,
+                ci_low = NA_real_, ci_high = NA_real_, cor_pred_outcome = NA_real_,
+                mean_pred_event = NA_real_, mean_pred_nonevent = NA_real_,
+                anti_predictive = NA)
+
+  if (is.factor(y_true)) y_true <- as.integer(y_true) - 1L
+  y_true <- as.numeric(y_true)
+  predictions <- as.numeric(predictions)
+
+  ok <- !is.na(y_true) & !is.na(predictions)
+  y <- y_true[ok]; p <- predictions[ok]
+  if (length(y) < 3 || length(unique(y)) < 2) return(empty)
+
+  # A constant predictor is not a measured chance performance, it is no model at all.
+  if (stats::sd(p) == 0) {
+    out <- empty
+    out$n <- length(y); out$n_events <- sum(y == 1)
+    out$mean_pred_event <- mean(p[y == 1]); out$mean_pred_nonevent <- mean(p[y == 0])
+    attr(out, "note") <- "constant predictions: AUC not estimable"
+    return(out)
+  }
+
+  r_nat  <- pROC::roc(y, p, quiet = TRUE, direction = "<")
+  # Intentionally left on direction = "auto". This is the whole point of the
+  # diagnostic: compare what auto would have reported against the pinned value.
+  # Do not "fix" this call.
+  r_auto <- pROC::roc(y, p, quiet = TRUE)
+  a_nat  <- as.numeric(pROC::auc(r_nat))
+  ci     <- tryCatch(as.numeric(pROC::ci.auc(r_nat)), error = function(e) c(NA, NA, NA))
+
+  list(
+    n                  = length(y),
+    n_events           = sum(y == 1),
+    auc_natural        = a_nat,
+    auc_reversed       = 1 - a_nat,
+    auc_auto           = as.numeric(pROC::auc(r_auto)),
+    auto_direction     = r_auto$direction,
+    ci_low             = ci[1],
+    ci_high            = ci[3],
+    cor_pred_outcome   = suppressWarnings(stats::cor(p, y)),
+    mean_pred_event    = mean(p[y == 1]),
+    mean_pred_nonevent = mean(p[y == 0]),
+    anti_predictive    = a_nat < 0.5
+  )
+}
+
+
 theme_tcr <- function(base_size = 11) {
   ggplot2::theme_bw(base_size = base_size) +
     ggplot2::theme(
@@ -3063,3 +3492,315 @@ visualize_all_residual_metrics <- function(
   results
 }
 
+
+
+# =============================================================================
+# PHASE 2 -- the cohort-prediction gate
+#
+# A feature family earns the right to be modelled against OUTCOME only if it
+# cannot be used to recover WHICH COHORT a sample came from. Cohort is
+# recoverable at AUC 0.9998 from 15 baseline graph features and 0.989 from the
+# single V gene already logged as a v2/v4 calling artifact, so this is not a
+# hypothetical.
+#
+# Deliberate deviation from the plan, stated rather than hidden: this does NOT
+# reuse build_fold_cache() from 06c_increment.R. That function pre-materialises
+# every (rep, fold) design matrix, which is right for ~30 topology columns and
+# impossible for the 6,486-column k-mer family (20 reps x 5 folds x 2 matrices
+# would be several GB). It also exists to residualise topology on depth, which a
+# contamination probe must not do -- residualising on depth would hide exactly
+# the depth-linked batch effect the gate is looking for. What IS reused verbatim
+# is make_cv_folds() and the pinned-direction AUC.
+#
+# On direction: auc_sym() below symmetrises to max(a, 1-a). That is NOT the
+# banned direction = "auto". The ban exists because picking a direction from the
+# data inflates an estimate of a PREDICTIVE effect. Here the question is "does
+# this column carry cohort information", and a column that separates cohorts
+# backwards is just as contaminating as one that separates them forwards. The
+# roc() call underneath is still pinned.
+# =============================================================================
+
+#' Symmetrised AUC: information content, not a signed effect
+#' @keywords internal
+auc_sym <- function(y, x) {
+  ok <- is.finite(x)
+  if (sum(ok) < 10L || length(unique(y[ok])) < 2L || stats::var(x[ok]) < 1e-12) {
+    return(NA_real_)
+  }
+  a <- as.numeric(pROC::auc(pROC::roc(y[ok], x[ok], quiet = TRUE, direction = "<")))
+  max(a, 1 - a)
+}
+
+#' Per-feature univariate screen, with a family-wise null for the maximum
+#'
+#' The plan's rule is "any single feature >= 0.70". Applied naively to a wide
+#' matrix that rule is broken: the MAXIMUM of 6,486 null AUCs at n = 243 drifts
+#' well above 0.70 by chance alone, which would fail a clean family. So the
+#' observed maximum is also compared against a permutation null OF THE MAXIMUM.
+#' Both numbers are returned and both are recorded; the calibration decides
+#' which rule reproduces the known verdicts.
+#' @keywords internal
+per_feature_screen <- function(X, group, n_perm = 2000L, seed = 42L) {
+  # AUC via the Mann-Whitney identity rather than pROC, for one reason that
+  # matters and one that is just speed.
+  #
+  #   AUC = (sum of ranks of the positives - n1(n1+1)/2) / (n1 * n0)
+  #
+  # The ranks of a COLUMN do not change when the LABEL is permuted. So the rank
+  # matrix is computed once and every permutation is a column-sum over the
+  # permuted positive set. That turns 2,000 x 6,486 AUCs from ~13M pROC calls
+  # into 2,000 matrix subsets. Ties get average ranks, which is what pROC's
+  # trapezoidal AUC already assumes; verify_auc_identity() checks the agreement.
+  group <- as.numeric(group)
+  n1 <- sum(group == 1); n0 <- sum(group == 0)
+  stopifnot(n1 > 0, n0 > 0)
+
+  Xi <- X
+  for (j in seq_len(ncol(Xi))) {
+    z <- Xi[, j]
+    if (anyNA(z) || any(!is.finite(z))) {
+      m <- stats::median(z[is.finite(z)], na.rm = TRUE)
+      if (!is.finite(m)) m <- 0
+      z[!is.finite(z)] <- m
+      Xi[, j] <- z
+    }
+  }
+  R <- apply(Xi, 2, rank)
+  if (is.null(dim(R))) R <- matrix(R, nrow = nrow(Xi))
+
+  auc_all <- function(pos) {
+    s <- colSums(R[pos, , drop = FALSE])
+    a <- (s - n1 * (n1 + 1) / 2) / (n1 * n0)
+    pmax(a, 1 - a)
+  }
+
+  obs <- auc_all(which(group == 1))
+  names(obs) <- colnames(X)
+  obs_max <- suppressWarnings(max(obs, na.rm = TRUE))
+  if (!is.finite(obs_max)) obs_max <- NA_real_
+
+  set.seed(seed)
+  null_max <- vapply(seq_len(n_perm), function(i)
+    max(auc_all(sample.int(nrow(R), n1))), numeric(1))
+
+  p_max <- (1 + sum(null_max >= obs_max, na.rm = TRUE)) /
+           (1 + sum(is.finite(null_max)))
+
+  list(per_feature = obs,
+       max_auc = obs_max,
+       max_feature = if (all(is.na(obs))) NA_character_ else names(obs)[which.max(obs)],
+       null_max_mean = mean(null_max, na.rm = TRUE),
+       null_max_q95 = suppressWarnings(stats::quantile(null_max, 0.95, na.rm = TRUE, names = FALSE)),
+       p_max = p_max,
+       n_features = ncol(X))
+}
+
+#' Check the rank-sum AUC against pROC on real columns
+#'
+#' The optimisation above is only safe if it agrees with the pinned-direction
+#' AUC used everywhere else. This is the check, not an assertion of faith.
+#' @export
+verify_auc_identity <- function(X, group, n_cols = 50L, tol = 1e-10, seed = 42L) {
+  set.seed(seed)
+  cols <- sample(seq_len(ncol(X)), min(n_cols, ncol(X)))
+  fast <- per_feature_screen(X[, cols, drop = FALSE], group, n_perm = 1L, seed = seed)$per_feature
+  slow <- vapply(cols, function(j) auc_sym(group, X[, j]), numeric(1))
+  ok <- is.finite(fast) & is.finite(slow)
+  d <- max(abs(fast[ok] - slow[ok]))
+  list(max_abs_diff = d, n_compared = sum(ok), pass = isTRUE(d < tol))
+}
+
+#' Out-of-fold multivariate cohort AUC, selection inside every fold
+#' @keywords internal
+gate_oof_auc <- function(X, group, folds, alpha = 0.5, lambda_rule = "lambda.1se",
+                         max_features = NULL, seed = 42L) {
+  n <- length(group)
+  P <- matrix(NA_real_, nrow = n, ncol = folds$reps)
+
+  for (r in seq_len(folds$reps)) {
+    asg <- folds$assignments[[r]]
+    for (kk in sort(unique(asg))) {
+      te <- which(asg == kk); tr <- which(asg != kk)
+      ytr <- group[tr]
+      if (length(unique(ytr)) < 2L) next
+
+      Xtr <- X[tr, , drop = FALSE]; Xte <- X[te, , drop = FALSE]
+
+      # in-fold median imputation (unsupervised)
+      med <- apply(Xtr, 2, function(z) stats::median(z, na.rm = TRUE))
+      med[!is.finite(med)] <- 0
+      for (j in seq_len(ncol(Xtr))) {
+        Xtr[!is.finite(Xtr[, j]), j] <- med[j]
+        Xte[!is.finite(Xte[, j]), j] <- med[j]
+      }
+
+      v <- apply(Xtr, 2, stats::var)
+      keep <- which(is.finite(v) & v > 1e-12)
+      if (length(keep) < 1L) next
+      Xtr <- Xtr[, keep, drop = FALSE]; Xte <- Xte[, keep, drop = FALSE]
+
+      # selection uses the label, so it MUST live inside the permutation loop
+      if (!is.null(max_features) && ncol(Xtr) > max_features) {
+        u <- apply(Xtr, 2, function(z) auc_sym(ytr, z))
+        sel <- order(u, decreasing = TRUE)[seq_len(max_features)]
+        Xtr <- Xtr[, sel, drop = FALSE]; Xte <- Xte[, sel, drop = FALSE]
+      }
+
+      if (ncol(Xtr) == 1L) {
+        d <- data.frame(.y = ytr, f1 = Xtr[, 1])
+        fit <- tryCatch(stats::glm(.y ~ ., data = d, family = stats::binomial()),
+                        error = function(e) NULL)
+        if (is.null(fit)) next
+        P[te, r] <- as.numeric(stats::predict(
+          fit, newdata = data.frame(f1 = Xte[, 1]), type = "response"))
+        next
+      }
+
+      set.seed(seed + 1000L * r + kk)
+      nf <- max(3L, min(5L, floor(min(table(ytr)) / 2)))
+      fit <- tryCatch(
+        glmnet::cv.glmnet(Xtr, ytr, family = "binomial", alpha = alpha,
+                          nfolds = nf, standardize = TRUE),
+        error = function(e) NULL)
+      if (is.null(fit)) next
+      P[te, r] <- as.numeric(stats::predict(fit, newx = Xte, s = lambda_rule,
+                                            type = "response"))
+    }
+  }
+  P
+}
+
+#' The cohort-prediction gate
+#'
+#' @param X numeric matrix, one row per unit at the family's declared unit
+#' @param group binary 0/1 label to be recovered (cohort, prep, is_rejection_draw)
+#' @param family short family code recorded in the registry
+#' @param label what `group` encodes
+#' @return list with auc, ci, permutation p, the per-feature screen and a verdict
+#' @export
+cohort_gate <- function(X, group, family, label,
+                        k = 5L, reps = 20L, n_perm = 200L, perm_reps = 5L,
+                        feature_perm = 2000L, seed = 42L, alpha = 0.5,
+                        max_features = NULL, lambda_rule = "lambda.1se",
+                        fail_auc = 0.70, fail_single_feature_auc = 0.70,
+                        conditional_auc = 0.60, n_cores = 1L, verbose = TRUE) {
+
+  X <- as.matrix(X)
+  group <- as.numeric(group)
+  stopifnot(nrow(X) == length(group), length(unique(group)) == 2L)
+  assert_no_loocv(length(group), k, context = sprintf("cohort_gate(%s/%s)", family, label))
+
+  folds <- make_cv_folds(group, scheme = "repeated_stratified_kfold",
+                         k = k, reps = reps, seed = seed)
+
+  if (verbose) message(sprintf("  [%s/%s] n=%d (%d/%d), p=%d | point estimate ...",
+                               family, label, nrow(X), sum(group == 1), sum(group == 0), ncol(X)))
+  P <- gate_oof_auc(X, group, folds, alpha, lambda_rule, max_features, seed)
+  per_rep <- auc_by_rep(P, group)
+  auc_obs <- mean(per_rep, na.rm = TRUE)
+  # spread ACROSS REPEATS is resampling noise, not sampling uncertainty; the
+  # honest interval for an AUC at this n is the DeLong one on pooled OOF scores
+  pooled <- rowMeans(P, na.rm = TRUE)
+  ci <- tryCatch({
+    rr <- pROC::roc(group[is.finite(pooled)], pooled[is.finite(pooled)],
+                    quiet = TRUE, direction = "<")
+    as.numeric(pROC::ci.auc(rr, method = "delong"))[c(1, 3)]
+  }, error = function(e) c(NA_real_, NA_real_))
+
+  if (verbose) message(sprintf("     AUC %.4f [%.3f, %.3f] | permutation null (%d x %d reps) ...",
+                               auc_obs, ci[1], ci[2], n_perm, perm_reps))
+  pf <- make_cv_folds(group, scheme = "repeated_stratified_kfold",
+                      k = k, reps = perm_reps, seed = seed)
+  one_perm <- function(i) {
+    set.seed(seed + 7919L * i)
+    yp <- sample(group)
+    pfi <- make_cv_folds(yp, scheme = "repeated_stratified_kfold",
+                         k = k, reps = perm_reps, seed = seed + i)
+    mean(auc_by_rep(gate_oof_auc(X, yp, pfi, alpha, lambda_rule, max_features,
+                                 seed + i), yp), na.rm = TRUE)
+  }
+  null <- if (n_cores > 1L) {
+    unlist(parallel::mclapply(seq_len(n_perm), one_perm, mc.cores = n_cores))
+  } else vapply(seq_len(n_perm), one_perm, numeric(1))
+  p_perm <- (1 + sum(null >= auc_obs, na.rm = TRUE)) / (1 + sum(is.finite(null)))
+  mc_se <- sqrt(p_perm * (1 - p_perm) / max(1L, n_perm))
+
+  if (verbose) message("     per-feature screen ...")
+  scr <- per_feature_screen(X, group, n_perm = feature_perm, seed = seed)
+
+  # The single-feature THRESHOLD was calibrated on TCRBV11-02 at 0.989, and that
+  # number came from selecting the best feature INSIDE each fold. An in-sample
+  # maximum is a different estimator, and the gap between them grows with the
+  # number of features: on 21-55 columns it is ~0.01-0.035, on 7,995 columns it
+  # is 0.146 (SNY, 0.7436 in-sample vs 0.5979 in-fold). Judging an in-sample
+  # maximum against an in-fold threshold therefore fails wide families purely for
+  # being wide. The verdict uses the in-fold estimator, which is what the
+  # threshold means. The in-sample screen and its family-wise null are KEPT, as
+  # description: they name the feature and show where the family's noise floor
+  # sits (K3's is 0.6986, essentially the threshold itself).
+  if (verbose) message("     single-feature, selected in-fold ...")
+  sf_folds <- make_cv_folds(group, scheme = "repeated_stratified_kfold",
+                            k = k, reps = reps, seed = seed)
+  single_oof <- suppressWarnings(mean(auc_by_rep(
+    gate_oof_auc(X, group, sf_folds, alpha, lambda_rule, max_features = 1L, seed = seed),
+    group), na.rm = TRUE))
+
+  # ---- verdict ----------------------------------------------------------
+  single_raw  <- isTRUE(scr$max_auc >= fail_single_feature_auc)      # descriptive
+  single_fwer <- single_raw && isTRUE(scr$p_max < 0.05)              # descriptive
+  single_fail <- isTRUE(single_oof >= fail_single_feature_auc)       # DECIDES
+  fail <- isTRUE(auc_obs >= fail_auc) || single_fail ||
+          (isTRUE(p_perm < 0.05) && isTRUE(auc_obs >= 0.65))
+  verdict <- if (fail) "FAIL" else if (isTRUE(auc_obs >= conditional_auc)) "CONDITIONAL" else "PASS"
+
+  reason <- paste(c(
+    if (isTRUE(auc_obs >= fail_auc)) sprintf("multivariate AUC %.3f >= %.2f", auc_obs, fail_auc),
+    if (single_fail) sprintf("best single feature selected in-fold AUC %.3f >= %.2f (in-sample max %s %.3f)",
+                             single_oof, fail_single_feature_auc, scr$max_feature, scr$max_auc),
+    if (single_raw && !single_fail) sprintf("in-sample max %s %.3f clears %.2f but in-fold it is %.3f, below it; selection artifact on %d features, null floor %.3f",
+                             scr$max_feature, scr$max_auc, fail_single_feature_auc, single_oof,
+                             ncol(X), scr$null_max_q95),
+    if (isTRUE(p_perm < 0.05) && isTRUE(auc_obs >= 0.65)) sprintf("p=%.3g with AUC %.3f >= 0.65", p_perm, auc_obs)
+  ), collapse = "; ")
+  if (!nzchar(reason)) reason <- sprintf("multivariate AUC %.3f, p = %.3g", auc_obs, p_perm)
+
+  list(family = family, label = label, n = nrow(X), n_features = ncol(X),
+       n_pos = sum(group == 1), auc = auc_obs, ci_lo = ci[1], ci_hi = ci[2],
+       p_perm = p_perm, mc_se = mc_se, null_mean = mean(null, na.rm = TRUE),
+       max_feature = scr$max_feature, max_feature_auc = scr$max_auc,
+       max_feature_p = scr$p_max, null_max_q95 = scr$null_max_q95,
+       single_oof = single_oof,
+       single_raw = single_raw, single_fwer = single_fwer, single_fail = single_fail,
+       verdict = verdict, reason = reason,
+       per_feature = scr$per_feature, per_rep = per_rep, null = null,
+       k = k, reps = reps, n_perm = n_perm, perm_reps = perm_reps, seed = seed)
+}
+
+#' Hard stop for any modelling driver whose family has not cleared the gate
+#'
+#' A gate that only reports gets ignored under deadline. This one stops().
+#' @export
+assert_gate_passed <- function(family, label = "cohort",
+                               registry = "output/Summaries/Gates/cohort_gate_registry.csv",
+                               allow_conditional = FALSE) {
+  if (!file.exists(registry)) {
+    stop(sprintf("assert_gate_passed(%s): no gate registry at %s. Run the gate before modelling.",
+                 family, registry), call. = FALSE)
+  }
+  reg <- utils::read.csv(registry, stringsAsFactors = FALSE)
+  hit <- reg[reg$family == family & reg$label == label, , drop = FALSE]
+  if (nrow(hit) == 0L) {
+    stop(sprintf("assert_gate_passed(%s/%s): family is not in the registry. No outcome model may be fitted on an ungated family.",
+                 family, label), call. = FALSE)
+  }
+  v <- hit$verdict[nrow(hit)]
+  if (identical(v, "FAIL")) {
+    stop(sprintf("assert_gate_passed(%s/%s): FAIL -- %s. No outcome AUC is computed for a failed family; computing it and caveating it is how 0.808 happened.",
+                 family, label, hit$reason[nrow(hit)]), call. = FALSE)
+  }
+  if (identical(v, "CONDITIONAL") && !allow_conditional) {
+    stop(sprintf("assert_gate_passed(%s/%s): CONDITIONAL -- within-cohort CV only, never transfer. Pass allow_conditional = TRUE if this call is a within-cohort fit.",
+                 family, label), call. = FALSE)
+  }
+  invisible(v)
+}

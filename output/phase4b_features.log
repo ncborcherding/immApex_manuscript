@@ -1,0 +1,23 @@
+Warning messages:
+1: package ‘dplyr’ was built under R version 4.5.2 
+2: package ‘readr’ was built under R version 4.5.2 
+3: package ‘digest’ was built under R version 4.5.2 
+4: package ‘tidyr’ was built under R version 4.5.2 
+reference: (A) D0-only | follow-up draws in reference: FALSE | frac_far 0.3891 | epsilon 0.1 | srt 1
+
+25 nested references (k=5 x reps=5) on 4 cores ...
+references done in 123.6 min
+all 25 fold jobs returned | reference build+solve 16.4-19.4 min each
+
+---------------- per-fold reference, the G21 / G6 table ----------------
+  n_ref_nodes_min n_ref_nodes_med n_ref_nodes_max K_min K_med K_max    m_min
+1           86497           86976           87492  2264  2285  2322 2.839798
+    m_med    m_max frac_far_min frac_far_med frac_far_max  g6_d0_min  g6_d0_med
+1 2.92721 3.024306    0.4351256    0.4443167    0.4529224 0.06654702 0.07759372
+   g6_d0_max  g6_fu_min  g6_fu_med g6_fu_max secs_min secs_med secs_max
+1 0.09747292 0.05807374 0.07077885 0.1033435  986.873  1105.72  1161.95
+
+  G21 frac_far max 0.4529 (line 0.50) -> every fold carries geometry
+  G6  median mass_unmatched on HELD-OUT rows, max over folds: D0 0.0975 FU 0.1033 (limit 0.25)
+  stability: n_ref_nodes 1.012x, K 1.026x, m 1.065x
+  held-out events per fold: all 7-7 | matched 3-7

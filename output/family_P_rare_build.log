@@ -1,0 +1,31 @@
+Warning messages:
+1: package ‘dplyr’ was built under R version 4.5.2 
+2: package ‘readr’ was built under R version 4.5.2 
+rarefied networks present: 175 of 205 (dropped 30: 26R, AR_018, AR_019, AR_024, AR_025, AR_026, AR_028, AR_029, AR_030, AR_031, AR_033, AR_034, AR_037, AR_041, AR_046, AR_049, AR_058, AR_059, AR_061, AR_069, AR_086, STA_002, STA_007, STA_025, STA_040, STA_046, STA_047, STA_049, STA_066, STA_073)
+units: 175 (Sanders 53, Sigdel 122)
+# A tibble: 1 × 3
+   band     n cores
+  <int> <int> <int>
+1     4   175    20
+band 4: 175 samples on 20 cores (max 278,865 edges) ...
+band 4 done in 0.5 min
+
+=============== G3: degeneracy ===============
+  resolution n_rows n_degenerate K_min K_med K_max
+1       0.01    175            0   236   875  1186
+2       0.05    175            0   438  1918  2392
+3       0.25    175            0   836  3369  4111
+
+  no resolution is degenerate for any row; the full grid stands
+
+==================== family P_rare built ====================
+X: 175 x 42
+edge counts reproduce the rarefied build log: 175 / 175
+
+columns with non-finite values:
+  none
+
+rows with any non-finite: 0
+total feature time: 10.1 min | slowest sample 15R at 5s
+
+wrote output/Objects/Features/family_P_rare.rds

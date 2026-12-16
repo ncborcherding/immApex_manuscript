@@ -1,0 +1,6 @@
+Warning messages:
+1: package ‘dplyr’ was built under R version 4.5.2 
+2: package ‘readr’ was built under R version 4.5.2 
+query union: 121,892 unique sequences over 288 draws
+neighbourhood: 8,458,759 edges in 8.1 min
+wrote output/Objects/family_O_nb_phase4a_top500_p020.rds

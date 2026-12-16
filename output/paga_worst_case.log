@@ -1,0 +1,22 @@
+[    32s] read: 79,602,232 edges
+           used  (Mb) gc trigger   (Mb) limit (Mb)  max used   (Mb)
+Ncells  7217638 385.5   12975517  693.0         NA   8495764  453.8
+Vcells 13581243 103.7  694029607 5295.1     921600 853274490 6510.0
+[    48s] graph: 359,606 nodes / 79,602,232 edges | RSS 841572.5 GB
+[   124s]   leiden res 0.01 -> K = 19,970 (75s) | RSS 841572.5 GB
+[   201s]   leiden res 0.05 -> K = 21,880 (77s) | RSS 841572.5 GB
+[   288s]   leiden res 0.25 -> K = 40,052 (87s) | RSS 841572.5 GB
+[   939s] multires_paga_features: 42 values in 651s | RSS 1497240.4 GB
+non-finite: 0
+            res0.01_n_communities                res0.01_modularity 
+                       19970.0000                            0.8013 
+   res0.01_community_size_entropy       res0.01_community_size_gini 
+                           8.2794                            0.9340 
+   res0.01_max_community_fraction              res0.01_paga_density 
+                           0.0417                            0.0001 
+   res0.01_paga_mean_connectivity     res0.01_paga_max_connectivity 
+                           3.5382                            8.1226 
+             res0.01_paga_n_edges  res0.01_inter_community_fraction 
+                       21107.0000                            0.1545 
+ res0.01_community_degree_entropy res0.01_mean_community_clustering 
+                           0.4573                            0.5515 

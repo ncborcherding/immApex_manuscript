@@ -1,0 +1,152 @@
+Warning messages:
+1: package ‘dplyr’ was built under R version 4.5.2 
+2: package ‘readr’ was built under R version 4.5.2 
+3: package ‘yaml’ was built under R version 4.5.2 
+4: package ‘digest’ was built under R version 4.5.2 
+units: 205 (Sanders 54 / Sigdel 151) | k=5 reps=5 n_perm=200 cores=20
+
+================ bracket V ================
+V-gene usage, vocabulary from training rows, CLR
+  non-nested comparator: 56 features (56 genes)
+  [V_flat/cohort] n=205 (151/54), p=56 | point estimate ...
+     AUC 0.9951 [0.987, 1.000] | permutation null (200 x 5 reps) ...
+     per-feature screen ...
+     single-feature, selected in-fold ...
+  -> non-nested AUC 0.9951 [0.987, 1.000] p=0.00498 | FAIL
+  [V_nested/cohort] NESTED n=205 (151/54) | k=5 reps=5 | featurising 25 folds ...
+     r01_k01  n_train 163  cached  0s  56 genes
+     r01_k02  n_train 164  cached  0s  56 genes
+     r01_k03  n_train 164  cached  0s  56 genes
+     r01_k04  n_train 164  cached  0s  56 genes
+     r01_k05  n_train 165  cached  0s  56 genes
+     r02_k01  n_train 163  cached  0s  56 genes
+     r02_k02  n_train 164  cached  0s  56 genes
+     r02_k03  n_train 164  cached  0s  56 genes
+     r02_k04  n_train 164  cached  0s  56 genes
+     r02_k05  n_train 165  cached  0s  56 genes
+     r03_k01  n_train 163  cached  0s  56 genes
+     r03_k02  n_train 164  cached  0s  56 genes
+     r03_k03  n_train 164  cached  0s  56 genes
+     r03_k04  n_train 164  cached  0s  56 genes
+     r03_k05  n_train 165  cached  0s  56 genes
+     r04_k01  n_train 163  cached  0s  56 genes
+     r04_k02  n_train 164  cached  0s  56 genes
+     r04_k03  n_train 164  cached  0s  56 genes
+     r04_k04  n_train 164  cached  0s  56 genes
+     r04_k05  n_train 165  cached  0s  56 genes
+     r05_k01  n_train 163  cached  0s  55 genes
+     r05_k02  n_train 164  cached  0s  56 genes
+     r05_k03  n_train 164  cached  0s  56 genes
+     r05_k04  n_train 164  cached  0s  56 genes
+     r05_k05  n_train 165  cached  0s  56 genes
+     point estimate ...
+     NOTE: p_names varies across folds (strict_p_names = FALSE); max_feature and the per-feature screen are not interpretable.
+     permutation null (200, within_fold, folds frozen) ...
+     per-feature screen (screen_X, all rows, descriptive) ...
+     single-feature, selected in-fold ...
+  -> NESTED AUC 0.9951 [0.987, 1.000] p=0.00498 | single 0.987 | sd_rep 0.0017 | FAIL
+
+================ bracket K3 ================
+CDR3 3-mers, vocabulary from training rows
+  non-nested comparator: 6473 features (6473 3-mers)
+  [K3_flat/cohort] n=205 (151/54), p=6473 | point estimate ...
+     AUC 0.5196 [0.500, 0.672] | permutation null (50 x 5 reps) ...
+     per-feature screen ...
+     single-feature, selected in-fold ...
+  -> non-nested AUC 0.5196 [0.500, 0.672] p=0.0196 | PASS
+  [K3_nested/cohort] NESTED n=205 (151/54) | k=5 reps=5 | featurising 25 folds ...
+     r01_k01  n_train 163  cached  0s  6436 3-mers
+     r01_k02  n_train 164  cached  0s  6500 3-mers
+     r01_k03  n_train 164  cached  0s  6472 3-mers
+     r01_k04  n_train 164  cached  0s  6474 3-mers
+     r01_k05  n_train 165  cached  0s  6529 3-mers
+     r02_k01  n_train 163  cached  0s  6467 3-mers
+     r02_k02  n_train 164  cached  0s  6476 3-mers
+     r02_k03  n_train 164  cached  0s  6510 3-mers
+     r02_k04  n_train 164  cached  0s  6481 3-mers
+     r02_k05  n_train 165  cached  0s  6474 3-mers
+     r03_k01  n_train 163  cached  0s  6503 3-mers
+     r03_k02  n_train 164  cached  0s  6440 3-mers
+     r03_k03  n_train 164  cached  0s  6452 3-mers
+     r03_k04  n_train 164  cached  0s  6516 3-mers
+     r03_k05  n_train 165  cached  0s  6500 3-mers
+     r04_k01  n_train 163  cached  0s  6483 3-mers
+     r04_k02  n_train 164  cached  0s  6438 3-mers
+     r04_k03  n_train 164  cached  0s  6473 3-mers
+     r04_k04  n_train 164  cached  0s  6479 3-mers
+     r04_k05  n_train 165  cached  0s  6529 3-mers
+     r05_k01  n_train 163  cached  0s  6411 3-mers
+     r05_k02  n_train 164  cached  0s  6543 3-mers
+     r05_k03  n_train 164  cached  0s  6483 3-mers
+     r05_k04  n_train 164  cached  0s  6466 3-mers
+     r05_k05  n_train 165  cached  0s  6486 3-mers
+     point estimate ...
+     NOTE: p_names varies across folds (strict_p_names = FALSE); max_feature and the per-feature screen are not interpretable.
+     permutation null (50, within_fold, folds frozen) ...
+     per-feature screen (screen_X, all rows, descriptive) ...
+     single-feature, selected in-fold ...
+  -> NESTED AUC 0.5196 [0.500, 0.672] p=0.0196 | single 0.592 | sd_rep 0.0405 | PASS
+
+================ bracket NPCA ================
+family N through a per-fold PCA (synthetic fitted step)
+  non-nested comparator: 10 features (10 PCs, 99.3% var)
+  [NPCA_flat/cohort] n=205 (151/54), p=10 | point estimate ...
+     AUC 0.7448 [0.692, 0.829] | permutation null (200 x 5 reps) ...
+     per-feature screen ...
+     single-feature, selected in-fold ...
+  -> non-nested AUC 0.7448 [0.692, 0.829] p=0.00498 | FAIL
+  [NPCA_nested/cohort] NESTED n=205 (151/54) | k=5 reps=5 | featurising 25 folds ...
+     r01_k01  n_train 163  cached  0s  10 PCs, 99.3% var
+     r01_k02  n_train 164  cached  0s  10 PCs, 99.3% var
+     r01_k03  n_train 164  cached  0s  10 PCs, 99.3% var
+     r01_k04  n_train 164  cached  0s  10 PCs, 99.3% var
+     r01_k05  n_train 165  cached  0s  10 PCs, 99.3% var
+     r02_k01  n_train 163  cached  0s  10 PCs, 99.3% var
+     r02_k02  n_train 164  cached  0s  10 PCs, 99.3% var
+     r02_k03  n_train 164  cached  0s  10 PCs, 99.3% var
+     r02_k04  n_train 164  cached  0s  10 PCs, 99.4% var
+     r02_k05  n_train 165  cached  0s  10 PCs, 99.3% var
+     r03_k01  n_train 163  cached  0s  10 PCs, 99.3% var
+     r03_k02  n_train 164  cached  0s  10 PCs, 99.3% var
+     r03_k03  n_train 164  cached  0s  10 PCs, 99.3% var
+     r03_k04  n_train 164  cached  0s  10 PCs, 99.3% var
+     r03_k05  n_train 165  cached  0s  10 PCs, 99.3% var
+     r04_k01  n_train 163  cached  0s  10 PCs, 99.3% var
+     r04_k02  n_train 164  cached  0s  10 PCs, 99.3% var
+     r04_k03  n_train 164  cached  0s  10 PCs, 99.3% var
+     r04_k04  n_train 164  cached  0s  10 PCs, 99.3% var
+     r04_k05  n_train 165  cached  0s  10 PCs, 99.3% var
+     r05_k01  n_train 163  cached  0s  10 PCs, 99.3% var
+     r05_k02  n_train 164  cached  0s  10 PCs, 99.3% var
+     r05_k03  n_train 164  cached  0s  10 PCs, 99.3% var
+     r05_k04  n_train 164  cached  0s  10 PCs, 99.4% var
+     r05_k05  n_train 165  cached  0s  10 PCs, 99.3% var
+     point estimate ...
+     permutation null (200, within_fold, folds frozen) ...
+     per-feature screen (screen_X, all rows, descriptive) ...
+     single-feature, selected in-fold ...
+  -> NESTED AUC 0.7299 [0.694, 0.832] p=0.00498 | single 0.679 | sd_rep 0.0257 | FAIL
+
+==================== G9 CALIBRATION ====================
+brack  registry  non-nest  NESTED    shrink    sd_rep    target  verdict
+V      0.9951    0.9951    0.9951    +0.0000   0.0017    FAIL    FAIL  OK
+K3     0.4973    0.5196    0.5196    +0.0000   0.0405    PASS    PASS  OK
+NPCA   0.7201    0.7448    0.7299    +0.0149   0.0257    -       FAIL
+
+  informative brackets (nested AUC >= 0.60): V, NPCA
+  shrinkage candidates:
+    V.clean            +0.0000
+    V.registry         +0.0000
+    NPCA.clean         +0.0149
+    NPCA.registry      +0.0000
+
+  shrinkage_hat                   0.0149  (max, most conservative)
+  fail_auc                        0.70   (pre-registered)
+  fail_auc_nested                 0.6851  (0.70 - shrinkage_hat)
+  Family O FAILS if EITHER threshold fires. Both go in `reason`.
+
+  G9: PASS  -- nested-V still FAILS and nested-K3 still PASSES.
+     Nested verdicts are readable.
+
+wrote output/Summaries/Gates/g9_nested_calibration.rds
+     output/Summaries/Gates/g9_nested_calibration.csv

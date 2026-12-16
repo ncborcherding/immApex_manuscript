@@ -1,0 +1,28 @@
+Warning messages:
+1: package ‘dplyr’ was built under R version 4.5.2 
+2: package ‘readr’ was built under R version 4.5.2 
+3: package ‘yaml’ was built under R version 4.5.2 
+abort B': K 2439 | frac_far 0.4339 | far 6 | floor 0.008571 | r* 0.000205353
+query union: 93,726 unique sequences (abort B' reference had 93,726 nodes)
+building the all-data t030 reference (once) ...
+  93,726 nodes | 56,725,896 edges | K 2,439 | K_giant 1,835 | m 3.038 | 14.0 min
+
+---- free correctness check against abort B' ----
+  n_nodes   AGREES
+  K         AGREES
+  K_giant   AGREES
+  far       AGREES
+  frac_far  AGREES
+  m         AGREES
+
+---- epsilon, fixed once and never re-derived per fold ----
+  cost value set            0, 1, 2, 3, 6
+  max(C)                    6
+  median FINITE cost        2
+  median POSITIVE cost      3   <- the derivation uses this
+  epsilon = 0.05 * med pos  0.1500
+  underflow guard max(C)/700 0.008571
+  frac_far                  0.4339
+  epsilon clears the guard.
+
+wrote output/Objects/o_land_epsilon.rds

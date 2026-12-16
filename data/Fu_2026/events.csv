@@ -1,0 +1,18 @@
+patient,event,pod,detail,source
+Pt4,ACR,924,minimal ACR (A1B0),Supplementary Table S1
+Pt4,DSA,NA,de novo donor-specific antibody,"main text, Results 3.6"
+Pt4,CLAD,NA,CLAD,Supplementary Table S1
+Pt4,Death,1556,death,"main text, Results 3.6"
+Pt7,ACR,23,mild ACR (A2B0),Supplementary Table S1
+Pt7,ACR,22,"lung ACR, HvG peak analysis","main text, Results 3.6"
+Pt8,ACR,259,minimal ACR (A1B0),Supplementary Table S1
+Pt8,ACR,NA,"late ACR, POD >200","main text, Results 3.6"
+Pt9,ACR,68,"lung ACR","main text, Results 3.6"
+Pt9,ACR,5,"liver allograft, mild/moderate ACR","main text, Results 3.6"
+Pt9,ACR,81,"liver allograft, minimal ACR","main text, Results 3.6"
+Pt9,ACR,NA,"multiple episodes",Supplementary Table S1
+Pt11,DSA,NA,de novo donor-specific antibody,"main text, Results 3.6"
+Pt13,ACR,279,mild ACR (A2BX),Supplementary Table S1
+Pt13,ACR,NA,"late ACR, POD >200","main text, Results 3.6"
+Pt13,DSA,NA,de novo donor-specific antibody,"main text, Results 3.6"
+Pt13,Death,303,death,"main text, Results 3.6"

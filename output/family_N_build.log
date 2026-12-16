@@ -1,0 +1,32 @@
+Warning messages:
+1: package ‘dplyr’ was built under R version 4.5.2 
+2: package ‘readr’ was built under R version 4.5.2 
+units: 205 (Sanders 54, Sigdel 151) | all network files present
+# A tibble: 4 × 3
+   band     n cores
+  <int> <int> <int>
+1     1    11     4
+2     2    47    10
+3     3    81    16
+4     4    66    20
+band 1: 11 samples on 4 cores (max 79,602,232 edges) ...
+band 1 done in 14.1 min
+band 2: 47 samples on 10 cores (max 19,945,680 edges) ...
+band 2 done in 7.2 min
+band 3: 81 samples on 16 cores (max 4,915,954 edges) ...
+band 3 done in 2.8 min
+band 4: 66 samples on 20 cores (max 987,756 edges) ...
+band 4 done in 0.3 min
+
+==================== family N built ====================
+X: 205 x 33
+edge counts reproduce unified_graph_metrics: 205 / 205
+
+columns with non-finite values:
+  none
+
+rows with any non-finite: 0
+total feature time: 152.8 min | slowest sample AR_073 at 667s
+
+wrote output/Objects/Features/family_N.rds
+     output/Summaries/Gates/family_N_build_log.csv

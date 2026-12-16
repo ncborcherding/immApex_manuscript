@@ -1,0 +1,162 @@
+# ==============================================================================
+# CROSS-ORGAN ALLOREACTIVE REPERTOIRE NETWORKS
+# ==============================================================================
+# Three cohorts, one question: what is the network structure of the MLR-defined
+# alloreactive repertoire in kidney, liver and lung transplantation.
+#
+# Sigdel2022 is deliberately absent. It carries no MLR label, recovers cohort at
+# AUC 0.9998 and its follow-up prep is collinear with outcome. See
+# config/config_sigdel.yml for the retired pipeline.
+# ==============================================================================
+
+cohorts:
+  Sanders_IA_2024:
+    organ: Kidney
+    data_dir: "data/Sanders_IA_2024/tsvs"
+    importer: run_import_sanders
+    # Sanders compare a SORTED CD4/CD8 MLR against BULK pre-transplant PBMC.
+    # Their 2-fold threshold is calibrated to that design. Absolute reactive
+    # fractions are therefore within-cohort only and are never pooled with
+    # Savage or Fu, which sort both sides.
+    allo_fold: 2
+    denominator: bulk_pbmc
+    n_label_patients: 54
+
+  Savage_2020:
+    organ: Liver
+    data_dir: "data/Savage_2020/sampleExport.2026-12-15_19-20-33"
+    importer: run_import_savage
+    allo_fold: 5
+    denominator: sorted_matched
+    n_label_patients: 8
+    # The only cohort with a matched third-party MLR. That arm is what makes
+    # the donor arm readable and is never dropped.
+    control_arm: ThirdParty
+
+  Fu_2026:
+    organ: Lung
+    data_dir: "data/Fu_2026/sampleExport.2026-12-15_19-16-29"
+    importer: run_import_fu
+    allo_fold: 5
+    denominator: sorted_matched
+    n_label_patients: 8
+    # Only cohort with both directions of alloresponse.
+    directions: [HVG, GVH]
+
+paths:
+  manifest_dir: "output/Manifests"
+  processed_dir: "output/Objects"
+  summary_dir:   "output/Summaries/Allo"
+  viz_dir:       "output/Visuals/Allo"
+
+# ------------------------------------------------------------------------------
+# ALLOREACTIVE LABEL
+# ------------------------------------------------------------------------------
+labels:
+  # Primary rule is Sanders': BH-adjusted differential abundance plus a fold
+  # threshold. The test accounts for both library depths, which a bare fold
+  # threshold cannot: three templates out of 662 and three out of 42,521 are
+  # not the same evidence.
+  rule: diffabund
+  q_max: 0.01
+  min_freq: 0.0001        # 0.01 percent, Savage's floor
+  min_templates: 3        # absolute floor; a singleton is noise
+  detection_power: 0.90
+
+  # Declared sensitivity analyses, reported alongside and never instead.
+  sensitivity_rules: [strict, permissive]
+  sensitivity_folds: [2, 5, 10]
+
+  # Minimum reactive clones for a pair to enter a per-sample analysis.
+  min_reactive_per_pair: 30
+
+# ------------------------------------------------------------------------------
+# MATCHED CONTROLS
+# ------------------------------------------------------------------------------
+# Abundance is to this design what sequencing depth was to the last one.
+# Alloreactive clones are DEFINED by expansion, so controls must be matched on
+# it or any abundance-monotone network feature recovers the label for free.
+# Scheme chosen by calibration on 8 Fu pairs, not by taste. The criterion was
+# the highest retention among schemes that leave ZERO pairs with an abundance
+# difference between arms at p < 0.05:
+#
+#   v_gene, 10 bins, 1-aa length   retention 0.65   imbalanced 0
+#   v_gene, 10 bins, 3-aa length   retention 0.83   imbalanced 0   <- chosen
+#   v_gene,  5 bins, 3-aa length   retention 0.91   imbalanced 1
+#   v_gene,  4 bins, 3-aa length   retention 0.94   imbalanced 4
+#
+# Coarsening past this buys retention by letting abundance back in, which is
+# the one thing the matching exists to prevent.
+controls:
+  strata: [patient, v_gene, cdr3_length, abundance_decile]
+  abundance_bins: 10
+  length_bin_width: 3
+  ratio: 1
+  # An unmatched reactive clone is one whose abundance has no non-reactive
+  # counterpart, which is exactly the confounded case. It is dropped and the
+  # drop is reported: about 17 percent of reactive clones, skewed to the most
+  # expanded. The matched analysis therefore answers "among clones with an
+  # abundance-matched counterpart", and that wording belongs in the Results.
+  drop_unmatched: TRUE
+
+# ------------------------------------------------------------------------------
+# NETWORK CONSTRUCTION SWEEP (Phase 1)
+# ------------------------------------------------------------------------------
+construction:
+  dist_type:  [levenshtein, damerau, hamming, nw, sw]
+  dist_mat:   BLOSUM62
+  normalize:  [none, length, maxlen]
+  blocking:   [none, v_gene, v_gene_j_gene, v_gene_length]
+  weight:     [binary, dist]
+  expand:     clique
+
+  # Fixed thresholds, plus the depth-adaptive arm.
+  fixed_threshold: [0.05, 0.10, 0.15, 0.20, 0.25, 0.30, 0.35]
+  # Solve per sample for the threshold giving a target mean degree, so topology
+  # is compared at a matched position on the percolation curve instead of at a
+  # matched distance.
+  #
+  # MEASURED, Phase 1: at the historical default (0.30, length-normalised,
+  # V-gene blocked) the realised mean degree across 137 rarefied libraries runs
+  # 0.35 to 8.03, CV 0.487. Degree targeting collapses that CV to 0.044-0.063.
+  # But theta* itself is 82 percent node count (R2 = 0.822) and carries no
+  # cohort or clonality signal once node count is removed, so it is a control
+  # variable and NOT a repertoire statistic. Do not report it as a finding.
+  target_mean_degree: [1, 2, 4, 8, 16]
+
+  # Screen on Sanders, carry the top three plus the current default forward.
+  screen_cohort: Sanders_IA_2024
+  carry_forward: 3
+
+rarefaction:
+  enabled: TRUE
+  template_floor: 1000     # set from the labelled-compartment depth distribution
+  seed: 42
+
+# ------------------------------------------------------------------------------
+# PRE-REGISTERED FLOORS
+# ------------------------------------------------------------------------------
+# Written before the numbers exist. Two co-primary aims split the error budget.
+gates:
+  alpha_per_aim: 0.025
+
+  gate1_construction:
+    min_enrichment_p: 0.01     # vs matched-label null, in Sanders
+
+  aim_a_surrogate:
+    min_auc: 0.60
+    min_auc_boot_lower: 0.55
+    min_delta_over_abundance: 0.03
+    max_perm_p: 0.05
+
+  aim_b_clone_fate:
+    min_abs_log_or: 0.20       # per SD, OR 1.22
+    max_q: 0.05
+    require_donor_exceeds_control: TRUE
+
+  cohort_gate:
+    max_oof_cohort_auc: 0.60
+
+reproducibility:
+  seed: 42
+  proc_direction: ">"          # never "auto"

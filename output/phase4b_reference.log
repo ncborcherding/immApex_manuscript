@@ -1,0 +1,26 @@
+Warning messages:
+1: package ‘dplyr’ was built under R version 4.5.2 
+2: package ‘readr’ was built under R version 4.5.2 
+query union: 118,961 unique sequences over 282 draws
+neighbourhood: 8,124,531 edges in 8.3 min
+wrote output/Objects/family_O_nb_phase4b_top500_p020.rds
+Warning messages:
+1: package ‘dplyr’ was built under R version 4.5.2 
+2: package ‘readr’ was built under R version 4.5.2 
+query union: 118,961 unique sequences over 282 draws
+building the Phase 4b all-data reference: 118,961 nodes ...
+built in 20.8 min
+projecting ...
+
+================ Phase 4b, the abort check (section 6) ================
+  nodes 118,961 | edges 87,916,549 | K 3,008 | K_giant 2,351 | components 658
+  mean coarse cost m 3.5784 | distinct cost values 0, 1, 2, 3, 6 | max 6 | median positive 2
+
+  abort B  frac_far 0.3891  (line 0.50)  -> ADMISSIBLE, the cost carries geometry
+  G6       median mass_unmatched  D0 0.0000  FU 0.0000  (limit 0.25)
+  NOTE: these G6 medians are VACUOUS. This reference contains every draw,
+        so each matched itself. The binding test is per fold, held-out.
+
+  epsilon 0.1000 (pre-registered) | underflow guard max(C)/700 = 0.00857 -> CLEARED
+
+wrote output/Summaries/Gates/phase4b_reference_decision.csv

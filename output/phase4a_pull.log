@@ -1,0 +1,11 @@
+Warning messages:
+1: package ‘dplyr’ was built under R version 4.5.2 
+2: package ‘readr’ was built under R version 4.5.2 
+=== pull: 83 Sanders follow-up draws, top-2000 at depth 20,000 ===
+pull done in 0.1 min
+wrote output/Objects/family_O_pull_phase4a_top2000.rds
+
+---- depth by timepoint, the quantity d_log_nodes exists for ----
+  timepoint  n below_20k med_templates med_clono_native med_kept
+1         3 47        20         28826          22154.0     2000
+2         6 36         9         95021          49049.5     2000

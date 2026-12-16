@@ -1,0 +1,14 @@
+patient,recipient_age,recipient_sex,indication,lutx_type,donor_age,donor_sex,infection,rejection,clad,death
+Pt1,63,F,Pulmonary emphysema,Single,47,M,Kiebsiella /COVID-19 /CMV,No,No,No
+Pt2,71,M,Chronic atrial fibrillation,Single,47,M,No,No,No,Yes *
+Pt3,70,M,Interstitial lung disease,Single,15,M,Stenotrophomonas maltophilia / Lomentospora,POD327: A0B1R,Yes,Yes †
+Pt4,64,F,"Interstitial lung disease, pulmonary hypertension",Double,18,F,aspergillus / pseudomonas aeruginosa / klebsiella / mycobacterium avium / CMV / BKV,POD924: minimal ACR (A1B0),Yes,Yes ‡
+Pt5,63,F,Pulmonary hypertension,Double,64,M,No,No,No,Yes §
+Pt6,68,M,Pulmonary hypertension,Double,22,M,Stenotrophomonas maltophilia / CMV,No,No,No
+Pt7,66,M,Multiple indications **,Single,55,F,aspergillus,POD23: mild ACR (A2B0),No,No
+Pt8,53,F,Multiple indications ††,Double,34,F,CMV / pluralibacter,POD259: minimal ACR (A1B0),No,No
+Pt9,28,M,Cystic fibrosis,Double lung + Liver,33,F,scedosporium apiospermum / enterobacter cloacae / staph aureus / EBV,Multiple times †††,No,No
+Pt10,43,F,Pulmonary hypertension,Double lung,39,F,Candida tropicalis / rhino / enterovirus / CMV,No,No,No
+Pt11,35,M,"Interstitial lung disease related to connective tissue disease, systemic sclerosis",Single Right,34,M,staph aureus / CMV / E. coli / rhizopus spp / coronavirus HKU1,No,No,No
+Pt12,64,F,"Interstitial lung disease, idiopathic pulmonary fibrosis",Single Right,49,F,HBV / HCV / penicillium / parainfluenza virus 1 / actinomyces,No,No,No
+Pt13,32,M,Pulmonary sarcoidosis,Double,13,M,CMV / EBV / VZV / measles / rubella / candida / TB / pseudomonas aeruginosa / mycobacterium / parainfluenza,POD279: mild ACR (A2BX),No,Yes ll

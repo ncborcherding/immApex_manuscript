@@ -1,0 +1,41 @@
+subject,sample,cd4_templates,cd4_unique,cd8_templates,cd8_unique
+206,Donor-reactive CFSElo,705,203,662,148
+206,3rd party CFSElo,38488,3955,27099,1745
+206,Unstimulated pre-Tx,211660,135464,23564,11123
+206,24 mo (pre-randomization),80033,58223,49588,7627
+206,47 mo (post-randomization),203672,133626,87115,18215
+159,Donor-reactive CFSElo,8658,1676,1479,176
+159,3rd party CFSElo,89060,8539,14182,682
+159,Unstimulated pre-Tx,63991,32040,43665,9044
+159,15 mo (pre-randomization),189174,77459,77796,12913
+159,32 mo (post-randomization),209309,82773,90791,14292
+176,Donor-reactive CFSElo,2352,207,1159,78
+176,3rd party CFSElo,60492,6877,8069,767
+176,Unstimulated pre-Tx,149597,70538,60897,8104
+176,22 mo (pre-randomization),170899,101439,184494,15657
+176,48 mo (post-randomization),159065,99825,172208,22489
+222,Donor-reactive CFSElo,48585,6494,42521,2798
+222,3rd party CFSElo,55093,7890,41733,4950
+222,Unstimulated pre-Tx,151462,95629,45084,22468
+222,12 mo (pre-randomization),145566,91792,162563,61102
+222,46 mo (post-randomization),155919,103656,49137,27012
+036,Donor-reactive CFSElo,46189,3942,32632,1451
+036,3rd party CFSElo,102221,10755,76858,2384
+036,Unstimulated pre-Tx,161515,83807,58523,12515
+036,14 mo (pre-randomization),176706,73904,158947,7153
+036,36 mo (post-randomization),166718,79513,147566,10428
+186,Donor-reactive CFSElo,54613,2261,17226,748
+186,3rd party CFSElo,2722,891,419,169
+186,Unstimulated pre-Tx,406284,99401,55642,12624
+186,22 mo (pre-randomization),176829,72205,62825,11428
+186,54 mo (post-randomization),159368,65702,115731,25298
+129,Donor-reactive CFSElo,211916,6977,194005,4076
+129,3rd party CFSElo,56302,8025,7683,1225
+129,Unstimulated pre-Tx,127605,84322,64168,13657
+129,12 mo (pre-randomization),175783,98399,185850,16216
+129,24 mo (post-randomization),397496,182393,490713,40672
+166,Donor-reactive CFSElo,20269,1616,35857,761
+166,3rd party CFSElo,2519,409,18664,279
+166,Unstimulated pre-Tx,121735,92214,63535,18372
+166,12 mo (pre-randomization),191378,147553,80117,41200
+166,25 mo (post-randomization),102001,87019,50597,25946

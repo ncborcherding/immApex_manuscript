@@ -1,0 +1,70 @@
+Warning messages:
+1: package ‘dplyr’ was built under R version 4.5.2 
+2: package ‘readr’ was built under R version 4.5.2 
+depth 20,000 | threshold 0.30 | normalize length | filter.v TRUE | seed 42
+units: 205 (Sanders 54, Sigdel 151)
+building on 12 cores ...
+done in 0.6 min
+
+============ rarefied networks, depth 20,000 ============
+   cohort      status   n
+1 Sanders below_depth   1
+2 Sanders          ok  53
+3  Sigdel below_depth  29
+4  Sigdel          ok 122
+
+built 175 of 205 units
+
+node count, rarefied:
+   Min. 1st Qu.  Median    Mean 3rd Qu.    Max. 
+   2845   11950   14517   13711   16175   18066 
+  CV 0.226
+
+native distinct clonotypes, same units:
+   Min. 1st Qu.  Median    Mean 3rd Qu.    Max. 
+   9989   42332   66255   79776  100196  381147 
+  CV 0.679  ->  reduction 3.00x
+
+by cohort:
+   cohort   n nodes_med  nodes_cv edges_med secs_max
+1 Sanders  53   15597.0 0.1794842    192632     4.05
+2  Sigdel 122   13785.5 0.2401191    158717     5.15
+
+30 units dropped -- G13 applies, and the dropped set is
+OUTCOME-SELECTED. No outcome label is read here; the selection is
+recorded so any downstream increment states it with its estimate.
+   sample_id  cohort      status templates
+1        26R Sanders below_depth     11054
+2     AR_018  Sigdel below_depth       956
+3     AR_019  Sigdel below_depth       968
+4     AR_024  Sigdel below_depth     12881
+5     AR_025  Sigdel below_depth      1979
+6     AR_026  Sigdel below_depth       525
+7     AR_028  Sigdel below_depth      1687
+8     AR_029  Sigdel below_depth       554
+9     AR_030  Sigdel below_depth       539
+10    AR_031  Sigdel below_depth      1864
+11    AR_033  Sigdel below_depth      1503
+12    AR_034  Sigdel below_depth       494
+13    AR_037  Sigdel below_depth      4741
+14    AR_041  Sigdel below_depth     19530
+15    AR_046  Sigdel below_depth      2881
+16    AR_049  Sigdel below_depth      3231
+17    AR_058  Sigdel below_depth      4226
+18    AR_059  Sigdel below_depth      7231
+19    AR_061  Sigdel below_depth      8489
+20    AR_069  Sigdel below_depth     17005
+21    AR_086  Sigdel below_depth       822
+22   STA_002  Sigdel below_depth      6310
+23   STA_007  Sigdel below_depth      2668
+24   STA_025  Sigdel below_depth      2809
+25   STA_040  Sigdel below_depth      8914
+26   STA_046  Sigdel below_depth      1166
+27   STA_047  Sigdel below_depth      2848
+28   STA_049  Sigdel below_depth     13940
+29   STA_066  Sigdel below_depth       589
+30   STA_073  Sigdel below_depth     17326
+
+wrote output/Objects/NetworksRare
+     output/Sigdel2022/Objects/NetworksRare
+     output/Summaries/Gates/rarefied_build_log_d20000.csv

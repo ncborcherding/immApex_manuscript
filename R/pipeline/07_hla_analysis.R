@@ -2522,13 +2522,15 @@ save_hla_results <- function(results, output_dir) {
 #' 4. Excludes patients without HLA data (no imputation for large missingness)
 #' 5. Trains a WEIGHTED AVERAGE ENSEMBLE with domain-specific sub-models:
 #'    - TCR sub-model: Elastic net (alpha=0.5, lambda.min) on network features
-#'    - HLA sub-model: Logistic regression on top 1-2 pre-selected HLA features
-#'      (ranked by univariate Wilcoxon p-value, constrained by EPV)
-#'    - Combination: weighted average of predicted probabilities
-#'    All sub-models trained with LOPO-CV; weight optimized via grid search
-#'    on out-of-fold predictions (no model refitting, no leakage).
-#' 6. Uses permutation test (shuffled HLA predictions) and DeLong test
-#' 7. Reports feature-level evaluation before model integration
+#'    - HLA sub-model: Logistic regression on 1-2 HLA features ranked by
+#'      univariate Wilcoxon p-value computed on TRAINING rows only
+#'    - Combination: weighted average of predicted probabilities, weight FIXED
+#'      a priori and never searched on the evaluation set
+#'    All sub-models trained with repeated stratified k-fold CV. Single-patient
+#'    hold-out is not used here because it leaks the training base rate.
+#' 6. Uses a label-permutation test that re-runs the whole pipeline, plus DeLong
+#' 7. Reports feature-level evaluation before model integration. The conclusion
+#'    about whether HLA adds anything rests on those univariate tests.
 #'
 #' @param cfg Configuration list
 #' @param unified_df Unified network metrics dataframe
@@ -2621,6 +2623,27 @@ evaluate_tcr_hla_combined_model <- function(cfg, unified_df, hla_processed,
   results$tcr_model_name <- tcr_model_name
   results$tcr_features <- tcr_features
   results$tcr_predictions <- tcr_predictions
+
+  # DEFECT 1. The cached Step 6 prediction vector used to be stored already
+  # flipped. The flip is gone from Step 6, so the cache will be regenerated
+  # unflipped. Assume neither orientation. Score it in both and log the result.
+  cached_orientation <- tryCatch({
+    diagnose_prediction_orientation(
+      as.integer(tcr_predictions$outcome == "NonStable"),
+      tcr_predictions$.pred_NonStable
+    )
+  }, error = function(e) NULL)
+  results$statistics$cached_tcr_orientation <- cached_orientation
+  if (!is.null(cached_orientation) && !is.na(cached_orientation$auc_natural)) {
+    log_message(sprintf("    Cached Step 6 predictions: natural AUC %.3f, reversed %.3f, auto %.3f (auto direction '%s')",
+                        cached_orientation$auc_natural, cached_orientation$auc_reversed,
+                        cached_orientation$auc_auto, cached_orientation$auto_direction))
+    if (isTRUE(cached_orientation$anti_predictive)) {
+      log_warning("    Cached Step 6 predictions are anti-predictive in the natural direction. Reported downstream as-is, not flipped.")
+    }
+  } else {
+    log_warning("    Could not score the orientation of the cached Step 6 predictions")
+  }
 
   # ===========================================================================
   # 2. PREPARE NON-REDUNDANT HLA FEATURES (avoid multicollinearity)
@@ -2789,190 +2812,322 @@ evaluate_tcr_hla_combined_model <- function(cfg, unified_df, hla_processed,
   }
 
   # ===========================================================================
-  # PRE-SELECT TOP HLA FEATURES BY UNIVARIATE RANKING
+  # HLA FEATURE RANKING IS NOW DONE INSIDE EACH TRAINING FOLD
   # ===========================================================================
-  # With 37 patients and 15 events, regularized methods (elastic net) eliminate
-  # all 8 HLA features because none individually reach significance. Instead of
-  # asking "do any of 8 features help?" (requires high power), we ask the more
-  # targeted question "does the single best HLA feature help?".
+  # DEFECT 2 (selection leak). The previous version ranked the 8 HLA features by
+  # whole-cohort univariate Wilcoxon p-value here, before any resampling, and
+  # then used that ranking in every fold. The ranking saw the held-out labels, so
+  # the held-out patient helped choose its own predictor. The ranking now happens
+  # on training rows only, inside each fold, in rank_hla_features_in_fold().
   #
-  # We pre-select the top 1-2 features by univariate Wilcoxon p-value (already
-  # computed above) and fit simple unpenalized logistic regression. This is
-  # transparent: the univariate evaluation is reported, making the pre-selection
-  # strategy explicit.
+  # The whole-cohort univariate table above is still computed and reported. It is
+  # a descriptive association test, not a model input.
   all_hla_features <- available_hla_features
 
-  # Rank HLA features by univariate association strength
+  # Record the whole-cohort ranking for reporting only. It no longer feeds any model.
   if (length(univariate_results) > 0) {
-    hla_pvals <- sapply(univariate_results, function(x) x$wilcox_p)
-    hla_ranked <- names(sort(hla_pvals))
-
-    # Select top features, constrained by EPV (≥5 events per variable)
-    max_hla_by_epv <- max(1, floor(n_events / 5) - length(tcr_features))
-    n_hla_select <- min(max_hla_by_epv, 2, length(hla_ranked))  # at most 2
-    selected_hla_features <- hla_ranked[seq_len(n_hla_select)]
+    hla_pvals_cohort <- sapply(univariate_results, function(x) x$wilcox_p)
+    results$hla_univariate_ranking <- names(sort(hla_pvals_cohort))
   } else {
-    selected_hla_features <- available_hla_features[1]
-    n_hla_select <- 1
+    results$hla_univariate_ranking <- all_hla_features
   }
 
-  log_message(sprintf("    Pre-selected top %d HLA feature(s) by univariate ranking: %s",
-                      length(selected_hla_features),
-                      paste(selected_hla_features, collapse = ", ")))
-  for (feat in selected_hla_features) {
-    p_val <- if (!is.null(univariate_results[[feat]])) univariate_results[[feat]]$wilcox_p else NA
-    or_val <- if (!is.null(univariate_results[[feat]])) univariate_results[[feat]]$odds_ratio else NA
-    log_message(sprintf("      %s: Wilcoxon p=%.4f, OR=%.2f",
-                        feat, p_val, or_val))
+  # ===========================================================================
+  # NEGATIVE CONCLUSION RESTS ON THE UNIVARIATE TESTS
+  # ===========================================================================
+  # The published claim "HLA adds nothing" previously rested on auc_improvement
+  # being exactly 0.000. That was arithmetic, not evidence. The grid picked w=1.0,
+  # so the ensemble vector was bit-identical to the TCR vector and the difference
+  # had to be zero. The claim now rests on the BH-adjusted univariate tests, which
+  # are well powered for a single-feature effect and do not depend on any ensemble.
+  hla_univariate_verdict <- list(
+    n_features_tested = length(univariate_results),
+    min_wilcox_p = NA_real_,
+    min_wilcox_p_adj = NA_real_,
+    n_significant_unadjusted = NA_integer_,
+    n_significant_bh = NA_integer_,
+    conclusion = NA_character_
+  )
+  if (exists("univ_df", inherits = FALSE) && is.data.frame(univ_df) && nrow(univ_df) > 0) {
+    hla_univariate_verdict$min_wilcox_p <- min(univ_df$wilcox_p, na.rm = TRUE)
+    hla_univariate_verdict$min_wilcox_p_adj <- min(univ_df$p_adj, na.rm = TRUE)
+    hla_univariate_verdict$n_significant_unadjusted <- sum(univ_df$wilcox_p < 0.05, na.rm = TRUE)
+    hla_univariate_verdict$n_significant_bh <- sum(univ_df$p_adj < 0.05, na.rm = TRUE)
+    hla_univariate_verdict$conclusion <- if (hla_univariate_verdict$n_significant_bh > 0) {
+      sprintf("%d of %d HLA features associate with outcome after BH correction (min adjusted p = %.4f).",
+              hla_univariate_verdict$n_significant_bh, nrow(univ_df),
+              hla_univariate_verdict$min_wilcox_p_adj)
+    } else {
+      sprintf("No HLA feature associates with 3-month outcome after BH correction (min adjusted p = %.3f, %d features, n = %d).",
+              hla_univariate_verdict$min_wilcox_p_adj, nrow(univ_df), n_matched)
+    }
+    log_message(sprintf("    HLA univariate verdict: %s", hla_univariate_verdict$conclusion))
   }
+  results$hla_univariate_verdict <- hla_univariate_verdict
+  results$statistics$hla_univariate_verdict <- hla_univariate_verdict
 
   # ===========================================================================
   # 5. WEIGHTED AVERAGE ENSEMBLE: TCR and HLA sub-models trained separately
   # ===========================================================================
   # Architecture:
   # - TCR sub-model: Elastic net (alpha=0.5, lambda.min) on network features
-  # - HLA sub-model: Simple logistic regression on top-ranked HLA features
-  #   (no regularization needed with 1-2 pre-selected features; avoids the
-  #   problem where elastic net eliminates all weak HLA features)
-  # - Ensemble: Weighted average of predicted probabilities
-  #   ensemble_pred = w * tcr_pred + (1-w) * hla_pred
-  #   Weight w optimized via grid search on OOF predictions (no model refitting)
+  # - HLA sub-model: Logistic regression on HLA features ranked inside the fold
+  # - Ensemble: ensemble_pred = w * tcr_pred + (1-w) * hla_pred with w FIXED
+  #   a priori, not searched.
+  #
+  # DEFECT 1 (direction). Every AUC below is computed with direction = "<" so a
+  # higher predicted probability always means the NonStable class. No orientation
+  # is ever chosen using the outcome labels.
+  #
+  # DEFECT 2 (base-rate leak). The single-patient hold-out loop is gone. In
+  # leave-one-out the training class balance is pi_(i) = (S - y_i) / (n - 1), an
+  # affine function of the held-out label, so the training base rate alone
+  # anti-ranks that label. At n=37 the shift is larger than at n=54, so this
+  # module was more exposed, not less. Measured here: permuted labels through the
+  # old loop returned AUC 1.0000 with sd 0.0000 in all 150 permutations, meaning
+  # the reported 0.776 sat below its own null. Repeated stratified k-fold holds
+  # the training class balance roughly constant and removes the dependence.
   log_message("  Training weighted average ensemble (TCR + HLA sub-models)...")
 
   n_samples <- nrow(combined_data)
   y_vec <- as.integer(combined_data[[outcome_var]] == "NonStable")
 
-  # Prepare feature matrices
-  X_tcr <- as.matrix(combined_data[, tcr_features, drop = FALSE])
-  X_hla <- as.matrix(combined_data[, selected_hla_features, drop = FALSE])
+  # RESIDUAL LIMITATION. tcr_features is the feature set Step 6 selected on its
+  # own full cohort and cached. This module cannot re-select it inside a fold
+  # without refitting Step 6, so the TCR sub-model still inherits whatever
+  # selection Step 6 performed. The HLA side is now clean. Flagged so the
+  # TCR-only number here is not read as fully nested.
+  results$tcr_feature_selection_inherited_from_step6 <- TRUE
 
-  # Handle NAs
-  for (j in seq_len(ncol(X_tcr))) {
-    na_idx <- is.na(X_tcr[, j])
-    if (any(na_idx)) X_tcr[na_idx, j] <- median(X_tcr[!na_idx, j], na.rm = TRUE)
-  }
-  for (j in seq_len(ncol(X_hla))) {
-    na_idx <- is.na(X_hla[, j])
-    if (any(na_idx)) X_hla[na_idx, j] <- median(X_hla[!na_idx, j], na.rm = TRUE)
-  }
+  # Raw feature matrices. Imputation happens inside each fold from training rows
+  # only. Whole-cohort median imputation would leak the held-out rows.
+  X_tcr_full <- as.matrix(combined_data[, tcr_features, drop = FALSE])
+  X_hla_full <- as.matrix(combined_data[, all_hla_features, drop = FALSE])
 
-  # Storage for out-of-fold predictions
-  tcr_oof_preds <- numeric(n_samples)
-  hla_oof_preds <- numeric(n_samples)
-  ensemble_oof_preds <- numeric(n_samples)
-  tcr_oof_preds[] <- NA
-  hla_oof_preds[] <- NA
-  ensemble_oof_preds[] <- NA
-
-  # Feature tracking
-  tcr_fold_features <- list()
-  hla_fold_coefs <- list()
-
-  log_message(sprintf("    TCR sub-model: Elastic net (alpha=0.5, lambda.min) on %d features", ncol(X_tcr)))
-  log_message(sprintf("    HLA sub-model: Logistic regression on %d pre-selected feature(s): %s",
-                      ncol(X_hla), paste(selected_hla_features, collapse = ", ")))
-  log_message(sprintf("    Combination: Weighted average of sub-model probabilities"))
+  cv_spec <- resolve_cv_scheme(cfg)
+  log_message(sprintf("    CV scheme: %s (k=%s, reps=%s)",
+                      cv_spec$scheme, cv_spec$k, cv_spec$reps))
+  log_message(sprintf("    TCR sub-model: Elastic net (alpha=0.5, lambda.min) on %d features",
+                      ncol(X_tcr_full)))
+  log_message(sprintf("    HLA sub-model: Logistic regression on features ranked inside each training fold (%d candidates)",
+                      ncol(X_hla_full)))
 
   # ---------------------------------------------------------------------------
-  # PHASE 1: LOPO-CV to get out-of-fold predictions from each sub-model
+  # S4: ENSEMBLE WEIGHT IS FIXED A PRIORI
   # ---------------------------------------------------------------------------
-  for (i in seq_len(n_samples)) {
-    train_idx <- setdiff(seq_len(n_samples), i)
-    y_train <- y_vec[train_idx]
+  # The old code maximised AUC over an 11-point weight grid on the very
+  # out-of-fold predictions it then reported. Selecting on the evaluation set is
+  # leakage whether or not models are refit, and it is what drove w to 1.0 and
+  # forced auc_improvement to exactly 0.
+  #
+  # Two repairs were available: nest the grid inside the resampling, or fix the
+  # weight a priori. We fix it. With 15 events, choosing one of 11 weights on an
+  # inner split of about 30 patients is noise fitting, and nesting would require
+  # an inner CV per outer fold, which makes the label-permutation test in S5
+  # computationally infeasible at a useful number of permutations. A fixed,
+  # pre-specified w = 0.5 gives each sub-model equal say and involves no outcome
+  # information at all, so the ensemble is an honest pre-specified model and the
+  # ensemble-minus-TCR difference is free to be negative.
+  best_weight <- cfg$modeling$hla_ensemble_weight %||% 0.5
+  best_weight <- max(0, min(1, as.numeric(best_weight)))
+  log_message(sprintf("    Ensemble weight FIXED a priori: w=%.2f (TCR) / %.2f (HLA). Not searched.",
+                      best_weight, 1 - best_weight))
+  results$ensemble_weight_source <- "fixed_a_priori"
 
-    # --- TCR sub-model (elastic net, matching Step 6) ---
-    set.seed(HLA_ANALYSIS_SEED + i)
-    tcr_fit <- tryCatch({
-      glmnet::cv.glmnet(
-        x = X_tcr[train_idx, , drop = FALSE],
-        y = y_train,
-        family = "binomial",
-        alpha = 0.5,
-        nfolds = min(5, length(y_train) - 1),
-        type.measure = "deviance"
-      )
-    }, error = function(e) NULL)
-
-    if (!is.null(tcr_fit)) {
-      tcr_oof_preds[i] <- predict(tcr_fit, newx = X_tcr[i, , drop = FALSE],
-                                    s = "lambda.min", type = "response")[1]
-      coefs <- as.vector(coef(tcr_fit, s = "lambda.min"))[-1]
-      tcr_fold_features[[i]] <- tcr_features[coefs != 0]
-    }
-
-    # --- HLA sub-model (simple logistic regression on pre-selected features) ---
-    # With only 1-2 pre-selected features, no regularization is needed.
-    # This avoids the problem where elastic net eliminates all weak HLA features.
-    hla_train_df <- data.frame(
-      y = y_train,
-      X_hla[train_idx, , drop = FALSE]
-    )
-    hla_test_df <- data.frame(X_hla[i, , drop = FALSE])
-
-    hla_fit <- tryCatch({
-      suppressWarnings(glm(y ~ ., data = hla_train_df, family = binomial))
-    }, error = function(e) NULL)
-
-    if (!is.null(hla_fit) && hla_fit$converged) {
-      hla_oof_preds[i] <- predict(hla_fit, newdata = hla_test_df, type = "response")
-      hla_fold_coefs[[i]] <- coef(hla_fit)[-1]  # exclude intercept
-    }
+  # ---------------------------------------------------------------------------
+  # Rank HLA features using TRAINING rows only
+  # ---------------------------------------------------------------------------
+  rank_hla_features_in_fold <- function(train_rows, y_train) {
+    n_ev_train <- min(sum(y_train == 1), sum(y_train == 0))
+    max_by_epv <- max(1, floor(n_ev_train / 5) - length(tcr_features))
+    n_take <- max(1, min(max_by_epv, 2, length(all_hla_features)))
+    pvals <- vapply(all_hla_features, function(f) {
+      v <- X_hla_full[train_rows, f]
+      a <- v[y_train == 1]; b <- v[y_train == 0]
+      a <- a[!is.na(a)]; b <- b[!is.na(b)]
+      if (length(a) < 2 || length(b) < 2) return(1)
+      if (length(unique(c(a, b))) < 2) return(1)
+      p <- suppressWarnings(tryCatch(stats::wilcox.test(a, b)$p.value,
+                                     error = function(e) NA_real_))
+      if (is.na(p)) 1 else p
+    }, numeric(1))
+    names(sort(pvals))[seq_len(n_take)]
   }
 
   # ---------------------------------------------------------------------------
-  # PHASE 2: Optimize ensemble weight via grid search on OOF predictions
+  # One full pass of the ensemble pipeline over a given label vector
   # ---------------------------------------------------------------------------
-  # For each candidate weight w, compute ensemble_pred = w * tcr + (1-w) * hla
-  # using the OOF predictions from Phase 1, then evaluate AUC.
-  # This does NOT refit any models — it only linearly combines existing OOF
-  # predictions, so there is no information leakage.
-  valid_both <- !is.na(tcr_oof_preds) & !is.na(hla_oof_preds)
-  weight_grid <- seq(0, 1, by = 0.1)
-  best_weight <- 1.0  # default: TCR-only (safe fallback)
-  best_weight_auc <- -1
+  # Everything that can see labels lives inside this function: fold construction,
+  # HLA feature ranking, imputation, both sub-model fits. The permutation test in
+  # S5 calls it on shuffled labels, so the null absorbs every one of those steps.
+  run_ensemble_cv <- function(y_in, fold_seed, weight) {
+    folds <- make_cv_folds(y_in, scheme = cv_spec$scheme, k = cv_spec$k,
+                           reps = cv_spec$reps, seed = fold_seed)
+    n_rep <- folds$reps
+    tcr_mat <- matrix(NA_real_, nrow = n_samples, ncol = n_rep)
+    hla_mat <- matrix(NA_real_, nrow = n_samples, ncol = n_rep)
+    tcr_feats <- list()
+    hla_coefs <- list()
 
-  # Check if HLA predictions are degenerate (near-constant from over-regularization)
-  hla_pred_sd <- sd(hla_oof_preds[valid_both], na.rm = TRUE)
-  hla_degenerate <- !is.na(hla_pred_sd) && hla_pred_sd < 0.01
+    for (r in seq_len(n_rep)) {
+      assign_r <- folds$assignments[[r]]
+      for (kk in sort(unique(assign_r))) {
+        test_idx  <- which(assign_r == kk)
+        train_idx <- which(assign_r != kk)
+        y_train   <- y_in[train_idx]
+        if (length(unique(y_train)) < 2) next
 
-  if (hla_degenerate) {
-    log_warning(sprintf("    HLA predictions are degenerate (sd=%.2e) — using TCR-only (w=1.0)",
-                        hla_pred_sd))
-    best_weight <- 1.0
-  } else if (sum(valid_both) >= 15) {
-    for (w in weight_grid) {
-      ens_preds_w <- w * tcr_oof_preds[valid_both] + (1 - w) * hla_oof_preds[valid_both]
-      # Skip if ensemble predictions are degenerate
-      if (sd(ens_preds_w) < 0.01) next
-      roc_w <- tryCatch(
-        pROC::roc(y_vec[valid_both], ens_preds_w, quiet = TRUE),
-        error = function(e) NULL
-      )
-      auc_w <- if (!is.null(roc_w)) as.numeric(pROC::auc(roc_w)) else NA_real_
-      if (!is.na(auc_w) && auc_w > best_weight_auc) {
-        best_weight_auc <- auc_w
-        best_weight <- w
+        # --- TCR sub-model: elastic net, training-row imputation ---
+        Xt_tr <- X_tcr_full[train_idx, , drop = FALSE]
+        Xt_te <- X_tcr_full[test_idx, , drop = FALSE]
+        med_t <- apply(Xt_tr, 2, stats::median, na.rm = TRUE)
+        for (j in seq_len(ncol(Xt_tr))) {
+          if (is.na(med_t[j])) med_t[j] <- 0
+          Xt_tr[is.na(Xt_tr[, j]), j] <- med_t[j]
+          Xt_te[is.na(Xt_te[, j]), j] <- med_t[j]
+        }
+
+        set.seed(fold_seed + 1000L * r + kk)
+        tcr_fit <- tryCatch({
+          glmnet::cv.glmnet(
+            x = Xt_tr, y = y_train,
+            family = "binomial", alpha = 0.5,
+            nfolds = min(5, length(y_train) - 1),
+            type.measure = "deviance"
+          )
+        }, error = function(e) NULL)
+
+        if (!is.null(tcr_fit)) {
+          tcr_mat[test_idx, r] <- as.numeric(
+            predict(tcr_fit, newx = Xt_te, s = "lambda.min", type = "response"))
+          cf_t <- as.vector(coef(tcr_fit, s = "lambda.min"))[-1]
+          tcr_feats[[length(tcr_feats) + 1]] <- tcr_features[cf_t != 0]
+        }
+
+        # --- HLA sub-model: rank inside the fold, then unpenalized logistic ---
+        fold_hla <- rank_hla_features_in_fold(train_idx, y_train)
+        Xh_tr <- X_hla_full[train_idx, fold_hla, drop = FALSE]
+        Xh_te <- X_hla_full[test_idx, fold_hla, drop = FALSE]
+        med_h <- apply(Xh_tr, 2, stats::median, na.rm = TRUE)
+        for (j in seq_len(ncol(Xh_tr))) {
+          if (is.na(med_h[j])) med_h[j] <- 0
+          Xh_tr[is.na(Xh_tr[, j]), j] <- med_h[j]
+          Xh_te[is.na(Xh_te[, j]), j] <- med_h[j]
+        }
+
+        hla_train_df <- data.frame(y = y_train, Xh_tr, check.names = FALSE)
+        hla_test_df  <- data.frame(Xh_te, check.names = FALSE)
+        hla_fit <- tryCatch({
+          suppressWarnings(glm(y ~ ., data = hla_train_df, family = binomial))
+        }, error = function(e) NULL)
+
+        if (!is.null(hla_fit) && isTRUE(hla_fit$converged)) {
+          hla_mat[test_idx, r] <- as.numeric(
+            predict(hla_fit, newdata = hla_test_df, type = "response"))
+          cf_h <- coef(hla_fit)[-1]
+          names(cf_h) <- fold_hla
+          hla_coefs[[length(hla_coefs) + 1]] <- cf_h
+        }
       }
     }
-    log_message(sprintf("    Optimal ensemble weight: w=%.1f (TCR) / %.1f (HLA), grid-search AUC=%.3f",
-                        best_weight, 1 - best_weight, best_weight_auc))
-  } else {
-    log_warning(sprintf("    Too few valid predictions (%d) for weight optimization; using w=1.0",
-                        sum(valid_both)))
+
+    ens_mat <- weight * tcr_mat + (1 - weight) * hla_mat
+
+    # Per-repeat AUC with the direction pinned. This is the estimator validated
+    # as unbiased on this cohort. The pooled value from averaged predictions is
+    # reported alongside it, never instead of it.
+    rep_auc <- function(mat) {
+      vapply(seq_len(n_rep), function(r) {
+        ok <- !is.na(mat[, r])
+        if (sum(ok) < 10 || length(unique(y_in[ok])) < 2) return(NA_real_)
+        if (!is.finite(stats::sd(mat[ok, r])) || stats::sd(mat[ok, r]) <= 0) return(NA_real_)
+        as.numeric(pROC::auc(pROC::roc(y_in[ok], mat[ok, r],
+                                       quiet = TRUE, direction = "<")))
+      }, numeric(1))
+    }
+    avg <- function(mat) {
+      v <- rowMeans(mat, na.rm = TRUE)
+      v[is.nan(v)] <- NA_real_
+      v
+    }
+
+    list(
+      tcr = avg(tcr_mat), hla = avg(hla_mat), ens = avg(ens_mat),
+      tcr_rep_auc = rep_auc(tcr_mat),
+      hla_rep_auc = rep_auc(hla_mat),
+      ens_rep_auc = rep_auc(ens_mat),
+      tcr_fold_features = tcr_feats,
+      hla_fold_coefs = hla_coefs,
+      scheme = folds$scheme, k = folds$k, reps = folds$reps
+    )
   }
 
-  # Compute final ensemble OOF predictions using optimal weight
-  for (i in seq_len(n_samples)) {
-    if (!is.na(tcr_oof_preds[i]) && !is.na(hla_oof_preds[i])) {
-      ensemble_oof_preds[i] <- best_weight * tcr_oof_preds[i] +
-                                (1 - best_weight) * hla_oof_preds[i]
+  # ---------------------------------------------------------------------------
+  # S5: pre-generate every permutation BEFORE the first model fit
+  # ---------------------------------------------------------------------------
+  # The fitting functions call set.seed internally. A loop that draws its shuffle
+  # inside the loop body re-draws the same permutation every iteration, which is
+  # how a null can come back with sd exactly 0.
+  n_perms <- as.integer(cfg$modeling$hla_permutations %||% 200)
+  set.seed(HLA_ANALYSIS_SEED + 77L)
+  perm_label_list <- lapply(seq_len(n_perms), function(i) sample(y_vec))
+  n_unique_perms <- length(unique(lapply(perm_label_list, paste, collapse = "")))
+  log_message(sprintf("    Pre-generated %d label permutations (%d distinct) before any model fit",
+                      n_perms, n_unique_perms))
+
+  # ---------------------------------------------------------------------------
+  # Observed run
+  # ---------------------------------------------------------------------------
+  obs_cv <- run_ensemble_cv(y_vec, HLA_ANALYSIS_SEED, best_weight)
+
+  tcr_oof_preds      <- obs_cv$tcr
+  hla_oof_preds      <- obs_cv$hla
+  ensemble_oof_preds <- obs_cv$ens
+  tcr_fold_features  <- obs_cv$tcr_fold_features
+
+  results$cv_scheme <- obs_cv$scheme
+  results$cv_k      <- obs_cv$k
+  results$cv_reps   <- obs_cv$reps
+
+  # Figure captions used to say LOPO-CV. They must say what actually ran.
+  cv_label <- if (identical(obs_cv$scheme, "loo")) {
+    "LOPO-CV"
+  } else {
+    sprintf("repeated stratified %dx%d-fold CV", obs_cv$reps, obs_cv$k)
+  }
+
+  # Features used by the HLA sub-model in a majority of folds. This is a
+  # selection-stability summary for reporting, not a pre-selected input.
+  n_hla_fits <- length(obs_cv$hla_fold_coefs)
+  if (n_hla_fits > 0) {
+    hla_sel_counts <- table(factor(unlist(lapply(obs_cv$hla_fold_coefs, names)),
+                                   levels = all_hla_features))
+    selected_hla_features <- names(hla_sel_counts)[hla_sel_counts >= 0.5 * n_hla_fits]
+    if (length(selected_hla_features) == 0) {
+      selected_hla_features <- names(sort(hla_sel_counts, decreasing = TRUE))[1]
     }
+    # Pad every fold's coefficient vector onto that common set. A fold that did
+    # not rank a feature into its model gave it zero weight.
+    hla_fold_coefs <- lapply(obs_cv$hla_fold_coefs, function(cf) {
+      out <- stats::setNames(rep(0, length(selected_hla_features)), selected_hla_features)
+      shared <- intersect(names(cf), selected_hla_features)
+      if (length(shared) > 0) out[shared] <- cf[shared]
+      out
+    })
+    results$hla_selection_frequency <- as.list(hla_sel_counts / n_hla_fits)
+    log_message(sprintf("    HLA features ranked into the model in >=50%% of %d folds: %s",
+                        n_hla_fits, paste(selected_hla_features, collapse = ", ")))
+  } else {
+    selected_hla_features <- all_hla_features[1]
+    hla_fold_coefs <- list()
+    results$hla_selection_frequency <- list()
+    log_warning("    No HLA sub-model converged in any fold")
   }
 
   # ---------------------------------------------------------------------------
   # Calculate AUCs for all three models
   # ---------------------------------------------------------------------------
-  calc_lopo_auc <- function(preds, y, name) {
+  calc_pooled_auc <- function(preds, y, name) {
     valid <- !is.na(preds)
     if (sum(valid) < 15) {
       log_warning(sprintf("    %s: too few valid predictions (%d)", name, sum(valid)))
@@ -2987,24 +3142,75 @@ evaluate_tcr_hla_combined_model <- function(cfg, unified_df, hla_processed,
                           name, pred_sd))
       return(list(auc = NA_real_, auc_ci = c(NA, NA, NA), roc = NULL, preds = preds))
     }
-    roc_obj <- tryCatch(pROC::roc(y[valid], preds[valid], quiet = TRUE),
+    roc_obj <- tryCatch(pROC::roc(y[valid], preds[valid], quiet = TRUE, direction = "<"),
                          error = function(e) NULL)
     if (is.null(roc_obj)) return(list(auc = NA_real_, auc_ci = c(NA, NA, NA),
                                        roc = NULL, preds = preds))
     auc_val <- as.numeric(pROC::auc(roc_obj))
     auc_ci <- tryCatch(as.numeric(pROC::ci.auc(roc_obj)), error = function(e) c(NA, NA, NA))
-    log_message(sprintf("    %s AUC: %.3f (95%% CI: %.3f - %.3f)",
+    log_message(sprintf("    %s pooled AUC (averaged predictions): %.3f (95%% CI: %.3f - %.3f)",
                         name, auc_val, auc_ci[1], auc_ci[3]))
     list(auc = auc_val, auc_ci = auc_ci, roc = roc_obj, preds = preds)
   }
 
-  tcr_result <- calc_lopo_auc(tcr_oof_preds, y_vec, "TCR-only")
-  hla_result <- calc_lopo_auc(hla_oof_preds, y_vec, "HLA-only")
-  ensemble_result <- calc_lopo_auc(ensemble_oof_preds, y_vec, "Ensemble (TCR+HLA)")
+  tcr_result <- calc_pooled_auc(tcr_oof_preds, y_vec, "TCR-only")
+  hla_result <- calc_pooled_auc(hla_oof_preds, y_vec, "HLA-only")
+  ensemble_result <- calc_pooled_auc(ensemble_oof_preds, y_vec, "Ensemble (TCR+HLA)")
 
   tcr_matched_auc <- tcr_result$auc
   hla_only_auc <- hla_result$auc
   combined_auc <- ensemble_result$auc
+
+  # Report the per-repeat mean and sd alongside the pooled value. The pooled
+  # value averages predictions first and hides the sampling spread.
+  report_rep <- function(rep_auc, name) {
+    m <- mean(rep_auc, na.rm = TRUE)
+    s <- stats::sd(rep_auc, na.rm = TRUE)
+    log_message(sprintf("    %s per-repeat AUC: %s", name,
+                        paste(sprintf("%.3f", rep_auc), collapse = ", ")))
+    log_message(sprintf("    %s per-repeat mean %.4f (sd %.4f)", name, m, s))
+    list(mean = m, sd = s, values = rep_auc)
+  }
+  tcr_rep_stats <- report_rep(obs_cv$tcr_rep_auc, "TCR-only")
+  hla_rep_stats <- report_rep(obs_cv$hla_rep_auc, "HLA-only")
+  ens_rep_stats <- report_rep(obs_cv$ens_rep_auc, "Ensemble (TCR+HLA)")
+
+  results$per_rep_auc_tcr      <- tcr_rep_stats$values
+  results$per_rep_auc_hla      <- hla_rep_stats$values
+  results$per_rep_auc_ensemble <- ens_rep_stats$values
+  results$tcr_only_auc_rep_mean      <- tcr_rep_stats$mean
+  results$tcr_only_auc_rep_sd        <- tcr_rep_stats$sd
+  results$hla_only_auc_rep_mean      <- hla_rep_stats$mean
+  results$hla_only_auc_rep_sd        <- hla_rep_stats$sd
+  results$combined_auc_rep_mean      <- ens_rep_stats$mean
+  results$combined_auc_rep_sd        <- ens_rep_stats$sd
+  results$auc_improvement_rep_mean   <- ens_rep_stats$mean - tcr_rep_stats$mean
+
+  # DEFECT 1 diagnostic. Direction is pinned everywhere, so an anti-predictive
+  # model must show up as an AUC below 0.5 rather than being flipped into one
+  # above it.
+  results$statistics$orientation_tcr <-
+    diagnose_prediction_orientation(y_vec, tcr_oof_preds)
+  results$statistics$orientation_hla <-
+    diagnose_prediction_orientation(y_vec, hla_oof_preds)
+  results$statistics$orientation_ensemble <-
+    diagnose_prediction_orientation(y_vec, ensemble_oof_preds)
+  for (nm in c("tcr", "hla", "ensemble")) {
+    od <- results$statistics[[paste0("orientation_", nm)]]
+    if (!is.null(od) && !is.na(od$auc_natural)) {
+      log_message(sprintf("    Orientation %s: natural %.3f, reversed %.3f, auto %.3f (auto direction '%s'), anti-predictive %s",
+                          nm, od$auc_natural, od$auc_reversed, od$auc_auto,
+                          od$auto_direction, od$anti_predictive))
+    }
+  }
+
+  # The old grid drove w to 1.0, which made the ensemble vector bit-identical to
+  # the TCR vector and the DeLong test a comparison of a curve with itself.
+  ensemble_identical_to_tcr <- isTRUE(all.equal(tcr_oof_preds, ensemble_oof_preds))
+  results$ensemble_identical_to_tcr <- ensemble_identical_to_tcr
+  if (ensemble_identical_to_tcr) {
+    log_warning("    Ensemble predictions are identical to TCR-only. The model comparison below is vacuous.")
+  }
 
   # Create prediction dataframes in standard format
   make_pred_df <- function(preds, y, ids) {
@@ -3047,7 +3253,7 @@ evaluate_tcr_hla_combined_model <- function(cfg, unified_df, hla_processed,
   results$tcr_only_auc <- tcr_matched_auc
   results$hla_only_auc <- hla_only_auc
   results$combined_auc <- combined_auc
-  results$combined_model_name <- sprintf("Weighted Average Ensemble (w=%.1f TCR + %.1f HLA)",
+  results$combined_model_name <- sprintf("Weighted Average Ensemble (fixed a priori w=%.2f TCR + %.2f HLA)",
                                           best_weight, 1 - best_weight)
   results$combined_features <- c(tcr_features, selected_hla_features)
   results$hla_features_added <- selected_hla_features
@@ -3075,61 +3281,102 @@ evaluate_tcr_hla_combined_model <- function(cfg, unified_df, hla_processed,
                           ensemble_weight = best_weight)
 
   # ===========================================================================
-  # 5b. PERMUTATION TEST FOR HLA CONTRIBUTION TO ENSEMBLE
+  # 5b. S5: LABEL-PERMUTATION TEST OVER THE WHOLE PIPELINE
   # ===========================================================================
-  # Shuffle HLA OOF predictions to test whether HLA sub-model adds signal
-  # to the ensemble beyond what TCR provides alone.
-  # With a weighted average ensemble, each permutation is just a vector shuffle
-  # followed by a weighted sum — no model refitting needed, so this is fast.
-  log_message("  Running permutation test for HLA ensemble contribution...")
+  # The old test shuffled the HLA sub-model's OOF PREDICTION VECTOR with the
+  # weight frozen. It never permuted labels, never rebuilt folds, never re-ran
+  # feature ranking and never refit a model, so every leak it was supposed to
+  # detect lived upstream of the step it permuted. Its p-value was 1.000 by
+  # construction.
+  #
+  # The test now permutes the OUTCOME LABELS and re-runs run_ensemble_cv() end to
+  # end on each permutation: fold construction, in-fold HLA ranking, in-fold
+  # imputation, both sub-model fits, and the fixed-weight combination. Whatever
+  # the procedure can extract from pure noise therefore shows up in the null.
+  # The test statistic is the per-repeat mean AUC, the estimator validated here.
+  log_message(sprintf("  Running label-permutation test over the full pipeline (%d permutations)...",
+                      n_perms))
 
-  set.seed(HLA_ANALYSIS_SEED)
-  n_perms <- 1000  # Trivially cheap: no model refitting, just shuffle + weighted sum
-
-  valid_ensemble <- !is.na(tcr_oof_preds) & !is.na(hla_oof_preds)
-  perm_auc_deltas <- numeric(n_perms)
+  perm_tcr_auc <- rep(NA_real_, n_perms)
+  perm_hla_auc <- rep(NA_real_, n_perms)
+  perm_ens_auc <- rep(NA_real_, n_perms)
+  perm_auc_deltas <- rep(NA_real_, n_perms)
 
   for (perm_i in seq_len(n_perms)) {
-    # Shuffle HLA OOF predictions among valid patients (break HLA-outcome association)
-    perm_hla <- hla_oof_preds
-    valid_idx <- which(valid_ensemble)
-    perm_hla[valid_idx] <- hla_oof_preds[sample(valid_idx)]
-
-    # Recompute ensemble with permuted HLA (no model refitting)
-    perm_ens_preds <- best_weight * tcr_oof_preds + (1 - best_weight) * perm_hla
-
-    perm_roc <- tryCatch(
-      pROC::roc(y_vec[valid_ensemble], perm_ens_preds[valid_ensemble], quiet = TRUE),
+    y_perm <- perm_label_list[[perm_i]]
+    perm_cv <- tryCatch(
+      run_ensemble_cv(y_perm, HLA_ANALYSIS_SEED + 10000L * perm_i, best_weight),
       error = function(e) NULL
     )
-    perm_auc <- if (!is.null(perm_roc)) as.numeric(pROC::auc(perm_roc)) else NA_real_
+    if (is.null(perm_cv)) next
+    perm_tcr_auc[perm_i] <- mean(perm_cv$tcr_rep_auc, na.rm = TRUE)
+    perm_hla_auc[perm_i] <- mean(perm_cv$hla_rep_auc, na.rm = TRUE)
+    perm_ens_auc[perm_i] <- mean(perm_cv$ens_rep_auc, na.rm = TRUE)
+    perm_auc_deltas[perm_i] <- perm_ens_auc[perm_i] - perm_tcr_auc[perm_i]
 
-    perm_auc_deltas[perm_i] <- if (!is.na(perm_auc) && !is.na(tcr_matched_auc)) {
-      perm_auc - tcr_matched_auc
-    } else NA_real_
+    if (perm_i %% 50 == 0) {
+      log_message(sprintf("      ... %d/%d permutations done", perm_i, n_perms))
+    }
   }
 
-  observed_delta <- if (!is.na(combined_auc) && !is.na(tcr_matched_auc)) {
-    combined_auc - tcr_matched_auc
-  } else NA_real_
-  valid_perms <- !is.na(perm_auc_deltas)
-  n_valid_perms <- sum(valid_perms)
+  obs_tcr_stat <- tcr_rep_stats$mean
+  obs_hla_stat <- hla_rep_stats$mean
+  obs_ens_stat <- ens_rep_stats$mean
+  observed_delta <- results$auc_improvement_rep_mean
 
-  if (n_valid_perms >= 50 && !is.na(observed_delta)) {
-    perm_p <- (sum(perm_auc_deltas[valid_perms] >= observed_delta) + 1) / (n_valid_perms + 1)
-    log_message(sprintf("    Permutation test: observed ensemble AUC delta = %+.3f, p = %.4f (%d perms)",
-                        observed_delta, perm_p, n_valid_perms))
-    results$statistics$permutation_test <- list(
-      observed_delta = observed_delta,
-      p_value = perm_p,
-      n_permutations = n_valid_perms,
-      null_mean = mean(perm_auc_deltas[valid_perms]),
-      null_sd = sd(perm_auc_deltas[valid_perms])
+  perm_p_one_sided <- function(null_vals, observed) {
+    ok <- !is.na(null_vals)
+    if (sum(ok) < 20 || is.na(observed)) return(NA_real_)
+    (sum(null_vals[ok] >= observed) + 1) / (sum(ok) + 1)
+  }
+  null_summary <- function(null_vals, observed, label) {
+    ok <- !is.na(null_vals)
+    p <- perm_p_one_sided(null_vals, observed)
+    out <- list(
+      observed = observed,
+      p_value = p,
+      n_permutations = sum(ok),
+      null_mean = if (any(ok)) mean(null_vals[ok]) else NA_real_,
+      null_sd = if (any(ok)) stats::sd(null_vals[ok]) else NA_real_,
+      null_median = if (any(ok)) stats::median(null_vals[ok]) else NA_real_,
+      null_q025 = if (any(ok)) unname(stats::quantile(null_vals[ok], 0.025)) else NA_real_,
+      null_q975 = if (any(ok)) unname(stats::quantile(null_vals[ok], 0.975)) else NA_real_
     )
-  } else {
-    log_warning(sprintf("    Permutation test: insufficient data (%d valid perms)", n_valid_perms))
-    results$statistics$permutation_test <- list(p_value = NA, n_permutations = n_valid_perms)
+    out$below_own_null <- !is.na(observed) && !is.na(out$null_median) &&
+      observed < out$null_median
+    log_message(sprintf("    %s: observed %.4f, null mean %.4f (sd %.4f, median %.4f), p = %s%s",
+                        label, observed, out$null_mean, out$null_sd, out$null_median,
+                        ifelse(is.na(p), "NA", sprintf("%.4f", p)),
+                        ifelse(isTRUE(out$below_own_null), "  [observed BELOW its own null]", "")))
+    out
   }
+
+  perm_tcr_summary <- null_summary(perm_tcr_auc, obs_tcr_stat, "TCR-only AUC vs permuted null")
+  perm_hla_summary <- null_summary(perm_hla_auc, obs_hla_stat, "HLA-only AUC vs permuted null")
+  perm_ens_summary <- null_summary(perm_ens_auc, obs_ens_stat, "Ensemble AUC vs permuted null")
+  perm_delta_summary <- null_summary(perm_auc_deltas, observed_delta,
+                                     "Ensemble minus TCR delta vs permuted null")
+
+  # Field names kept for the report writers. p_value stays the delta test.
+  results$statistics$permutation_test <- list(
+    observed_delta = observed_delta,
+    p_value = perm_delta_summary$p_value,
+    n_permutations = perm_delta_summary$n_permutations,
+    null_mean = perm_delta_summary$null_mean,
+    null_sd = perm_delta_summary$null_sd,
+    test_type = "label_permutation_full_pipeline",
+    statistic = "per_repeat_mean_auc",
+    tcr = perm_tcr_summary,
+    hla = perm_hla_summary,
+    ensemble = perm_ens_summary,
+    delta = perm_delta_summary,
+    null_auc_tcr = perm_tcr_auc,
+    null_auc_hla = perm_hla_auc,
+    null_auc_ensemble = perm_ens_auc
+  )
+  results$permutation_p_tcr      <- perm_tcr_summary$p_value
+  results$permutation_p_hla      <- perm_hla_summary$p_value
+  results$permutation_p_ensemble <- perm_ens_summary$p_value
 
   # ===========================================================================
   # 6. DeLong TEST (ensemble vs TCR-only)
@@ -3178,9 +3425,9 @@ evaluate_tcr_hla_combined_model <- function(cfg, unified_df, hla_processed,
 
     # Build ROC curves for each model
     tcr_y <- as.integer(tcr_only_matched$predictions$outcome == "NonStable")
-    tcr_roc <- pROC::roc(tcr_y, tcr_only_matched$predictions$.pred_NonStable, quiet = TRUE)
+    tcr_roc <- pROC::roc(tcr_y, tcr_only_matched$predictions$.pred_NonStable, quiet = TRUE, direction = "<")
     comb_y <- as.integer(combined_model$predictions$outcome == "NonStable")
-    comb_roc <- pROC::roc(comb_y, combined_model$predictions$.pred_NonStable, quiet = TRUE)
+    comb_roc <- pROC::roc(comb_y, combined_model$predictions$.pred_NonStable, quiet = TRUE, direction = "<")
 
     roc_list <- list(
       list(roc = tcr_roc, name = "TCR-only", auc = tcr_matched_auc, color = tcr_col)
@@ -3189,7 +3436,7 @@ evaluate_tcr_hla_combined_model <- function(cfg, unified_df, hla_processed,
     # Add HLA-only if available
     if (!is.null(hla_only_model) && !is.null(hla_only_model$predictions) && !is.na(hla_only_auc)) {
       hla_y <- as.integer(hla_only_model$predictions$outcome == "NonStable")
-      hla_roc <- pROC::roc(hla_y, hla_only_model$predictions$.pred_NonStable, quiet = TRUE)
+      hla_roc <- pROC::roc(hla_y, hla_only_model$predictions$.pred_NonStable, quiet = TRUE, direction = "<")
       roc_list <- c(roc_list, list(
         list(roc = hla_roc, name = "HLA-only", auc = hla_only_auc, color = hla_col)
       ))
@@ -3218,7 +3465,7 @@ evaluate_tcr_hla_combined_model <- function(cfg, unified_df, hla_processed,
     )
 
     # Build subtitle with test results
-    sub_parts <- sprintf("Matched cohort (n=%d), LOPO-CV", n_matched)
+    sub_parts <- sprintf("Matched cohort (n=%d), %s", n_matched, cv_label)
     if (!is.na(delong_result$p_value)) {
       sub_parts <- paste0(sub_parts, sprintf(" | DeLong p=%.3f", delong_result$p_value))
     }
@@ -3394,7 +3641,7 @@ evaluate_tcr_hla_combined_model <- function(cfg, unified_df, hla_processed,
       ggplot2::scale_color_manual(values = pr_color_vals, labels = pr_label_vals) +
       ggplot2::labs(
         title = "Precision-Recall Curve Comparison",
-        subtitle = sprintf("Matched cohort (n=%d), LOPO-CV", n_matched),
+        subtitle = sprintf("Matched cohort (n=%d), %s", n_matched, cv_label),
         x = "Recall (Sensitivity)",
         y = "Precision (PPV)",
         color = "Model"
@@ -3467,7 +3714,7 @@ evaluate_tcr_hla_combined_model <- function(cfg, unified_df, hla_processed,
       ggplot2::scale_size_continuous(range = c(2, 6), name = "Patients per bin") +
       ggplot2::labs(
         title = "Calibration Plot Comparison",
-        subtitle = sprintf("Matched cohort (n=%d), LOPO-CV, 5 bins", n_matched),
+        subtitle = sprintf("Matched cohort (n=%d), %s, 5 bins", n_matched, cv_label),
         x = "Mean Predicted Probability",
         y = "Observed Event Rate",
         color = "Model"
@@ -3543,7 +3790,7 @@ evaluate_tcr_hla_combined_model <- function(cfg, unified_df, hla_processed,
       ggplot2::scale_color_manual(values = outcome_colors_plot, name = "True Outcome") +
       ggplot2::labs(
         title = "Predicted Probability Distribution by Outcome",
-        subtitle = sprintf("Matched cohort (n=%d), LOPO-CV", n_matched),
+        subtitle = sprintf("Matched cohort (n=%d), %s", n_matched, cv_label),
         x = "Model",
         y = "Predicted P(Non-Stable)"
       ) +
@@ -3609,9 +3856,9 @@ evaluate_tcr_hla_combined_model <- function(cfg, unified_df, hla_processed,
         ) +
         ggplot2::coord_flip() +
         ggplot2::labs(
-          title = "Feature Selection Stability Across LOPO Folds",
-          subtitle = sprintf("Weighted Average Ensemble (n=%d folds, w=%.1f/%.1f)\nTCR: elastic net | HLA: logistic regression (%d pre-selected features)",
-                              n_matched, best_weight, 1 - best_weight, length(selected_hla_features)),
+          title = "Feature Selection Stability Across CV Folds",
+          subtitle = sprintf("Weighted Average Ensemble (%d folds, fixed a priori w=%.2f/%.2f)\nTCR: elastic net | HLA: logistic regression, features ranked inside each fold (%d stable)",
+                              n_folds_total, best_weight, 1 - best_weight, length(selected_hla_features)),
           x = "Feature",
           y = "% of Folds Selected"
         ) +
@@ -3665,7 +3912,7 @@ evaluate_tcr_hla_combined_model <- function(cfg, unified_df, hla_processed,
       ggplot2::scale_fill_manual(values = bar_colors) +
       ggplot2::scale_y_continuous(limits = c(0, 1.1), breaks = seq(0, 1, 0.2)) +
       ggplot2::labs(
-        title = "Model Performance Comparison (LOPO-CV AUC)",
+        title = sprintf("Model Performance Comparison (%s AUC)", cv_label),
         subtitle = sub_parts,
         x = "Model",
         y = "AUC"
@@ -3725,7 +3972,7 @@ evaluate_tcr_hla_combined_model <- function(cfg, unified_df, hla_processed,
                            color = "grey50", fontface = "italic") +
         ggplot2::labs(
           title = "Ensemble Contribution: Effect of HLA Features",
-          subtitle = sprintf("Points on diagonal = HLA adds no contribution (w=%.1f/%.1f)\nn=%d patients",
+          subtitle = sprintf("Points on diagonal = HLA adds no contribution (fixed a priori w=%.2f/%.2f)\nn=%d patients",
                               best_weight, 1 - best_weight, nrow(scatter_df)),
           x = "TCR-only Prediction",
           y = "Ensemble Prediction (TCR + HLA)"
@@ -3741,7 +3988,7 @@ evaluate_tcr_hla_combined_model <- function(cfg, unified_df, hla_processed,
     log_warning(sprintf("    Ensemble contribution scatter plot failed: %s", e$message))
   })
 
-  # 8j. HLA Coefficient Distribution Across LOPO Folds
+  # 8j. HLA Coefficient Distribution Across CV Folds
   hla_coef_path <- file.path(output_dir, "hla_coefficient_distribution.pdf")
   tryCatch({
     if (length(hla_fold_coefs) > 0) {
@@ -3779,7 +4026,7 @@ evaluate_tcr_hla_combined_model <- function(cfg, unified_df, hla_processed,
         ggplot2::coord_flip() +
         ggplot2::labs(
           title = "HLA Feature Coefficients (Logistic Regression)",
-          subtitle = sprintf("Mean ± SD across %d LOPO folds\nNote: ensemble weight w=%.1f → HLA contribution weighted at %.0f%%",
+          subtitle = sprintf("Mean ± SD across %d CV folds\nNote: ensemble weight fixed a priori at w=%.2f → HLA contribution weighted at %.0f%%",
                               length(hla_fold_coefs), best_weight, (1 - best_weight) * 100),
           x = "HLA Feature",
           y = "Coefficient (log-odds)"
@@ -3808,7 +4055,7 @@ evaluate_tcr_hla_combined_model <- function(cfg, unified_df, hla_processed,
                             color = "grey50") +
         ggplot2::coord_flip() +
         ggplot2::labs(
-          title = "HLA Coefficient Distribution Across LOPO Folds",
+          title = "HLA Coefficient Distribution Across CV Folds",
           subtitle = sprintf("%d folds, %d HLA features",
                               length(hla_fold_coefs), length(selected_hla_features)),
           x = "HLA Feature",
@@ -3920,6 +4167,8 @@ evaluate_tcr_hla_combined_model <- function(cfg, unified_df, hla_processed,
     tcr_only_matched = list(
       model = "Elastic Net (glmnet)",
       auc = tcr_matched_auc,
+      auc_rep_mean = results$tcr_only_auc_rep_mean,
+      auc_rep_sd = results$tcr_only_auc_rep_sd,
       n_features = length(tcr_features),
       features = tcr_features,
       n_patients = n_matched
@@ -3930,33 +4179,54 @@ evaluate_tcr_hla_combined_model <- function(cfg, unified_df, hla_processed,
       note = "Original Step 6 AUC on full cohort (for reference)"
     ),
     hla_only = list(
-      model = sprintf("Logistic Regression (%d pre-selected features)", length(selected_hla_features)),
+      model = sprintf("Logistic Regression (features ranked inside each fold, %d stable)",
+                      length(selected_hla_features)),
       auc = hla_only_auc,
+      auc_rep_mean = results$hla_only_auc_rep_mean,
+      auc_rep_sd = results$hla_only_auc_rep_sd,
       n_features = length(selected_hla_features),
       features = selected_hla_features,
       n_patients = n_matched
     ),
     tcr_hla_ensemble = list(
-      model = sprintf("Weighted Average Ensemble (w=%.1f TCR + %.1f HLA)", best_weight, 1 - best_weight),
+      model = sprintf("Weighted Average Ensemble (fixed a priori w=%.2f TCR + %.2f HLA)", best_weight, 1 - best_weight),
       auc = combined_auc,
+      auc_rep_mean = results$combined_auc_rep_mean,
+      auc_rep_sd = results$combined_auc_rep_sd,
       n_tcr_features = length(tcr_features),
       n_hla_features = length(selected_hla_features),
       tcr_features = tcr_features,
       hla_features = selected_hla_features,
       n_patients = n_matched,
-      ensemble_weight = best_weight
+      ensemble_weight = best_weight,
+      ensemble_weight_source = "fixed_a_priori"
     ),
     comparison = list(
       auc_improvement = results$auc_improvement,
+      auc_improvement_rep_mean = results$auc_improvement_rep_mean,
       delong_p_value = delong_result$p_value,
       delong_significant = results$delong_significant,
       permutation_p = results$statistics$permutation_test$p_value,
+      permutation_p_tcr = results$permutation_p_tcr,
+      permutation_p_hla = results$permutation_p_hla,
+      permutation_p_ensemble = results$permutation_p_ensemble,
+      ensemble_identical_to_tcr = results$ensemble_identical_to_tcr,
       perfect_separation = perfect_separation,
-      method = "Weighted Average Ensemble (permutation + DeLong)",
+      method = "Weighted Average Ensemble, fixed a priori weight, label permutation + DeLong",
+      cv_scheme = results$cv_scheme,
+      cv_k = results$cv_k,
+      cv_reps = results$cv_reps,
       ensemble_weight = best_weight
     ),
     univariate_hla = univariate_results,
-    permutation_test = results$statistics$permutation_test
+    hla_univariate_verdict = hla_univariate_verdict,
+    permutation_test = results$statistics$permutation_test,
+    orientation = list(
+      cached_step6 = results$statistics$cached_tcr_orientation,
+      tcr = results$statistics$orientation_tcr,
+      hla = results$statistics$orientation_hla,
+      ensemble = results$statistics$orientation_ensemble
+    )
   )
 
   saveRDS(comparison_output, file.path(summary_dir, "tcr_hla_model_comparison.rds"))
@@ -3968,10 +4238,26 @@ evaluate_tcr_hla_combined_model <- function(cfg, unified_df, hla_processed,
   summary_df <- tibble::tibble(
     model = c("TCR-only (matched)", "HLA-only", "Ensemble (TCR+HLA)"),
     algorithm = c("Elastic Net (alpha=0.5, lambda.min)",
-                  sprintf("Logistic Regression (%d pre-selected)", length(selected_hla_features)),
-                  sprintf("Weighted Average (w=%.1f/%.1f)", best_weight, 1 - best_weight)),
+                  sprintf("Logistic Regression (in-fold ranking, %d stable)", length(selected_hla_features)),
+                  sprintf("Weighted Average (fixed a priori w=%.2f/%.2f)", best_weight, 1 - best_weight)),
     n_patients = rep(n_matched, 3),
+    cv_scheme = rep(results$cv_scheme %||% NA_character_, 3),
     cv_auc = c(tcr_matched_auc, hla_only_auc, combined_auc),
+    cv_auc_rep_mean = c(results$tcr_only_auc_rep_mean,
+                        results$hla_only_auc_rep_mean,
+                        results$combined_auc_rep_mean),
+    cv_auc_rep_sd = c(results$tcr_only_auc_rep_sd,
+                      results$hla_only_auc_rep_sd,
+                      results$combined_auc_rep_sd),
+    permuted_null_mean = c(perm_tcr_summary$null_mean,
+                           perm_hla_summary$null_mean,
+                           perm_ens_summary$null_mean),
+    permuted_null_sd = c(perm_tcr_summary$null_sd,
+                         perm_hla_summary$null_sd,
+                         perm_ens_summary$null_sd),
+    permutation_p_vs_own_null = c(perm_tcr_summary$p_value,
+                                  perm_hla_summary$p_value,
+                                  perm_ens_summary$p_value),
     n_features = c(length(tcr_features), length(selected_hla_features),
                    length(tcr_features) + length(selected_hla_features)),
     n_hla_features = c(0, length(selected_hla_features), length(selected_hla_features)),
@@ -3983,6 +4269,20 @@ evaluate_tcr_hla_combined_model <- function(cfg, unified_df, hla_processed,
   )
   readr::write_csv(summary_df, file.path(summary_dir, "tcr_hla_model_comparison.csv"))
 
+  # The headline claim. It rests on the univariate tests, not on the ensemble
+  # arithmetic, and the discrimination numbers are reported against their own
+  # permuted nulls so a value below its null cannot be read as performance.
+  log_message("  ---- TCR + HLA conclusion ----")
+  log_message(sprintf("    %s", hla_univariate_verdict$conclusion %||% "univariate verdict unavailable"))
+  log_message(sprintf("    TCR-only  per-repeat mean AUC %.4f (sd %.4f) vs permuted null %.4f",
+                      results$tcr_only_auc_rep_mean, results$tcr_only_auc_rep_sd,
+                      perm_tcr_summary$null_mean))
+  log_message(sprintf("    HLA-only  per-repeat mean AUC %.4f (sd %.4f) vs permuted null %.4f",
+                      results$hla_only_auc_rep_mean, results$hla_only_auc_rep_sd,
+                      perm_hla_summary$null_mean))
+  log_message(sprintf("    Ensemble  per-repeat mean AUC %.4f (sd %.4f) vs permuted null %.4f",
+                      results$combined_auc_rep_mean, results$combined_auc_rep_sd,
+                      perm_ens_summary$null_mean))
   log_message("  TCR + HLA model comparison completed")
 
   results
@@ -3998,6 +4298,9 @@ evaluate_tcr_hla_combined_model <- function(cfg, unified_df, hla_processed,
 #' @param outcome Outcome variable name
 #' @return List with AUC, predictions, coefficients, and model details
 #' @noRd
+# UNREFERENCED. No caller anywhere in the repo. Kept in place, but it still
+# carries the contaminated pattern: single-patient hold-out plus whole-cohort
+# handling. Do not revive it without the S1/S2 repairs applied above.
 train_combined_model_lopo <- function(data, features, outcome) {
 
   set.seed(HLA_ANALYSIS_SEED)
@@ -4073,7 +4376,7 @@ train_combined_model_lopo <- function(data, features, outcome) {
   }
 
   roc_obj <- tryCatch({
-    pROC::roc(y[valid_idx], cv_predictions[valid_idx], quiet = TRUE)
+    pROC::roc(y[valid_idx], cv_predictions[valid_idx], quiet = TRUE, direction = "<")
   }, error = function(e) NULL)
 
   if (is.null(roc_obj)) {
@@ -4262,6 +4565,8 @@ compare_models_delong_direct <- function(tcr_predictions, combined_predictions, 
 #' @param output_path Output file path
 #' @param cfg Configuration list
 #' @noRd
+# UNREFERENCED. No caller anywhere in the repo. It assumes the contaminated
+# LOPO prediction vectors and is kept only so nothing silently breaks.
 plot_tcr_hla_roc_comparison <- function(tcr_predictions, combined_predictions,
                                          tcr_auc, combined_auc, delong_p,
                                          outcome_var, output_path, cfg) {
@@ -4434,6 +4739,8 @@ plot_hla_feature_contribution <- function(combined_results, hla_features,
 #' @param output_path Output file path
 #' @param cfg Configuration list
 #' @noRd
+# UNREFERENCED. No caller anywhere in the repo. It assumes the contaminated
+# LOPO AUCs and is kept only so nothing silently breaks.
 plot_model_comparison_summary <- function(tcr_only_auc, combined_auc,
                                            tcr_model, combined_model,
                                            hla_features, delong_p,

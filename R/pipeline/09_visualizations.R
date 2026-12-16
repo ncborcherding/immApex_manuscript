@@ -4053,7 +4053,7 @@ generate_prediction_figures_single <- function(plot_df, prediction_results, outp
 
           # Calculate AUC for this single feature
           single_auc <- tryCatch({
-            roc_obj <- pROC::roc(plot_df$outcome, plot_df$feature_value, quiet = TRUE)
+            roc_obj <- pROC::roc(plot_df$outcome, plot_df$feature_value, quiet = TRUE, direction = "<")
             round(pROC::auc(roc_obj), 3)
           }, error = function(e) NA)
 
@@ -4145,7 +4145,7 @@ generate_prediction_figures_single <- function(plot_df, prediction_results, outp
       # Create a summary text plot
       summary_text <- c(
         sprintf("Model: Elastic Net (alpha = 0.5)"),
-        sprintf("Validation: Leave-One-Patient-Out CV"),
+        sprintf("Validation: repeated stratified k-fold CV"),
         "",
         sprintf("Sample Size: %d patients", prediction_results$n_samples),
         sprintf("Events (Non-Stable): %d (%.1f%%)",
@@ -7267,7 +7267,7 @@ generate_benchmarking_figures <- function(benchmark_results, output_dir) {
         ggplot2::scale_y_continuous(limits = c(0, 1)) +
         ggplot2::labs(
           title = "Predictive Model Comparison",
-          subtitle = "Leave-One-Patient-Out Cross-Validation",
+          subtitle = "Repeated stratified k-fold cross-validation",
           x = "Model",
           y = "Performance Metric",
           fill = "Metric"

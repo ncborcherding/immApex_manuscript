@@ -1,0 +1,59 @@
+Warning message:
+package ‘dplyr’ was built under R version 4.5.2 
+n=151 events=73 | reps=20 perm_reps=5 n_perm=10000
+building fold cache (unsupervised: residualisation + imputation) ...
+  cache built in 0.1 min
+lambda rule: lambda.1se
+
+--- point estimates ---
+  depth AUC = 0.5551  (sd across reps 0.0247)
+  D     AUC = 0.5709  (sd across reps 0.0311)
+  T     AUC = 0.5644  (sd across reps 0.0250)
+  DT    AUC = 0.5731  (sd across reps 0.0415)
+  DV    AUC = 0.5617  (sd across reps 0.0305)
+  DTV   AUC = 0.5711  (sd across reps 0.0357)
+  ~0.05 min per arm at 20 reps
+
+=== OBSERVED ===
+ depth      D      T     DT     DV    DTV 
+0.5551 0.5709 0.5644 0.5731 0.5617 0.5711 
+
+Increments:
+      T       D       V 
+ 0.0022  0.0158 -0.0092 
+
+--- permutation null, B=10000 at 5 reps ---
+
+observed at perm_reps:
+     T      D      V 
+0.0051 0.0007 0.0028 
+  running on 12 cores
+  500/10000  2.3 min, ~44.2 min left
+  1000/10000  4.7 min, ~42.6 min left
+  1500/10000  7.1 min, ~40.2 min left
+  2000/10000  9.5 min, ~38.1 min left
+  2500/10000  12.2 min, ~36.5 min left
+  3000/10000  14.8 min, ~34.5 min left
+  3500/10000  17.3 min, ~32.1 min left
+  4000/10000  19.7 min, ~29.6 min left
+  4500/10000  22.2 min, ~27.1 min left
+  5000/10000  24.5 min, ~24.5 min left
+  5500/10000  27.0 min, ~22.1 min left
+  6000/10000  29.4 min, ~19.6 min left
+  6500/10000  32.0 min, ~17.2 min left
+  7000/10000  34.5 min, ~14.8 min left
+  7500/10000  37.1 min, ~12.4 min left
+  8000/10000  39.5 min, ~9.9 min left
+  8500/10000  41.9 min, ~7.4 min left
+  9000/10000  44.3 min, ~4.9 min left
+  9500/10000  46.7 min, ~2.5 min left
+  10000/10000  49.0 min, ~0.0 min left
+
+=== PERMUTATION (one-sided) ===
+  Delta_T = +0.0051 | null mean +0.0008 sd 0.0110 | p = 0.1538
+  Delta_D = +0.0007 | null mean +0.0005 sd 0.0086 | p = 0.3011
+  Delta_V = +0.0028 | null mean +0.0001 sd 0.0064 | p = 0.1508
+
+  Monte Carlo SE of p: T 0.0036  D 0.0046  V 0.0036
+
+done -> output/Sigdel2022/Summaries/Increment/lambda.1se

@@ -45,7 +45,8 @@ run_networks <- function(cfg, import_results, force = FALSE, parallel = FALSE) {
 
   # Step 1: Extract DRTC clone lists
   log_message("[1/3] Extracting DRTC clone lists...")
-  drtc_clones <- extract_drtc_clones(drtc_meta, repertoire_list, drtc_dir)
+  drtc_clones <- extract_drtc_clones(drtc_meta, repertoire_list, drtc_dir,
+                                     meta = meta, cfg = cfg)
   log_message(sprintf("  Extracted DRTC clones for %d patients", length(drtc_clones)))
 
   # Step 2: Extract viral-specific clone lists (EBV/CMV via VDJdb)
@@ -75,12 +76,39 @@ run_networks <- function(cfg, import_results, force = FALSE, parallel = FALSE) {
     tissue = tissues,
     stringsAsFactors = FALSE
   )
+  jobs$draw <- NA_character_
 
   # Filter to jobs that need processing
   jobs$network_file <- file.path(
     network_dir,
     sprintf("%s_tp%02d_%s_Network.rds", jobs$patient, jobs$timepoint, jobs$tissue)
   )
+
+  # Non-scheduled draws (event-triggered and off-schedule) carry timepoint = NA
+  # and so are not expressible in the expand.grid above. Added 2026-11-22: one
+  # job per distinct (sample_id, draw, tissue) actually present in `meta`. The
+  # scheduled grid is untouched, so every pre-existing network keeps its path.
+  if ("draw" %in% names(meta)) {
+    ns <- meta[!is.na(meta$draw), c("sample_id", "draw", "tissue")]
+    ns <- unique(ns)
+    if (nrow(ns) > 0L) {
+      extra <- data.frame(
+        patient      = ns$sample_id,
+        timepoint    = NA_real_,
+        tissue       = ns$tissue,
+        draw         = ns$draw,
+        stringsAsFactors = FALSE
+      )
+      extra$network_file <- file.path(
+        network_dir,
+        sprintf("%s_%s_%s_Network.rds", extra$patient, extra$draw, extra$tissue)
+      )
+      jobs <- rbind(jobs, extra[, names(jobs)])
+      log_message(sprintf("  %d non-scheduled draw network(s) queued (event / off-schedule)",
+                          nrow(extra)))
+    }
+  }
+
   jobs$exists <- file.exists(jobs$network_file)
 
   if (!force) {
@@ -98,6 +126,11 @@ run_networks <- function(cfg, import_results, force = FALSE, parallel = FALSE) {
     return(list(drtc_clones = drtc_clones, viral_clones = viral_clones))
   }
 
+  # Per-job outcome, filled by the sequential branch and written out below for
+  # the non-scheduled draws. The parallel branch leaves it at "not_recorded",
+  # which the ingest log then says plainly rather than implying success.
+  job_status <- rep("not_recorded", nrow(jobs_to_run))
+
   # Build networks (parallel or sequential)
   if (parallel && requireNamespace("future.apply", quietly = TRUE)) {
     log_message("  Using parallel processing...")
@@ -106,10 +139,7 @@ run_networks <- function(cfg, import_results, force = FALSE, parallel = FALSE) {
       seq_len(nrow(jobs_to_run)),
       function(i) {
         job <- jobs_to_run[i, ]
-        patient_meta <- meta[meta$sample_id == job$patient, ]
-        subset_meta <- patient_meta[
-          patient_meta$timepoint == job$timepoint &
-          patient_meta$tissue == job$tissue, ]
+        subset_meta <- subset_meta_for_job(meta, job)
 
         if (nrow(subset_meta) == 0) return(NULL)
 
@@ -140,16 +170,18 @@ run_networks <- function(cfg, import_results, force = FALSE, parallel = FALSE) {
     for (i in seq_len(nrow(jobs_to_run))) {
       job <- jobs_to_run[i, ]
 
+      tag <- if (is.na(job$draw)) sprintf("%s_tp%02d_%s", job$patient, job$timepoint, job$tissue)
+             else                 sprintf("%s_%s_%s", job$patient, job$draw, job$tissue)
       if (i %% 10 == 0 || i == nrow(jobs_to_run)) {
-        log_progress(i, nrow(jobs_to_run),
-                     sprintf("%s_tp%02d_%s", job$patient, job$timepoint, job$tissue))
+        log_progress(i, nrow(jobs_to_run), tag)
       }
 
-      patient_meta <- meta %>% filter(sample_id == job$patient)
-      subset_meta <- patient_meta %>%
-        filter(timepoint == job$timepoint, tissue == job$tissue)
+      subset_meta <- subset_meta_for_job(meta, job)
 
-      if (nrow(subset_meta) == 0) next
+      if (nrow(subset_meta) == 0) {
+        job_status[i] <- "no_metadata_rows"
+        next
+      }
 
       network <- build_single_network(
         cfg = cfg,
@@ -163,8 +195,28 @@ run_networks <- function(cfg, import_results, force = FALSE, parallel = FALSE) {
       if (!is.null(network)) {
         saveRDS(network, job$network_file)
         n_built <- n_built + 1
+        job_status[i] <- "built"
+      } else {
+        # A silent NULL is how three merged graphs survived once already, so
+        # every refusal is named. build_single_network() returns NULL below
+        # cfg$network$min_network_nodes.
+        job_status[i] <- "null_below_min_nodes_or_no_repertoire"
+        log_warning(sprintf("  no network built for %s", tag))
       }
     }
+  }
+
+  # Per-job outcome for the non-scheduled draws, so an ingestion that quietly
+  # produced nothing is visible in an artifact rather than only in the console.
+  if (any(!is.na(jobs_to_run$draw))) {
+    ing <- jobs_to_run[!is.na(jobs_to_run$draw), c("patient", "tissue", "draw", "network_file")]
+    ing$status <- job_status[!is.na(jobs_to_run$draw)]
+    dir.create(file.path(cfg$paths$summary_dir, "Gates"), recursive = TRUE, showWarnings = FALSE)
+    utils::write.csv(ing, file.path(cfg$paths$summary_dir, "Gates",
+                                    "sanders_event_ingest_log.csv"), row.names = FALSE)
+    log_message(sprintf("  non-scheduled draw outcomes: %s",
+                        paste(names(table(ing$status)), table(ing$status),
+                              sep = "=", collapse = ", ")))
   }
 
   log_message(sprintf("Network building complete: %d built, %d skipped (already exist)",
@@ -182,7 +234,8 @@ run_networks <- function(cfg, import_results, force = FALSE, parallel = FALSE) {
 #' @param repertoire_list All repertoires
 #' @param drtc_dir Output directory for DRTC files
 #' @return Named list of DRTC clones by patient and type
-extract_drtc_clones <- function(drtc_meta, repertoire_list, drtc_dir) {
+extract_drtc_clones <- function(drtc_meta, repertoire_list, drtc_dir,
+                                meta = NULL, cfg = NULL) {
   drtc_clones <- list()
 
   if (is.null(drtc_meta) || nrow(drtc_meta) == 0) {
@@ -216,10 +269,40 @@ extract_drtc_clones <- function(drtc_meta, repertoire_list, drtc_dir) {
         drtc_clones[[drtc_sample]] <- list()
       }
 
-      drtc_clones[[drtc_sample]][[drtc_type]] <- drtc_rep %>%
-        select(any_of(c("v", "amino_acid"))) %>%
-        distinct() %>%
-        arrange(v, amino_acid)
+      # Call donor-reactive clones by differential abundance against the
+      # patient's own unstimulated pre-transplant PBMC. Before 2026-11-18 this
+      # was a bare distinct() with NO filter, so every clone present anywhere in
+      # the 7-day MLR culture was labelled donor-reactive -- bystanders, carried
+      # -over non-proliferating cells and all. Across the 108 sorts the published
+      # definition keeps a median of 19% of them.
+      drtc_tbl <- NULL
+      if (!is.null(meta) && !is.null(cfg)) {
+        bulk <- load_pretx_bulk(drtc_sample, meta)
+        if (!is.null(bulk)) {
+          drtc_tbl <- drtc_differential_abundance(drtc_rep, bulk, cfg)
+        } else {
+          log_warning(sprintf(
+            "  %s: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.",
+            drtc_sample))
+        }
+      }
+
+      min_clones <- cfg$drtc$min_drtc_clones %||% 5L
+      if (!is.null(drtc_tbl) && nrow(drtc_tbl) > 0) {
+        keep <- drtc_tbl[drtc_tbl$is_drtc, c("v", "amino_acid"), drop = FALSE]
+        # Below min_drtc_clones the sort yields nothing rather than a fraction
+        # computed on 0-4 clones, which would be noise encoded as a number.
+        drtc_clones[[drtc_sample]][[drtc_type]] <- if (nrow(keep) >= min_clones) {
+          keep %>% distinct() %>% arrange(v, amino_acid)
+        } else {
+          NULL
+        }
+      } else {
+        drtc_clones[[drtc_sample]][[drtc_type]] <- drtc_rep %>%
+          select(any_of(c("v", "amino_acid"))) %>%
+          distinct() %>%
+          arrange(v, amino_acid)
+      }
 
       # Save DRTC clone list
       saveRDS(
@@ -411,27 +494,60 @@ build_single_network <- function(cfg, subset_meta, repertoire_list, drtc_clones,
   })
 }
 
+#' Rows of `meta` belonging to one network job
+#'
+#' One place, so the scheduled and non-scheduled selection rules cannot drift
+#' between the parallel and sequential branches of run_networks(). A scheduled
+#' job selects on timepoint; a non-scheduled job selects on the draw token.
+#' @param meta Metadata tibble
+#' @param job One row of the jobs data frame
+#' @return Subset of `meta`
+subset_meta_for_job <- function(meta, job) {
+  pm <- meta[meta$sample_id == job$patient & meta$tissue == job$tissue, , drop = FALSE]
+  if (nrow(pm) == 0L) return(pm)
+  if (is.na(job$draw)) {
+    pm[!is.na(pm$timepoint) & pm$timepoint == job$timepoint, , drop = FALSE]
+  } else {
+    if (!"draw" %in% names(pm)) return(pm[0, , drop = FALSE])
+    pm[!is.na(pm$draw) & pm$draw == job$draw, , drop = FALSE]
+  }
+}
+
 #' Get network file path for a specific combination
+#'
+#' `draw` names a non-scheduled draw (`"ev01"`, `"os01"`, ...) and is used for
+#' event-triggered and off-schedule samples, which carry `timepoint = NA` and so
+#' cannot be addressed by the `_tp%02d_` form. Added 2026-11-22; the scheduled
+#' path is unchanged, so every existing filename still resolves identically.
+#'
 #' @param cfg Configuration
 #' @param patient Patient ID
-#' @param timepoint Timepoint
+#' @param timepoint Timepoint (ignored when `draw` is supplied)
 #' @param tissue Tissue type
+#' @param draw Optional non-scheduled draw token, e.g. "ev01" or "os01"
 #' @return File path
-get_network_path <- function(cfg, patient, timepoint, tissue) {
-  file.path(
-    cfg$paths$processed_dir, "Networks",
+get_network_path <- function(cfg, patient, timepoint = NA_real_, tissue, draw = NULL) {
+  nm <- if (is.null(draw) || is.na(draw)) {
+    if (is.na(timepoint)) {
+      stop("get_network_path(): timepoint is NA and no `draw` token was supplied. ",
+           "Non-scheduled draws must be addressed by `draw`.", call. = FALSE)
+    }
     sprintf("%s_tp%02d_%s_Network.rds", patient, timepoint, tissue)
-  )
+  } else {
+    sprintf("%s_%s_%s_Network.rds", patient, draw, tissue)
+  }
+  file.path(cfg$paths$processed_dir, "Networks", nm)
 }
 
 #' Load a network from disk
 #' @param cfg Configuration
 #' @param patient Patient ID
-#' @param timepoint Timepoint
+#' @param timepoint Timepoint (ignored when `draw` is supplied)
 #' @param tissue Tissue type
+#' @param draw Optional non-scheduled draw token
 #' @return Network object or NULL
-load_network <- function(cfg, patient, timepoint, tissue) {
-  path <- get_network_path(cfg, patient, timepoint, tissue)
+load_network <- function(cfg, patient, timepoint = NA_real_, tissue, draw = NULL) {
+  path <- get_network_path(cfg, patient, timepoint, tissue, draw = draw)
   if (file.exists(path)) {
     readRDS(path)
   } else {
@@ -455,13 +571,32 @@ list_networks <- function(cfg) {
   }
 
   files <- list.files(network_dir, pattern = "\\.rds$")
+  if (length(files) == 0L) {
+    return(tibble(file_name = character(), patient = character(),
+                  timepoint = numeric(), tissue = character(), draw = character()))
+  }
 
-  tibble(file_name = files) %>%
-    mutate(
-      parsed = str_match(file_name, "(.+)_tp(\\d+)_(\\w+)_Network\\.rds"),
-      patient = parsed[, 2],
-      timepoint = as.numeric(parsed[, 3]),
-      tissue = parsed[, 4]
-    ) %>%
-    select(-parsed)
+  # Two filename forms since 2026-11-22: the scheduled "<pt>_tp%02d_<tissue>_"
+  # and the non-scheduled "<pt>_ev01_<tissue>_" / "<pt>_os01_<tissue>_". Without
+  # the second branch every new file returns NA patient AND NA timepoint, which
+  # is exactly the kind of silent NA that let three merged graphs survive, so the
+  # unparsed count is asserted rather than warned about.
+  sched <- str_match(files, "^(.+)_tp(\\d+)_([A-Za-z]+)_Network\\.rds$")
+  nonsc <- str_match(files, "^(.+)_((?:ev|os)\\d+)_([A-Za-z]+)_Network\\.rds$")
+
+  out <- tibble(
+    file_name = files,
+    patient   = if_else(!is.na(sched[, 2]), sched[, 2], nonsc[, 2]),
+    timepoint = as.numeric(sched[, 3]),
+    tissue    = if_else(!is.na(sched[, 4]), sched[, 4], nonsc[, 4]),
+    draw      = nonsc[, 3]
+  )
+
+  bad <- out$file_name[is.na(out$patient)]
+  if (length(bad) > 0L) {
+    stop(sprintf("list_networks(): %d network filename(s) match neither the scheduled nor the non-scheduled form: %s",
+                 length(bad), paste(head(bad, 5), collapse = ", ")), call. = FALSE)
+  }
+  stopifnot(!anyNA(out$patient), !anyNA(out$tissue))
+  out
 }

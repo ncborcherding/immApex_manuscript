@@ -1,0 +1,85 @@
+vocabulary: 522,775 sequences
+cache: 134,133 sequences already embedded
+to embed: 388,642
+Some weights of EsmModel were not initialized from the model checkpoint at facebook/esm2_t12_35M_UR50D and are newly initialized: ['pooler.dense.bias', 'pooler.dense.weight']
+You should probably TRAIN this model on a down-stream task to be able to use it for predictions and inference.
+model facebook/esm2_t12_35M_UR50D on cpu, hidden 480
+  256/388,642  0s  eta 297s
+  5,376/388,642  4s  eta 282s
+  10,496/388,642  7s  eta 264s
+  15,616/388,642  11s  eta 270s
+  20,736/388,642  16s  eta 278s
+  25,856/388,642  20s  eta 279s
+  30,976/388,642  24s  eta 272s
+  36,096/388,642  28s  eta 269s
+  41,216/388,642  32s  eta 270s
+  46,336/388,642  37s  eta 271s
+  51,456/388,642  41s  eta 272s
+  56,576/388,642  46s  eta 271s
+  61,696/388,642  51s  eta 270s
+  66,816/388,642  56s  eta 270s
+  71,936/388,642  61s  eta 268s
+  77,056/388,642  66s  eta 265s
+  82,176/388,642  70s  eta 262s
+  87,296/388,642  75s  eta 259s
+  92,416/388,642  80s  eta 255s
+  97,536/388,642  84s  eta 252s
+  102,656/388,642  89s  eta 249s
+  107,776/388,642  95s  eta 247s
+  112,896/388,642  100s  eta 244s
+  118,016/388,642  105s  eta 241s
+  123,136/388,642  110s  eta 237s
+  128,256/388,642  115s  eta 234s
+  133,376/388,642  120s  eta 230s
+  138,496/388,642  126s  eta 227s
+  143,616/388,642  131s  eta 223s
+  148,736/388,642  136s  eta 219s
+  153,856/388,642  141s  eta 215s
+  158,976/388,642  146s  eta 211s
+  164,096/388,642  151s  eta 207s
+  169,216/388,642  156s  eta 202s
+  174,336/388,642  161s  eta 198s
+  179,456/388,642  166s  eta 194s
+  184,576/388,642  171s  eta 189s
+  189,696/388,642  176s  eta 185s
+  194,816/388,642  181s  eta 180s
+  199,936/388,642  187s  eta 176s
+  205,056/388,642  192s  eta 172s
+  210,176/388,642  198s  eta 168s
+  215,296/388,642  203s  eta 163s
+  220,416/388,642  209s  eta 159s
+  225,536/388,642  214s  eta 155s
+  230,656/388,642  220s  eta 151s
+  235,776/388,642  225s  eta 146s
+  240,896/388,642  231s  eta 142s
+  246,016/388,642  236s  eta 137s
+  251,136/388,642  242s  eta 132s
+  256,256/388,642  247s  eta 128s
+  261,376/388,642  253s  eta 123s
+  266,496/388,642  258s  eta 118s
+  271,616/388,642  264s  eta 114s
+  276,736/388,642  269s  eta 109s
+  281,856/388,642  275s  eta 104s
+  286,976/388,642  280s  eta 99s
+  292,096/388,642  286s  eta 94s
+  297,216/388,642  291s  eta 90s
+  302,336/388,642  297s  eta 85s
+  307,456/388,642  303s  eta 80s
+  312,576/388,642  309s  eta 75s
+  317,696/388,642  315s  eta 70s
+  322,816/388,642  320s  eta 65s
+  327,936/388,642  326s  eta 60s
+  333,056/388,642  332s  eta 55s
+  338,176/388,642  338s  eta 50s
+  343,296/388,642  344s  eta 45s
+  348,416/388,642  350s  eta 40s
+  353,536/388,642  356s  eta 35s
+  358,656/388,642  363s  eta 30s
+  363,776/388,642  369s  eta 25s
+  368,896/388,642  375s  eta 20s
+  374,016/388,642  382s  eta 15s
+  379,136/388,642  389s  eta 10s
+  384,256/388,642  396s  eta 5s
+embedded 388,642 in 402s
+  sanity: all finite, max abs 6.521
+cache now 522,775 x 480 -> output/Objects/ESM/emb_cache.npz

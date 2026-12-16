@@ -1,0 +1,15 @@
+Warning messages:
+1: package ‘dplyr’ was built under R version 4.5.2 
+2: package ‘readr’ was built under R version 4.5.2 
+query union: 121,892 unique sequences over 288 draws
+building candidate (ii): 121,892 nodes ...
+candidate (ii) built in 22.3 min
+projecting onto candidate (i) ...
+projecting onto candidate (ii) ...
+
+================ the reference decision, section 3.1 ================
+candidate                     nodes        K       m frac_far |   G6 tp0   G6 tp3   G6 tp6
+Error in if (adm_far && adm_g6) "ADMISSIBLE" else paste0("INADMISSIBLE (",  : 
+  missing value where TRUE/FALSE needed
+Calls: cat -> sprintf
+Execution halted

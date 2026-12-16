@@ -1,0 +1,86 @@
+Warning messages:
+1: package ‘dplyr’ was built under R version 4.5.2 
+2: package ‘readr’ was built under R version 4.5.2 
+3: package ‘digest’ was built under R version 4.5.2 
+4: package ‘tidyr’ was built under R version 4.5.2 
+
+########################  PHASE 4b  ########################
+reference: (A) D0-only | epsilon 0.1 | srt 1 | reps 5, k 5
+DIAGNOSTIC (G12/F16). The 16 sealed pairs stay sealed (G27): n is 77 and 50, never 93.
+G21 frac_far max 0.4529 (line 0.50) -> every fold carries geometry
+G6  held-out median mass_unmatched, max over folds: D0 0.0975 FU 0.1033 (limit 0.25) -> SATISFIED
+
+G26, the confound that cannot be fixed: the AR second draw is at rejection
+  (median 3.6 months, range 0-17, SD 5.1) and the STA second draw is at
+  6 months (median 6.0, range 5-9, SD 0.7). Per-patient times do not exist
+  in this dataset, so no estimate below is timing-controlled.
+
+================ 4b-M  Sigdel D0 -> second draw, DEPTH-MATCHED  (PRIMARY, caliper 0.10 log10 on D0 nodes) ================
+  n = 50, 25 AR | G19 depth-delta-alone pinned AUC 0.5152 -> does not fire
+  feature                 sign     AUC       DeLong 95%    bootstrap 95%        p    q(BH) rho_dep 
+  total_wasserstein          +  0.5888  [0.427, 0.750]  [0.422, 0.739]   0.2887   0.7959  -0.128 
+  persistent_fraction        -  0.4144  [0.252, 0.576]  [0.266, 0.582]   0.3067   0.7959  +0.119 
+  short_range_fraction       -  0.4928  [0.331, 0.654]  [0.332, 0.649]   0.9366   0.9387  +0.008 
+  long_range_fraction        +  0.5072  [0.346, 0.669]  [0.351, 0.668]   0.9366   0.9387  -0.008 
+  flow_entropy               +  0.6304  [0.473, 0.788]  [0.467, 0.779]   0.1166   0.6998  +0.100 
+  max_flow                   -  0.3504  [0.195, 0.505]  [0.203, 0.516]   0.0709   0.6998  -0.142 
+  n_active_flows             -  0.4536  [0.291, 0.616]  [0.300, 0.621]   0.5756   0.8634  +0.015 
+  max_flow_community         +  0.5680  [0.405, 0.731]  [0.401, 0.715]   0.4185   0.7959  -0.119 
+  flow_concentration         +  0.5616  [0.399, 0.725]  [0.394, 0.720]   0.4643   0.7959  -0.298 
+  mass_unmatched_pre         -  0.4928  [0.328, 0.658]  [0.319, 0.654]   0.9387   0.9387  +0.243 
+  mass_unmatched_post        +  0.5808  [0.418, 0.744]  [0.414, 0.730]   0.3350   0.7959  +0.113 
+  d_log_nodes                +  0.5152  [0.350, 0.680]  [0.351, 0.682]   0.8626   0.9387  +1.000  G20
+
+  -> 0 of 11 TRANSPORT/COVERAGE features establish a sign at BH q <= 0.05. NULL under G11.
+
+================ 4b-F  Sigdel D0 -> second draw, ALL WORKING PAIRS  (SECONDARY, increment only (G25)) ================
+  n = 77, 35 AR | G19 depth-delta-alone pinned AUC 0.6741 -> does not fire
+  G25: these univariate numbers are NOT interpretable. Read the increment only.
+  feature                 sign     AUC       DeLong 95%    bootstrap 95%        p    q(BH) rho_dep 
+  total_wasserstein          +  0.6320  [0.506, 0.758]  [0.500, 0.749]   0.0473   0.1233  -0.041 
+  persistent_fraction        -  0.3694  [0.243, 0.496]  [0.252, 0.500]   0.0497   0.1233  +0.036 
+  short_range_fraction       +  0.5116  [0.379, 0.644]  [0.380, 0.644]   0.8642   0.8828  +0.011 
+  long_range_fraction        -  0.4884  [0.356, 0.621]  [0.356, 0.620]   0.8642   0.8828  -0.011 
+  flow_entropy               +  0.6299  [0.505, 0.755]  [0.508, 0.749]   0.0509   0.1233  -0.002 SIGN
+  max_flow                   -  0.3755  [0.250, 0.501]  [0.261, 0.499]   0.0616   0.1233  +0.012 
+  n_active_flows             -  0.4544  [0.323, 0.586]  [0.325, 0.591]   0.4925   0.6567  +0.025 
+  max_flow_community         +  0.6265  [0.500, 0.753]  [0.497, 0.744]   0.0574   0.1233  -0.026 
+  flow_concentration         +  0.6088  [0.481, 0.737]  [0.479, 0.739]   0.1030   0.1765  -0.143 
+  mass_unmatched_pre         +  0.5102  [0.379, 0.641]  [0.372, 0.643]   0.8828   0.8828  +0.190 
+  mass_unmatched_post        +  0.5592  [0.428, 0.691]  [0.415, 0.682]   0.3783   0.5675  +0.070 
+  d_log_nodes                +  0.6741  [0.548, 0.800]  [0.540, 0.797]   0.0084   0.1010  +1.000 SIGN G20
+
+  -> 0 of 11 TRANSPORT/COVERAGE features establish a sign at BH q <= 0.05. NULL under G11.
+
+======== secondary: the multivariate increment, depth differenced out ========
+
+  4b-M  (d_log_nodes + d_log_edges forced, unpenalised) | n 50, 25 events
+    C(depth)             = 0.3472
+    C(depth + transport) = 0.3469
+    Delta                = -0.0003 | null mean +0.0023 sd 0.0124 | one-sided p = 0.5150 (MC SE 0.0224)
+    bootstrap 95% CI     = [-0.0129, +0.0113] over 2000 patient resamples
+    -> p <= 0.05 FALSE | bootstrap lower > 0 FALSE | NULL. This was pre-stated.
+    for comparison with Phase 3's bar: Delta >= +0.04 is FALSE
+
+  4b-F  (d_log_nodes + d_log_edges forced, unpenalised) | n 77, 35 events
+    C(depth)             = 0.6076
+    C(depth + transport) = 0.6087
+    Delta                = +0.0011 | null mean +0.0008 sd 0.0083 | one-sided p = 0.3273 (MC SE 0.0210)
+    bootstrap 95% CI     = [-0.0014, +0.0158] over 2000 patient resamples
+    -> p <= 0.05 FALSE | bootstrap lower > 0 FALSE | NULL. This was pre-stated.
+    for comparison with Phase 3's bar: Delta >= +0.04 is FALSE
+There were 50 or more warnings (use warnings() to see the first 50)
+
+================ G28: the pre-stated temporal artifact ================
+Expectation 4 of the pre-registration: total_wasserstein will be SMALLER in
+AR because the AR interval is a median 2.4 months shorter. Less elapsed time
+means less repertoire change. If AR < STA is observed it is confounded.
+This is a DESCRIPTIVE direction check with no uncertainty attached, and a
+noise run cannot validate it: on fabricated features the direction is
+arbitrary. It is read only alongside the sign check above.
+  4b-M  median total_wasserstein: AR 0.04986 | STA 0.04468 -> AR is larger, against the pre-stated direction.
+  4b-F  median total_wasserstein: AR 0.04986 | STA 0.03155 -> AR is larger, against the pre-stated direction.
+
+wrote output/Summaries/Gates/phase4b_sign_checks.csv
+      output/Summaries/Gates/phase4b_multivariate.csv
+      output/Objects/phase4b_results.rds

@@ -1,0 +1,53 @@
+Warning message:
+package ‘dplyr’ was built under R version 4.5.2 
+================================================================
+TCR Network Analysis Pipeline
+================================================================
+Loading core utilities...
+Loading pipeline modules...
+  Sourcing: 01_import.R
+  Sourcing: 01b_import_sigdel.R
+  Sourcing: 02_networks.R
+  Sourcing: 03_quantify.R
+  Sourcing: 04_unify.R
+  Sourcing: 04b_unify_external.R
+  Sourcing: 05_statistics.R
+  Sourcing: 06_predictions.R
+  Sourcing: 06b_external_validation.R
+  Sourcing: 07_hla_analysis.R
+  Sourcing: 08_longitudinal.R
+  Sourcing: 09_visualizations.R
+All modules loaded.
+================================================================
+
+
+Pipeline ready. Available commands:
+  run_pipeline()           - Run the complete analysis pipeline
+  run_quick_analysis()     - Quick analysis (import -> stats -> viz)
+  list_steps()             - Show available pipeline steps
+
+Warning messages:
+1: package ‘ggplot2’ was built under R version 4.5.2 
+2: package ‘tidyr’ was built under R version 4.5.2 
+3: package ‘readr’ was built under R version 4.5.2 
+4: package ‘purrr’ was built under R version 4.5.2 
+5: package ‘lme4’ was built under R version 4.5.2 
+6: package ‘yaml’ was built under R version 4.5.2 
+7: package ‘future’ was built under R version 4.5.2 
+[2026-11-16 18:32:01] INFO:   Size floor n_nodes >= 7660: 189 -> 161 samples
+n = 161 (70 events)
+candidates: 21 
+pre-generated 200 permutations; distinct: 200 
+
+=== Question 1: is the topology signal above chance? ===
+topology, 4 features               obs 0.5988 | null 0.4900 (sd 0.0372) | p_upper 0.0100 p_lower 0.9950 p_two 0.0199
+topology, 18 features              obs 0.6358 | null 0.4921 (sd 0.0284) | p_upper 0.0050 p_lower 1.0000 p_two 0.0100
+
+=== Question 2: does topology beat SIZE alone? ===
+size only (log_n_nodes)            obs 0.4965 | null 0.4830 (sd 0.0533) | p_upper 0.3980 p_lower 0.6070 p_two 0.7960
+size + topology (4 feat)           obs 0.5860 | null 0.4894 (sd 0.0360) | p_upper 0.0149 p_lower 0.9900 p_two 0.0299
+
+increment of topology over size alone: +0.0896
+null increment: mean +0.0064 sd 0.0561 | perm p for the increment = 0.0597
+
+saved.

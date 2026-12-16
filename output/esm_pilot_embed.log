@@ -1,0 +1,147 @@
+vocabulary: 134,133 sequences
+to embed: 134,133
+Some weights of EsmModel were not initialized from the model checkpoint at facebook/esm2_t12_35M_UR50D and are newly initialized: ['pooler.dense.bias', 'pooler.dense.weight']
+You should probably TRAIN this model on a down-stream task to be able to use it for predictions and inference.
+model facebook/esm2_t12_35M_UR50D on mps, hidden 480
+  512/134,133  1s  eta 268s
+  10,752/134,133  4s  eta 43s
+  20,992/134,133  6s  eta 32s
+  31,232/134,133  7s  eta 25s
+  41,472/134,133  10s  eta 22s
+  51,712/134,133  12s  eta 19s
+  61,952/134,133  14s  eta 16s
+  72,192/134,133  16s  eta 13s
+  82,432/134,133  19s  eta 12s
+  92,672/134,133  21s  eta 9s
+  102,912/134,133  23s  eta 7s
+  113,152/134,133  26s  eta 5s
+  123,392/134,133  29s  eta 3s
+Error: command buffer exited with error status.
+	The Metal Performance Shaders operations encoded on it may not have completed.
+	Error: 
+	(null)
+	Internal Error (0000010a:Internal Error)
+	<AGXG14XFamilyCommandBuffer: 0x3d26f5670>
+    label = <none> 
+    device = <AGXG14DDevice: 0x126550a00>
+        name = Apple M2 Ultra 
+    commandQueue = <AGXG14XFamilyCommandQueue: 0x14ebba400>
+        label = <none> 
+        device = <AGXG14DDevice: 0x126550a00>
+            name = Apple M2 Ultra 
+    retainedReferences = 1
+Error: command buffer exited with error status.
+	The Metal Performance Shaders operations encoded on it may not have completed.
+	Error: 
+	(null)
+	Internal Error (0000010a:Internal Error)
+	<AGXG14XFamilyCommandBuffer: 0x3d60e64b0>
+    label = <none> 
+    device = <AGXG14DDevice: 0x126550a00>
+        name = Apple M2 Ultra 
+    commandQueue = <AGXG14XFamilyCommandQueue: 0x14ebba400>
+        label = <none> 
+        device = <AGXG14DDevice: 0x126550a00>
+            name = Apple M2 Ultra 
+    retainedReferences = 1
+Error: command buffer exited with error status.
+	The Metal Performance Shaders operations encoded on it may not have completed.
+	Error: 
+	(null)
+	Internal Error (0000010a:Internal Error)
+	<AGXG14XFamilyCommandBuffer: 0x3d61a4bd0>
+    label = <none> 
+    device = <AGXG14DDevice: 0x126550a00>
+        name = Apple M2 Ultra 
+    commandQueue = <AGXG14XFamilyCommandQueue: 0x14ebba400>
+        label = <none> 
+        device = <AGXG14DDevice: 0x126550a00>
+            name = Apple M2 Ultra 
+    retainedReferences = 1
+Error: command buffer exited with error status.
+	The Metal Performance Shaders operations encoded on it may not have completed.
+	Error: 
+	(null)
+	Internal Error (0000010a:Internal Error)
+	<AGXG14XFamilyCommandBuffer: 0x3cf2b8890>
+    label = <none> 
+    device = <AGXG14DDevice: 0x126550a00>
+        name = Apple M2 Ultra 
+    commandQueue = <AGXG14XFamilyCommandQueue: 0x14ebba400>
+        label = <none> 
+        device = <AGXG14DDevice: 0x126550a00>
+            name = Apple M2 Ultra 
+    retainedReferences = 1
+Error: command buffer exited with error status.
+	The Metal Performance Shaders operations encoded on it may not have completed.
+	Error: 
+	(null)
+	Internal Error (0000010a:Internal Error)
+	<AGXG14XFamilyCommandBuffer: 0x3d61a5f80>
+    label = <none> 
+    device = <AGXG14DDevice: 0x126550a00>
+        name = Apple M2 Ultra 
+    commandQueue = <AGXG14XFamilyCommandQueue: 0x14ebba400>
+        label = <none> 
+        device = <AGXG14DDevice: 0x126550a00>
+            name = Apple M2 Ultra 
+    retainedReferences = 1
+Error: command buffer exited with error status.
+	The Metal Performance Shaders operations encoded on it may not have completed.
+	Error: 
+	(null)
+	Internal Error (0000010a:Internal Error)
+	<AGXG14XFamilyCommandBuffer: 0x3d60d5190>
+    label = <none> 
+    device = <AGXG14DDevice: 0x126550a00>
+        name = Apple M2 Ultra 
+    commandQueue = <AGXG14XFamilyCommandQueue: 0x14ebba400>
+        label = <none> 
+        device = <AGXG14DDevice: 0x126550a00>
+            name = Apple M2 Ultra 
+    retainedReferences = 1
+Error: command buffer exited with error status.
+	The Metal Performance Shaders operations encoded on it may not have completed.
+	Error: 
+	(null)
+	Internal Error (0000010a:Internal Error)
+	<AGXG14XFamilyCommandBuffer: 0x3d7817ff0>
+    label = <none> 
+    device = <AGXG14DDevice: 0x126550a00>
+        name = Apple M2 Ultra 
+    commandQueue = <AGXG14XFamilyCommandQueue: 0x14ebba400>
+        label = <none> 
+        device = <AGXG14DDevice: 0x126550a00>
+            name = Apple M2 Ultra 
+    retainedReferences = 1
+Error: command buffer exited with error status.
+	The Metal Performance Shaders operations encoded on it may not have completed.
+	Error: 
+	(null)
+	Internal Error (0000010a:Internal Error)
+	<AGXG14XFamilyCommandBuffer: 0x3d781d0d0>
+    label = <none> 
+    device = <AGXG14DDevice: 0x126550a00>
+        name = Apple M2 Ultra 
+    commandQueue = <AGXG14XFamilyCommandQueue: 0x14ebba400>
+        label = <none> 
+        device = <AGXG14DDevice: 0x126550a00>
+            name = Apple M2 Ultra 
+    retainedReferences = 1
+Error: command buffer exited with error status.
+	The Metal Performance Shaders operations encoded on it may not have completed.
+	Error: 
+	(null)
+	Internal Error (0000010a:Internal Error)
+	<AGXG14XFamilyCommandBuffer: 0x3cc18edc0>
+    label = <none> 
+    device = <AGXG14DDevice: 0x126550a00>
+        name = Apple M2 Ultra 
+    commandQueue = <AGXG14XFamilyCommandQueue: 0x14ebba400>
+        label = <none> 
+        device = <AGXG14DDevice: 0x126550a00>
+            name = Apple M2 Ultra 
+    retainedReferences = 1
+  133,632/134,133  33s  eta 0s
+embedded 134,133 in 33s
+cache now 134,133 x 480 -> output/Objects/ESM/emb_cache.npz

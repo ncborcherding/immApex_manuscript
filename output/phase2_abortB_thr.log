@@ -1,0 +1,13 @@
+Warning message:
+package ‘dplyr’ was built under R version 4.5.2 
+thr     K_floor        K   K_giant   n_other  frac_far   verdict
+0.15     13,230   13,232         3    13,229    0.9999     ABORT
+0.20      4,953    4,956         4     4,952    0.9998     ABORT
+0.25      1,512    2,035       524     1,511    0.9333     ABORT
+0.30        421    2,155     1,735       420    0.3517     clear
+
+wrote output/Summaries/Gates/phase2_abortB_vs_threshold_n30k.rds
+
+NOTE: n = 30,000, not the real reference's 181,544.  Fragmentation falls
+with n at fixed threshold, so these are UPPER bounds on frac_far at the
+real size.  The verdict is the threshold-0.20 number on the real build.

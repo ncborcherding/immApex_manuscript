@@ -1,0 +1,55 @@
+Warning messages:
+1: package ‘dplyr’ was built under R version 4.5.2 
+2: package ‘readr’ was built under R version 4.5.2 
+3: package ‘digest’ was built under R version 4.5.2 
+=============== G1 ===============
+  [PASS] the G1.1 sweep covers all 326 networks on disk (swept 326)
+  [PASS] every network deserialised (0 unreadable)
+  [PASS] all 326 networks have nrow($metadata) == 1 (max 1)
+
+  pre -> post:
+    29R_tp00_Kidney_Network.rds          5069 ->   4510 nodes |      25784 ->      21097 edges
+    31R_tp06_PBMC_Network.rds           38077 ->   9362 nodes |    1246455 ->      81561 edges
+    26R_tp06_PBMC_Network.rds           17466 ->  15759 nodes |     224499 ->     184982 edges
+  [PASS] all three rebuilt units are strictly smaller
+
+  family D per-file richness for the surviving single sources:
+   sample_id tissue timepoint n_clonotypes hill_q0
+1        26R Kidney       0.0         3056    3056
+2        26R   PBMC       0.0         9078    9078
+3        26R   PBMC       4.8         2657    2657
+4        26R   PBMC       6.0        17569   17569
+5        29R Kidney       0.0         5612    5612
+6        29R   PBMC       0.0        35454   35454
+7        29R Kidney       0.5          784     784
+8        29R Kidney       3.0         1221    1221
+9        29R   PBMC       3.0        92593   92593
+10       29R   PBMC       6.0       124699  124699
+11       29R Kidney      12.0        17836   17836
+12       29R   PBMC      12.0        37092   37092
+13       31R Kidney       0.0         2546    2546
+14       31R   PBMC       0.0       149981  149981
+15       31R Kidney       3.0         2696    2696
+16       31R   PBMC       3.0        23157   23157
+17       31R   PBMC       5.2        31260   31260
+18       31R   PBMC       6.0        10886   10886
+19       31R   PBMC      12.0        31506   31506
+  [PASS] rebuilt networks on disk: every row matches a per-file family D row (297 of 297)
+  [PASS] rebuilt networks on disk: no unit holds more nodes than its single source holds clonotypes (0 violations)
+  [PASS] unified_graph_metrics disagrees with disk on exactly the 3 predicted rows (3 found)
+  stale summary rows, to be recomputed by the quantify step:
+  sample_id tissue timepoint n_nodes_summary n_nodes_disk
+1       26R   PBMC         6           17466        15759
+2       29R Kidney         0            5069         4510
+3       31R   PBMC         6           38077         9362
+  [PASS] unified_graph_metrics rows outside the three affected cells unchanged (294 rows)
+  [PASS] gate unit (PBMC tp0, 54 rows) hash unchanged
+  [PASS] locked transfer model hash unchanged
+
+  non-scheduled networks built: 29
+  ingest outcomes:
+                                 status  n
+1                                 built 29
+2 null_below_min_nodes_or_no_repertoire  1
+
+================ G1 PASSES -- Phase 1 may proceed ================

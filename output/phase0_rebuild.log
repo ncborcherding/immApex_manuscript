@@ -1,0 +1,199 @@
+Warning messages:
+1: package ‘dplyr’ was built under R version 4.5.2 
+2: package ‘readr’ was built under R version 4.5.2 
+3: package ‘digest’ was built under R version 4.5.2 
+================================================================
+TCR Network Analysis Pipeline
+================================================================
+Loading core utilities...
+Loading pipeline modules...
+  Sourcing: 01_import.R
+  Sourcing: 01b_import_sigdel.R
+  Sourcing: 02_networks.R
+  Sourcing: 03_quantify.R
+  Sourcing: 03b_diversity.R
+  Sourcing: 04_unify.R
+  Sourcing: 04b_unify_external.R
+  Sourcing: 05_statistics.R
+  Sourcing: 06_predictions.R
+  Sourcing: 06b_external_validation.R
+  Sourcing: 06c_increment.R
+  Sourcing: 07_hla_analysis.R
+  Sourcing: 08_longitudinal.R
+  Sourcing: 09_visualizations.R
+All modules loaded.
+================================================================
+
+
+Pipeline ready. Available commands:
+  run_pipeline()           - Run the complete analysis pipeline
+  run_quick_analysis()     - Quick analysis (import -> stats -> viz)
+  list_steps()             - Show available pipeline steps
+
+=============== DELETING THE THREE MERGED GRAPHS ===============
+  output/Objects/Networks/29R_tp00_Kidney_Network.rds
+  output/Objects/Networks/31R_tp06_PBMC_Network.rds
+  output/Objects/Networks/26R_tp06_PBMC_Network.rds
+
+=============== IMPORT ===============
+[2026-11-22 10:20:23] INFO: STEP 01: DATA IMPORT AND PREPROCESSING
+[2026-11-22 10:20:23] INFO: ═══════════════════════════════════════════════════════
+[2026-11-22 10:20:23] INFO: [1/5] Discovering repertoire files...
+[2026-11-22 10:20:23] INFO: Found 435 repertoire files
+[2026-11-22 10:20:23] INFO: [2/5] Processing metadata...
+[2026-11-22 10:20:23] INFO:   Metadata restricted to discovered files: 631 -> 435 rows
+[2026-11-22 10:20:23] INFO:   Draw classification: 29 event-triggered, 1 off-schedule (window 0.50 mo)
+New names:
+• `` -> `...12`
+• `` -> `...19`
+[2026-11-22 10:20:23] INFO:   HLA ID normalization: 30 of 54 IDs rewritten to filename convention
+[2026-11-22 10:20:23] INFO:   HLA merge: 54 of 54 patients matched to a typing row
+[2026-11-22 10:20:23] INFO: [3/5] Processing repertoire files...
+  [10/435] (2.3%) 02R-kidney-12-Month_TCRB.tsv.gz  [20/435] (4.6%) 03R-kidney-3-Month_TCRB.tsv.gz  [30/435] (6.9%) 08R-kidney-PreTx_TCRB.tsv.gz  [40/435] (9.2%) 09R-PBMC-12-Month_TCRB.tsv.gz  [50/435] (11.5%) 10R-PBMC-6-Month_TCRB.tsv.gz  [60/435] (13.8%) 15R-CD4-DRTCs.tsv.gz  [70/435] (16.1%) 16R-PBMC-6-Month_TCRB.tsv.gz  [80/435] (18.4%) 17R-PBMC-PreTx_TCRB.tsv.gz  [90/435] (20.7%) 20R-CD8-DRTCs.tsv.gz  [100/435] (23.0%) 22R-CD8-DRTCs.tsv.gz  [110/435] (25.3%) 23R-kidney-12-Month_TCRB.tsv.gz  [120/435] (27.6%) 26R-kidney-PreTx_TCRB.tsv.gz  [130/435] (29.9%) 27R-PBMC--at-Rejection-may30-19_TCRB.tsv.gz  [140/435] (32.2%) 28R-PBMC-12-Month_TCRB.tsv.gz  [150/435] (34.5%) 29R-PBMC-12-Month_TCRB.tsv.gz  [160/435] (36.8%) 30R-PBMC-00-PreTx_TCRB.tsv.gz  [170/435] (39.1%) 31R-PBMC-for-cause-Apr9-19_TCRB.tsv.gz  [180/435] (41.4%) 32R-PBMC-06-Month_TCRB.tsv.gz  [190/435] (43.7%) 35R-PBMC-6-Month_TCRB.tsv.gz  [200/435] (46.0%) 37R-PBMC-PreTx_TCRB.tsv.gz  [210/435] (48.3%) R02-EV-Kidney-3M_TCRB.tsv.gz  [220/435] (50.6%) R04-EV-CD4-DRTC_TCRB.tsv.gz  [230/435] (52.9%) R05-EV-Kidney-PreTx_TCRB.tsv.gz  [240/435] (55.2%) R07-EV-PBMC-3M_TCRB.tsv.gz  [250/435] (57.5%) R12-EV-CD8-DRTC_TCRB.tsv.gz  [260/435] (59.8%) R13-EV-Kidney-12M_TCRB.tsv.gz  [270/435] (62.1%) R14-EV-PBMC-12M_TCRB.tsv.gz  [280/435] (64.4%) R17-EV-CD8-DRTC_TCRB.tsv.gz  [290/435] (66.7%) R18-EV-PBMC-3M_TCRB.tsv.gz  [300/435] (69.0%) R25-EV-CD8-DRTC_TCRB.tsv.gz  [310/435] (71.3%) R29-EV-Kidney-PreTx_TCRB.tsv.gz  [320/435] (73.6%) R42-PBMC-3M_TCRB.tsv.gz  [330/435] (75.9%) R44-PBMC-PreTx_TCRB.tsv.gz  [340/435] (78.2%) R46-CD8-DRTC_TCRB.tsv.gz  [350/435] (80.5%) R48-Kidney-PreTx_TCRB.tsv.gz  [360/435] (82.8%) R49-PBMC-3M_TCRB.tsv.gz  [370/435] (85.1%) R52-PBMC-3M_TCRB.tsv.gz  [380/435] (87.4%) R53-PBMC-6M_TCRB.tsv.gz  [390/435] (89.7%) R57-PBMC-6M_TCRB.tsv.gz  [400/435] (92.0%) R59-PBMC-PreTx_TCRB.tsv.gz  [410/435] (94.3%) R62-PBMC-for_cause_Jun_18_19_TCRB.tsv.gz  [420/435] (96.6%) R65-PBMC-PreTx_TCRB.tsv.gz  [430/435] (98.9%) R70-Kidney-12M_TCRB.tsv.gz  [435/435] (100.0%) R70-PBMC-PreTx_TCRB.tsv.gz
+[2026-11-22 11:38:03] INFO: [4/5] Saving processed data...
+[2026-11-22 11:38:03] INFO: [5/5] Loading VDJdb viral reference database...
+[2026-11-22 11:38:03] INFO: Loading VDJdb reference from: data/VDJdb/vdjdb.txt
+[2026-11-22 11:38:04] INFO:   VDJdb loaded: 559 unique EBV TCRs, 1262 unique CMV TCRs (score >= 1)
+[2026-11-22 11:38:04] INFO: ═══════════════════════════════════════════════════════
+[2026-11-22 11:38:04] INFO: IMPORT SUMMARY
+[2026-11-22 11:38:04] INFO:   Total files processed: 434
+[2026-11-22 11:38:04] INFO:   Unique patients: 54
+[2026-11-22 11:38:04] INFO:   Timepoints: 0, 3, 6, 12
+[2026-11-22 11:38:04] INFO:   Tissues: Kidney, PBMC
+[2026-11-22 11:38:04] INFO:   VDJdb reference: 1821 entries loaded
+[2026-11-22 11:38:04] INFO: ═══════════════════════════════════════════════════════
+
+=============== NETWORKS (force = FALSE) ===============
+[2026-11-22 11:38:04] INFO: STEP 02: NETWORK CONSTRUCTION
+[2026-11-22 11:38:04] INFO: ═══════════════════════════════════════════════════════
+[2026-11-22 11:38:04] INFO: [1/3] Extracting DRTC clone lists...
+[2026-11-22 11:38:04] WARNING:   01R: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:04] WARNING:   01R: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:04] WARNING:   02R: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:04] WARNING:   02R: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:04] WARNING:   03R: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:04] WARNING:   03R: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:04] WARNING:   08R: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:04] WARNING:   08R: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:04] WARNING:   09R: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:04] WARNING:   09R: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:04] WARNING:   10R: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:04] WARNING:   10R: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:04] WARNING:   13R: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:04] WARNING:   13R: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:04] WARNING:   15R: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:04] WARNING:   15R: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:04] WARNING:   16R: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:04] WARNING:   16R: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:04] WARNING:   17R: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:04] WARNING:   17R: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:04] WARNING:   18R: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:04] WARNING:   18R: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:04] WARNING:   20R: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:04] WARNING:   20R: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:04] WARNING:   22R: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:04] WARNING:   22R: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:04] WARNING:   23R: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:04] WARNING:   23R: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:04] WARNING:   26R: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:04] WARNING:   26R: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:04] WARNING:   27R: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:04] WARNING:   27R: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:04] WARNING:   28R: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:04] WARNING:   28R: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:04] WARNING:   29R: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:04] WARNING:   29R: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:04] WARNING:   30R: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:04] WARNING:   30R: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:04] WARNING:   31R: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:04] WARNING:   31R: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:04] WARNING:   32R: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:04] WARNING:   32R: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:04] WARNING:   34R: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:04] WARNING:   34R: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:04] WARNING:   35R: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:04] WARNING:   35R: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:04] WARNING:   37R: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:04] WARNING:   37R: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:04] WARNING:   R01: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:04] WARNING:   R01: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:04] WARNING:   R02: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:04] WARNING:   R02: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:04] WARNING:   R03: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:04] WARNING:   R03: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:04] WARNING:   R04: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:04] WARNING:   R04: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:04] WARNING:   R05: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:04] WARNING:   R05: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:04] WARNING:   R07: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:04] WARNING:   R07: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:04] WARNING:   R08: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:04] WARNING:   R08: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:04] WARNING:   R12: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:04] WARNING:   R12: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:04] WARNING:   R13: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:04] WARNING:   R13: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:04] WARNING:   R14: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:04] WARNING:   R14: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:04] WARNING:   R16: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:04] WARNING:   R16: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:04] WARNING:   R17: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:04] WARNING:   R17: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:04] WARNING:   R18: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:05] WARNING:   R18: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:05] WARNING:   R20: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:05] WARNING:   R20: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:05] WARNING:   R25: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:05] WARNING:   R25: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:05] WARNING:   R29: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:05] WARNING:   R29: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:05] WARNING:   R42: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:05] WARNING:   R42: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:05] WARNING:   R44: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:05] WARNING:   R44: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:05] WARNING:   R45: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:05] WARNING:   R45: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:05] WARNING:   R46: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:05] WARNING:   R46: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:05] WARNING:   R48: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:05] WARNING:   R48: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:05] WARNING:   R49: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:05] WARNING:   R49: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:05] WARNING:   R52: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:05] WARNING:   R52: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:05] WARNING:   R53: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:05] WARNING:   R53: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:05] WARNING:   R57: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:05] WARNING:   R57: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:05] WARNING:   R59: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:05] WARNING:   R59: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:05] WARNING:   R62: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:05] WARNING:   R62: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:05] WARNING:   R65: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:05] WARNING:   R65: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:05] WARNING:   R69: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:05] WARNING:   R69: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:05] WARNING:   R70: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:05] WARNING:   R70: no matched pre-Tx PBMC bulk; cannot apply the DRTC definition.
+[2026-11-22 11:38:05] INFO:   Extracted DRTC clones for 54 patients
+[2026-11-22 11:38:05] INFO: [2/3] Extracting viral-specific clone lists...
+[2026-11-22 11:38:21] INFO:   VDJdb matches: 54 patients with EBV TCRs, 54 with CMV TCRs
+[2026-11-22 11:38:21] INFO:   Extracted viral clones for 54 samples
+[2026-11-22 11:38:21] INFO: [3/3] Building stratified networks...
+[2026-11-22 11:38:21] INFO:   30 non-scheduled draw network(s) queued (event / off-schedule)
+[2026-11-22 11:38:21] INFO:   168 networks to build, 294 already exist
+  [10/168] (6.0%) R01_tp06_PBMC  [20/168] (11.9%) R16_tp06_PBMC  [30/168] (17.9%) R02_tp12_PBMC  [40/168] (23.8%) 35R_tp00_Kidney  [50/168] (29.8%) 35R_tp03_Kidney  [60/168] (35.7%) R53_tp03_Kidney  [70/168] (41.7%) 10R_tp06_Kidney  [80/168] (47.6%) 28R_tp06_Kidney  [90/168] (53.6%) R04_tp06_Kidney  [100/168] (59.5%) R20_tp06_Kidney  [110/168] (65.5%) R53_tp06_Kidney  [120/168] (71.4%) 16R_tp12_Kidney  [130/168] (77.4%) R04_tp12_Kidney  [140/168] (83.3%) 20R_ev01_PBMC  [150/168] (89.3%) R12_ev01_PBMC[2026-11-22 11:39:06] WARNING:   no network built for R29_ev01_PBMC
+  [160/168] (95.2%) R62_ev02_Kidney  [168/168] (100.0%) R70_ev01_PBMC
+[2026-11-22 11:49:23] INFO:   non-scheduled draw outcomes: built=29, null_below_min_nodes_or_no_repertoire=1
+[2026-11-22 11:49:23] INFO: Network building complete: 32 built, 294 skipped (already exist)
+
+rebuild done
+Warning messages:
+1: package ‘ggplot2’ was built under R version 4.5.2 
+2: package ‘tidyr’ was built under R version 4.5.2 
+3: package ‘purrr’ was built under R version 4.5.2 
+4: package ‘lme4’ was built under R version 4.5.2 
+5: package ‘yaml’ was built under R version 4.5.2 
+6: package ‘future’ was built under R version 4.5.2 
+7: Use of .data in tidyselect expressions was deprecated in tidyselect 1.2.0.
+ℹ Please use `"vdjdb.score"` instead of `.data$vdjdb.score` 

@@ -1,0 +1,41 @@
+Warning messages:
+1: package ‘dplyr’ was built under R version 4.5.2 
+2: package ‘readr’ was built under R version 4.5.2 
+3: package ‘yaml’ was built under R version 4.5.2 
+units: Sanders 54, Sigdel working 151 (holdout excluded)
+
+=== family N: immNephila summarize_network + 3-resolution communities ===
+  205 rows x 33 features
+  [N/cohort] n=205 (151/54), p=33 | point estimate ...
+     AUC 0.7201 [0.676, 0.819] | permutation null (200 x 5 reps) ...
+     per-feature screen ...
+     single-feature, selected in-fold ...
+  -> AUC 0.7201 [0.676,0.819] p=0.00498 | single in-fold 0.640 (in-sample max r001_frac_largest 0.686, null floor 0.629) | FAIL (target none) (new verdict)
+
+=== family N_noraw: family N minus n_nodes/n_edges/density ===
+  205 rows x 30 features
+  [N_noraw/cohort] n=205 (151/54), p=30 | point estimate ...
+     AUC 0.7063 [0.671, 0.817] | permutation null (200 x 5 reps) ...
+     per-feature screen ...
+     single-feature, selected in-fold ...
+  -> AUC 0.7063 [0.671,0.817] p=0.00498 | single in-fold 0.650 (in-sample max r001_frac_largest 0.686, null floor 0.628) | FAIL (target none) (new verdict)
+
+================ CALIBRATION ================
+  T     baseline graph topology                    AUC 0.8334  verdict FAIL           target FAIL        OK
+  D     diversity and clonality                    AUC 0.5283  verdict PASS           target -           new
+  depth sequencing depth                           AUC 0.5675  verdict PASS           target -           new
+  V     V-gene usage, CLR                          AUC 0.9951  verdict FAIL           target FAIL        OK
+  J     J-gene usage, CLR                          AUC 0.7046  verdict FAIL           target FAIL        OK
+  K3    CDR3 3-mer composition, anchors trimmed    AUC 0.4973  verdict PASS           target PASS        OK
+  N     immNephila summarize_network + 3-resolutio AUC 0.7201  verdict FAIL           target -           new
+  N_noraw family N minus n_nodes/n_edges/density     AUC 0.7063  verdict FAIL           target -           new
+  ALL   Sigdel at-rejection draw at the BASELINE u AUC NA      verdict NOT_APPLICABLE target -           new
+  ALL   Sigdel sample prep at the BASELINE unit    AUC NA      verdict NOT_APPLICABLE target -           new
+  E_wmean ESM-2 t12_35M, wmean aggregation           AUC 0.5008  verdict PASS           target -           new
+  E_umean ESM-2 t12_35M, umean aggregation           AUC 0.8858  verdict FAIL           target -           new
+  E_sd  ESM-2 t12_35M, sd aggregation              AUC 0.8100  verdict FAIL           target -           new
+  E_all ESM-2 t12_35M, all aggregation             AUC 0.8805  verdict FAIL           target -           new
+
+CALIBRATION HOLDS on all four known verdicts. The gate may now judge new families.
+
+wrote output/Summaries/Gates/cohort_gate_registry.csv

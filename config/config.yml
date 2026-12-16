@@ -21,9 +21,34 @@ paths:
 # DATA FILTERS
 # ------------------------------------------------------------------------------
 filters:
-  # Patterns to exclude from file names
-  exclude_patterns: ["Urine", "for_cause", "at-Rejection"]
-  
+  # Patterns to exclude from file names.
+  #
+  # CHANGED 2026-11-22. This list previously read
+  #   ["Urine", "for_cause", "at-Rejection"]
+  # and that is the single root cause of three merged-graph defects. "for_cause"
+  # carries an UNDERSCORE, so the two files that spell it with hyphens
+  # ("29R-kidney-for-cause-nov29-18", "31R-PBMC-for-cause-Apr9-19") survived
+  # discovery, were nearest-neighbour binned into a scheduled slot, and were
+  # bind_rows()'d into an existing network. See ledger
+  # FIX/three_sanders_networks_merge_two_draws.
+  #
+  # Event-triggered draws are now DISCOVERED on purpose and classified by
+  # parse_filename_metadata()'s is_event_draw regex instead of being dropped
+  # here. Discovery and classification are two different jobs: this list decides
+  # what is read off disk at all, the regex decides which analysis stratum a
+  # draw belongs to. Do not re-merge them. Urine stays excluded by design.
+  exclude_patterns: ["Urine"]
+
+  # A draw whose visit tag sits more than this many months from its nominal
+  # scheduled visit is marked is_off_schedule and gets timepoint = NA, rather
+  # than being binned to the nearest scheduled slot.
+  #
+  # 0.5 is chosen to ACCEPT 37R (PBMC and Kidney tagged "5.6 Months", sole
+  # occupants of 37R/6/*, no event marker, not a merge) and to REJECT
+  # 4.8 -> 6 (26R) and 5.2 -> 6 (31R). Recorded with the case it accepts named,
+  # so the cutoff is auditable rather than inferred.
+  schedule_window_months: 0.5
+
   # Timepoints to keep (months post-transplant)
   time_keep: [0, 3, 6, 12]
   
@@ -127,7 +152,34 @@ modeling:
   rf_mtry_range: [2, 6]
   
   # Cross-validation
-  cv_method: "LOOCV"  # Leave-one-patient-out
+  #
+  # cv_method is retained for backwards compatibility only and is NOT what drives
+  # the resampling any more. Single-patient hold-out leaks the training base rate:
+  # the training class balance is an affine function of the held-out label, so a
+  # near-chance model's AUC is reported as its mirror image (0.192 became 0.808 on
+  # this cohort). See make_cv_folds() in R/core/utils.R.
+  cv_method: "LOOCV"            # DEPRECATED, ignored unless allow_loocv is TRUE
+  cv_scheme: "repeated_stratified_kfold"
+  cv_k: 5
+  cv_reps: 5
+  allow_loocv: FALSE            # set TRUE only to reproduce the old contaminated numbers
+
+  # Ensemble weight for the TCR + HLA combination in 07_hla_analysis.R.
+  # Fixed a priori, NOT grid-searched. The previous code maximised an auto-direction
+  # AUC over 11 weights on the same out-of-fold predictions it then reported, which is
+  # selection on the evaluation set. With auto-direction that is effectively a maximum
+  # over 22 options.
+  # The reported model is PRESPECIFIED, not chosen by whichever algorithm scores
+  # highest on the same out-of-fold predictions used to evaluate it.
+  primary_algorithm: "Elastic Net"
+
+  hla_ensemble_weight: 0.5
+
+  # Label permutations for the HLA and delta modules. These permute LABELS and re-run
+  # the whole pipeline including feature selection, so they are slow but meaningful.
+  # 200 gives p-value resolution of about 0.005. Use 1000 for the manuscript.
+  hla_permutations: 200
+  delta_permutations: 200
   
   # Feature selection
   max_na_fraction: 0.30  # Remove features with >30% missing
@@ -360,14 +412,53 @@ run_steps:
 # DRTC ANALYSIS PARAMETERS
 # ------------------------------------------------------------------------------
 drtc:
-  # Minimum DRTC clones to include patient
+  # Minimum surviving DRTC clones for a (patient, sort) to yield features.
+  # Below this the sort yields NA, not 0. A fraction computed on 0-4 clones is
+  # noise and encoding it as 0 is a silent lie. This key existed from the start
+  # and was never read by any R code until 2026-11-18.
   min_drtc_clones: 5
-  
+
   # Types of DRTCs to analyze
   drtc_types: ["CD4", "CD8"]
-  
+
   # Enrichment significance threshold
   enrichment_alpha: 0.05
+
+  # ---------------------------------------------------------------------------
+  # Differential-abundance definition (Sanders et al.)
+  # ---------------------------------------------------------------------------
+  # Until 2026-11-18 extract_drtc_clones() applied NO filter: every clone present
+  # anywhere in the 7-day MLR sort was called donor-reactive, bystanders included.
+  # On three worked patients the published definition keeps only 11-26% of sort
+  # clones, so every shipped DRTC feature was diluted 4-9x. That is the most
+  # likely reason all 11 were univariately null and elastic net discarded each one.
+  definition:
+    # Clone identity, matching the network node unit
+    clone_key: ["amino_acid", "v"]
+    # Denominator is the SAME patient's unstimulated pre-transplant PBMC,
+    # resolved through output/Objects/integrated_metadata.csv on sample_id +
+    # tissue. Never through filenames: 01R and R01 are different patients and a
+    # filename join silently finds only 38 of 54.
+    denominator: "unstimulated_pretx_pbmc"
+    denominator_source: "output/Objects/integrated_metadata.csv"
+    # Testing universe, which is also the multiple-testing universe
+    min_combined_count: 5
+    # Two-sided exact binomial against pi0 = N_sort / (N_sort + N_bulk).
+    # Measured pi0 ~= 0.27 on 01R, not 0.5, because sorts are shallower than
+    # bulks. A naive p = 0.5 would be wrong.
+    test: "binomial_exact_two_sided"
+    # BH within each (patient, sort). NOT pooled: pooled BH would make every
+    # patient's labels a function of every other patient's data, which is the
+    # same leak that disqualifies immSterna::groupWeights().
+    bh_scope: "per_patient_sort"
+    bh_q: 0.01
+    min_fold: 2
+    # Clones in the sort but absent from the bulk are the most interesting class
+    # and the most depth-sensitive. Primary rule: the binomial uses raw y = 0 and
+    # only the fold-change substitutes (y+1)/(N_B+1). Both rules are run; any
+    # conclusion that flips between them is not reportable.
+    zero_bulk_rule: "add_one_denominator"
+    zero_bulk_sensitivity: "drop"
 
 # ------------------------------------------------------------------------------
 # HLA ANALYSIS PARAMETERS (CONSOLIDATED)
@@ -756,3 +847,239 @@ logging:
 
   # Progress reporting interval (number of items)
   progress_interval: 10
+
+# ==============================================================================
+# FROZEN SPEC -- fixed 2026-11-18, before any new number existed
+# ==============================================================================
+# Mirrors config/config_sigdel.yml:192. Rules written down after the numbers are
+# not rules. The two assert_* guards in R/core/utils.R make the first two
+# executable rather than advisory.
+# ------------------------------------------------------------------------------
+frozen_spec:
+  locked_date: "2026-11-18"
+  design_doc: "output/Summaries/Design/DESIGN.md"
+
+  # Structural bans, enforced in code
+  bans:
+    loocv: TRUE                 # assert_no_loocv(); source of the retracted 0.808
+    roc_direction_auto: TRUE    # assert_pinned_direction(); the other half
+    stored_resid_as_input: TRUE # the GAM saw every test fold; residualise in-fold
+    pooled_bh_labels_in_model: TRUE
+    pooled_cross_cohort_split: TRUE
+
+  # ---------------------------------------------------------------------------
+  # Cohort-prediction gate. A feature family must prove it cannot tell the two
+  # cohorts apart before it is allowed anywhere near an outcome model.
+  # ---------------------------------------------------------------------------
+  cohort_gate:
+    scheme: "repeated_stratified_kfold"
+    k: 5
+    reps: 20
+    seed: 42
+    direction: "<"
+    n_perm: 2000
+    # Per-feature screen is NOT optional: TCRBV11-02 alone reaches cohort AUC
+    # 0.990, so one artifact feature can disqualify a family whose multivariate
+    # AUC looks survivable.
+    fail_auc: 0.70
+    fail_single_feature_auc: 0.70
+    conditional_auc: 0.60
+    # Calibration: the gate must reproduce these already-measured verdicts
+    # before it is used on anything new. If it does not, the threshold is wrong.
+    calibration_targets:
+      topology_raw: {auc: 0.9998, verdict: "FAIL"}
+      topology_harmonised: {auc: 0.687, verdict: "CONDITIONAL"}
+      v_gene_usage: {auc: 0.997, verdict: "FAIL"}
+      # AMENDED 2026-11-19. The original target is KEPT for audit, not deleted.
+      #   original: {auc: 0.665, verdict: "CONDITIONAL"}
+      # That figure was measured with UNSTRATIFIED folds, which this same spec
+      # forbids (scheme: repeated_stratified_kfold above). Re-running the probe's
+      # own loop unstratified on the gate's 205 rows reproduces it at 0.6676;
+      # switching only the fold scheme to stratified moves it to 0.7046, an
+      # effect of +0.0370. With 54 Sanders against 151 Sigdel an unstratified
+      # fold can hold almost no Sanders, which adds noise and DEPRESSES the AUC.
+      # So the target was an artifact of the inferior scheme. The THRESHOLD IS
+      # NOT MOVED: it stays at 0.70 and J now fails it by 0.0046, which is a
+      # knife-edge the registry records rather than smooths over.
+      j_gene_usage: {auc: 0.705, verdict: "FAIL", original_auc: 0.665, original_verdict: "CONDITIONAL", amended: "2026-11-19", reason: "original used unstratified folds"}
+      cdr3_3mer_trimmed: {auc: 0.468, verdict: "PASS"}
+    # Second mandatory arm, within Sigdel
+    extra_labels: ["prep", "is_rejection_draw"]
+    registry: "output/Summaries/Gates/cohort_gate_registry.csv"
+
+  # ---------------------------------------------------------------------------
+  # Cross-cohort transfer. Never a pooled random split.
+  # ---------------------------------------------------------------------------
+  transfer:
+    sanders_label_primary: "L1"      # Borderline + Reject vs Stable, 21 vs 33
+    sanders_label_construct: "L2"    # Reject only vs Stable, 6 vs 33
+    # L2 has 6 events. Hanley-McNeil gives SE ~0.12, so a 95% CI spans ~+/-0.24.
+    # L2 is a sign check with a CI, never a point estimate compared to anything.
+    l2_is_sign_check_only: TRUE
+    direction_a: {train: "sigdel_working", test: "sanders_baseline", max_features: 7}
+    direction_b: {train: "sanders_baseline", test: "sigdel_working", max_features: 2}
+    # Mal-ID's "regress out demographics" check is unavailable: the patient-level
+    # covariate intersection between cohorts is empty. These are the nuisance
+    # controls that do exist in both.
+    nuisance_controls: ["log_templates", "templates_per_clonotype", "familyD_pc1"]
+
+  # ---------------------------------------------------------------------------
+  # Diagnostic delta arm (Phase 3b). Prep-matched, and NOT prognostic.
+  # ---------------------------------------------------------------------------
+  delta_arm:
+    # Only the AR *scheduled* follow-ups are clot/TCRbv4. The at-rejection draws
+    # are standard prep, so prep is constant within every patient in this arm.
+    ar_second_draw: "at_rejection"   # 44 patients, standard -> standard
+    sta_second_draw: "scheduled_6m"  # 49 patients, standard -> standard
+    excluded: "ar_scheduled_followup"  # 37 patients, standard -> clot
+    rarefy_to: 20000
+    # The AR second draw is concurrent with the event and the STA one is
+    # scheduled, so this answers "does the repertoire change at rejection", not
+    # "does the baseline predict it". Never merged with the prognostic result.
+    claim: "diagnostic"
+    timing_gate_auc: 0.70
+
+  # ---------------------------------------------------------------------------
+  # ESM-2 embeddings
+  # ---------------------------------------------------------------------------
+  esm:
+    python: "/opt/homebrew/Caskroom/miniconda/base/envs/embed_env/bin/python"
+    model: "facebook/esm2_t12_35M_UR50D"
+    model_sensitivity: "facebook/esm2_t33_650M_UR50D"
+    rarefy_to: 20000
+    repeats: 10
+    top_k_clonotypes: 1000     # fixed K is what makes the vector depth-invariant
+    trim_anchors: TRUE         # trimming moved 3-mer cohort AUC 0.574 -> 0.468
+    pool: ["weighted_mean", "unweighted_mean", "sd"]
+    n_pcs: 10                  # fitted in-fold, never across folds
+    cache: "output/Objects/ESM"
+    pilot_n_per_cohort: 20
+    pilot_stop_auc: 0.80
+    # Pre-stated expectation, recorded before the number exists: ESM-2 passes the
+    # cohort gate and finds no outcome signal. 3-mers are a lower-resolution view
+    # of the same information and gave cohort 0.468, outcome 0.445 at p = 0.286.
+    prestated_expectation: "pass_gate_no_outcome_signal"
+
+  # ---------------------------------------------------------------------------
+  # PAGA abstraction (family P).  RECORDED 2026-11-23, AFTER the fact.
+  #
+  # This is NOT a pre-registration.  The plan asked for a frozen_spec.paga block
+  # before any number existed and it was never added; family P ran with its
+  # pre-registration in the plan document and the ledger instead.  This block is
+  # a locked RECORD of what was actually run, kept so the parameters are
+  # machine-readable and auditable, and marked as post-hoc so it is never read
+  # as a prior commitment.
+  # ---------------------------------------------------------------------------
+  paga:
+    recorded_after_the_fact: TRUE
+    recorded_date: "2026-11-23"
+    resolutions: [0.01, 0.05, 0.25]   # family N's grid, NOT the package default
+    # Shared grid buys a 15-feature exact-overlap correctness check against
+    # family N for free.  It returned 0 on all 15, all 205 samples, all three
+    # resolutions: bit-identical partitions.
+    threshold: 1.0
+    method: "leiden"
+    objective: "cpm"
+    features_only: TRUE
+    n_features: 42                   # 12 x 3 + 2 x 3; asserted, not assumed
+    seed: 42
+    edge_weights: FALSE              # e[, c("from","to")] only; cluster_leiden
+                                     # and modularity() both pick up E$weight
+    arms: ["P", "P_abs", "P_rare"]
+    rarefy_to_for_P_rare: 20000
+    verdicts:
+      P:      {n: 205, features: 42, cohort_auc: 0.7337, single_oof: 0.6392, verdict: "FAIL"}
+      P_abs:  {n: 205, features: 33, cohort_auc: 0.7352, single_oof: 0.6387, verdict: "FAIL"}
+      P_rare: {n: 175, features: 42, cohort_auc: 0.7227, single_oof: 0.6316, verdict: "FAIL"}
+    outcome_auc_computed: FALSE      # no arm passed; none was computed
+    failure_mode: "redundancy"       # 21 of 42 features reproduce a family N
+                                     # feature at |rho| >= 0.999; only 4 of 42
+                                     # are independent of both N and T, all four
+                                     # below the 0.6497 that n_nodes alone reads
+    prose: "output/Summaries/Gates/PHASE6.md"
+
+  # ---------------------------------------------------------------------------
+  # Transport / family O.  PRE-REGISTERED 2026-11-23 at graph threshold 0.30,
+  # BEFORE any threshold-0.30 number exists.
+  #
+  # The threshold-0.20 version aborted: abort B (G5) measured 0.9999 against its
+  # 0.50 rule on a 181,544-node reference.  Grounds for exactly one
+  # re-pre-registration, and the full reasoning, are in the design doc below.
+  # AMENDMENT POLICY: the 0.20 parameters are KEPT here for audit, not deleted.
+  # ---------------------------------------------------------------------------
+  transport:
+    prereg_date: "2026-11-23"
+    design_doc: "output/Summaries/Design/PREREG_FAMILY_O_T030.md"
+
+    graph_threshold: 0.30
+    #   superseded: 0.20, which aborted at frac_far 0.9999.  The plan's stated
+    #   reason for excluding 0.30 -- "the truncated-cost probe refuses before
+    #   committing memory" -- belongs to sparse = TRUE, which coarse = TRUE
+    #   never invokes.  Fragmentation at 30k: 16.1% isolated / 4,953 components
+    #   at 0.20 against 1.4% / 421 at 0.30.
+    superseded_graph_threshold: 0.20
+
+    top_k_ladder: [1000, 500]        # in order; nothing below 500 (G6 floor)
+    rarefy_to: 20000                 # Layer 1, immNephila::rarefy_counts()
+    map_rarefy_to: NULL              # Layer 2 off; Layer 1 does that job
+    collapse_key: "amino_acid"       # NOT (amino_acid, v), unlike T and N
+    filter_v: FALSE                  # build_reference_graph(filter_v = TRUE) is
+                                     # broken for this use: transport.R:196
+                                     # matches on sequence while nodes are
+                                     # (seq, v), so :383 sends all of a
+                                     # sequence's mass to one arbitrary V node
+    weight_mode: "binary"            # 1/weight = 1, geodesic is hop count
+    method: "normalized_levenshtein"
+    cost_representation: "coarse"    # sparse = TRUE stays banned
+    seq_filter: "^[ACDEFGHIKLMNPQRSTVWXY]+$"
+    seed: 42
+
+    # Projection is DECOUPLED from the graph threshold: the graph threshold sets
+    # reference geometry, the projection threshold sets mass assignment.  The
+    # binding constraint is projection <= graph, so that a projected sequence is
+    # at least as close to its host node as an edge reaches.  0.20 measured
+    # 82.2% of rows and 89.1% of mass mapped (P2.1).
+    projection_threshold: 0.20
+
+    # r* IS SET BY GEOMETRY, NOT BY A K TARGET.  The plan's K ~ 2000 target was
+    # a dense-cost memory argument and FAILS abort B even at threshold 0.30
+    # (projected frac_far 0.806 at top_k 1000).  Abort B imposes a LOWER bound
+    # on K.  frac_far = 1 - m^2/(m+1)^2 with m = K_giant / n_other, scale-free.
+    #   m = 2.414 -> 0.500 exactly (the rule);  m = 3 -> 0.4375 (the margin used)
+    r_star_rule: "smallest CPM resolution with K_giant >= 3 * n_other, subject to K <= 5000"
+    r_star_margin: 3.0
+    k_cap: 5000
+    superseded_k_target: 2000
+    # Equivalent operative form: a bound on the reference's component count.
+    #   n_other <= k_cap / (1 + margin) = 1250 components
+    # Checkable from igraph::components() alone, no partitioning needed.
+    max_components_outside_giant: 1250
+    r_star_chosen_on: "all_data_reference"   # fixed once, held in every fold
+
+    epsilon: "derive_from_alldata_t030_reference"   # never inherited from 0.20
+    epsilon_floor_rule: "epsilon >= max(C) / 700"
+
+    arms: ["O_self", "O_land"]
+    o_self_n_features: 11
+    o_land_n_features: 12            # only if O_self passes
+    o_land_prestated: "fail_on_reference_composition_uninformative"  # G8
+
+    # Pre-stated expectations, recorded before the numbers exist.
+    prestated_abort_A_min_per_fold: 24.7      # top_k 1000; 6.6 at top_k 500
+    prestated_abort_B_frac_far: 0.437         # at either rung
+    prestated_expectation: "o_self_genuinely_open"
+    # REVISION recorded with the pre-registration: I previously called O_self
+    # "graph-structural" and expected it to inherit family P's rarefaction
+    # failure.  Too strong.  O_self features are functions of a NORMALISED mass
+    # vector over a SHARED reference, and every patient contributes exactly
+    # top_k sequences, so they are scale-free in sequencing depth -- structurally
+    # like K3 (PASSED 0.4973), not like T/N/P (all FAILED, all scalars of a
+    # patient's own graph).  What still bites: the cohorts differ in clonal
+    # richness AT FIXED DEPTH, which n_comm_occupied_eff is most exposed to.
+
+    # Threshold 0.30 is the ceiling.  0.25's best admissible frac_far under the
+    # K <= 5000 cap is 0.513, above the rule.  Above 0.30 the edge count leaves
+    # tractability (~5e8 edges at 0.35).  If abort B fails at BOTH rungs of the
+    # top_k ladder, Phase 2 is CLOSED PERMANENTLY and family O is never built.
+    threshold_is_reregistered_once: TRUE
+    no_third_threshold: TRUE

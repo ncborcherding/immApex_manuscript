@@ -1,0 +1,45 @@
+Warning messages:
+1: package ‘dplyr’ was built under R version 4.5.2 
+2: package ‘readr’ was built under R version 4.5.2 
+3: package ‘digest’ was built under R version 4.5.2 
+gate: O_self, depth, D eligible. T/N/P/P_abs/P_rare/V/J blocked.
+n = 151 (73 events, 48.3%) | no depth floor, so no outcome-selected subset
+features: 2 depth (forced, unpenalised), 11 family D, 11 family O
+
+100 nested references (k=5 x reps=20) on 8 cores ...
+references done in 134.0 min
+
+---- nested reference per outcome fold ----
+  n_ref_nodes_min n_ref_nodes_med n_ref_nodes_max K_min  K_med K_max   m_min
+1           79860           80261           81299  2031 2104.5  2161 2.56942
+     m_med   m_max frac_far_min frac_far_med frac_far_max mu_test_min
+1 2.718843 2.86803    0.4500973    0.4653662    0.4816889  0.06011164
+  mu_test_med mu_test_max secs_min secs_med secs_max
+1  0.07794228  0.09424415  642.388  667.266  696.714
+
+  frac_far max 0.4817 (abort B line 0.50) -> every fold carries geometry
+  G6 median mass_unmatched on TEST rows, max over folds 0.0942 (limit 0.25) -> SATISFIED
+  G17 stability: n_ref_nodes 1.018x, m 1.116x
+
+  C(depth + D)        = 0.5709
+  C(depth + D + O)    = 0.5996
+  Delta_O             = +0.0287
+
+permutation null: 1000 x 5 reps (cache reused) ...
+
+  null mean +0.0006  sd 0.0070 | one-sided p = 0.0080 (MC SE 0.0028)
+  bootstrap delta 95% CI [+0.0126, +0.0778] over 2000 resamples
+
+================ PHASE 3 / G10 ================
+  Delta_O >= +0.04          FALSE  (+0.0287)
+  one-sided p <= 0.05       TRUE   (0.0080)
+  bootstrap lower bound > 0 TRUE   (+0.0126)
+
+  FAILS the pre-stated bar. Below it is NULL, not 'trending'.
+
+  for comparison: Delta_T (topology) +0.0022 at p = 0.154
+                  family O cohort gate PASSED at nested AUC 0.5121
+
+  No adjusted or subgroup re-analysis follows a null increment.
+
+wrote output/Summaries/Gates/O_increment.rds

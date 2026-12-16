@@ -1,0 +1,22 @@
+Warning messages:
+1: package ‘dplyr’ was built under R version 4.5.2 
+2: package ‘readr’ was built under R version 4.5.2 
+3: package ‘yaml’ was built under R version 4.5.2 
+units: Sanders 54, Sigdel working 151 (holdout excluded)
+
+=== family K3: CDR3 3-mer composition, anchors trimmed ===
+  205 rows x 7995 features
+  [K3/cohort] n=205 (151/54), p=7995 | point estimate ...
+     AUC 0.4973 [0.488, 0.662] | permutation null (50 x 5 reps) ...
+     per-feature screen ...
+  -> AUC 0.4973 [0.488,0.662] p=0.0392 | top feature SNY 0.744 (p=0.0005) | FAIL (target PASS) *** MISMATCH ***
+
+================ CALIBRATION ================
+  T   baseline graph topology    AUC 0.8334  verdict FAIL        target FAIL        OK
+  V   V-gene usage, CLR          AUC 0.9951  verdict FAIL        target FAIL        OK
+  J   J-gene usage, CLR          AUC 0.7046  verdict FAIL        target CONDITIONAL MISMATCH
+  K3  CDR3 3-mer composition, anchors trimmed AUC 0.4973  verdict FAIL        target PASS        MISMATCH
+
+CALIBRATION FAILED. The thresholds are wrong. Do NOT gate anything new until this is resolved.
+
+wrote output/Summaries/Gates/cohort_gate_registry.csv

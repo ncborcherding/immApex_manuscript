@@ -1,0 +1,6 @@
+name,pAR,pSTA,src,dp,dq
+paediatric (<18),0.413919739266447,0.177678897436921,reconstructed from Table 1 moments,0.236240841829526,0.0964810818695226
+male,0.47,0.7,Table 1,-0.23,0.0391
+Hispanic/Latinx,0.46,0.2,Table 1,0.26,0.0884
+deceased donor (DDRT),0.58,0.47,Table 1,0.11,-0.00549999999999998
+CMV-naive,0.51,0.26,"Sigdel text, p=0.0005",0.25,0.0575

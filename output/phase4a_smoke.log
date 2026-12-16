@@ -1,0 +1,125 @@
+Warning messages:
+1: package ‘dplyr’ was built under R version 4.5.2 
+2: package ‘readr’ was built under R version 4.5.2 
+3: package ‘digest’ was built under R version 4.5.2 
+4: package ‘tidyr’ was built under R version 4.5.2 
+SMOKE RUN: every artifact tagged _SMOKE
+
+########################  PHASE 4a  ########################
+reference: (ii) tp0 + follow-up  [FABRICATED FOR SMOKE] | epsilon 0.1 | short_range_threshold 1 | reps 5, k 5
+G21 frac_far max 0.4500 (line 0.50) -> every fold carries geometry
+G6  held-out median mass_unmatched, max over folds: tp0 0.0500 tp3 0.0900 tp6 0.0800 (limit 0.25) -> SATISFIED
+
+================ 4a-P  Sanders PBMC tp0  (PROGNOSTIC -- the only arm whose draw precedes its outcome) ================
+  n = 54, 21 Non-Stable | G19 depth-alone pinned AUC 0.4300 -> does not fire
+  feature                 sign     AUC       DeLong 95%    bootstrap 95%        p    q(BH) rho_dep 
+  mass_unmatched             -  0.4430  [0.280, 0.606]  [0.285, 0.600]   0.4922   0.9198  -0.243 
+  frac_unmatched             +  0.5541  [0.395, 0.713]  [0.393, 0.703]   0.5148   0.9198  -0.086 
+  log1p_n_matched            -  0.4935  [0.337, 0.650]  [0.332, 0.652]   0.9439   0.9860  +0.106 
+  ref_dispersion             -  0.4978  [0.335, 0.660]  [0.341, 0.661]   0.9860   0.9860  +0.008 
+  ref_self_entropy           -  0.4776  [0.312, 0.643]  [0.321, 0.642]   0.7919   0.9860  -0.238 
+  ref_self_gini              -  0.4488  [0.283, 0.615]  [0.289, 0.614]   0.5378   0.9198  +0.039 
+  max_community_mass         -  0.4820  [0.321, 0.643]  [0.325, 0.644]   0.8329   0.9860  +0.093 
+  mass_on_giant              -  0.4300  [0.269, 0.591]  [0.272, 0.593]   0.3976   0.9198  +0.229 
+  mass_wtd_comm_size         -  0.4545  [0.299, 0.610]  [0.299, 0.615]   0.5853   0.9198  +0.031 
+  mass_wtd_degree            -  0.3521  [0.200, 0.504]  [0.203, 0.501]   0.0701   0.7709  -0.105 
+  n_comm_occupied_eff        +  0.5541  [0.396, 0.713]  [0.393, 0.708]   0.5148   0.9198  +0.043 
+
+  -> 0 of 11 features establish a sign at BH q <= 0.05. NULL under G11.
+
+================ 4a-D  Sanders PBMC tp0 -> tp3  (DIAGNOSTIC -- the tp3 draw is concurrent with the biopsy (G12)) ================
+  n = 47, 18 Non-Stable | G19 depth-alone pinned AUC 0.5326 -> does not fire
+  feature                 sign     AUC       DeLong 95%    bootstrap 95%        p    q(BH) rho_dep 
+  total_wasserstein          +  0.5690  [0.400, 0.738]  [0.398, 0.738]   0.4411   0.8946  -0.016 
+  persistent_fraction        +  0.5249  [0.354, 0.696]  [0.349, 0.687]   0.7866   0.8946  +0.177 
+  short_range_fraction       -  0.4291  [0.262, 0.596]  [0.267, 0.598]   0.4283   0.8946  -0.059 
+  long_range_fraction        -  0.3161  [0.161, 0.471]  [0.167, 0.483]   0.0357   0.4282  +0.230 SIGN
+  flow_entropy               -  0.4789  [0.309, 0.649]  [0.310, 0.649]   0.8201   0.8946  +0.119 
+  max_flow                   -  0.4349  [0.255, 0.615]  [0.262, 0.626]   0.4673   0.8946  +0.202 
+  n_active_flows             -  0.4368  [0.260, 0.613]  [0.262, 0.604]   0.4808   0.8946  -0.005 
+  max_flow_community         -  0.4521  [0.284, 0.620]  [0.287, 0.624]   0.5953   0.8946  -0.233 
+  flow_concentration         +  0.5900  [0.417, 0.763]  [0.411, 0.752]   0.3122   0.8946  -0.110 
+  mass_unmatched_pre         -  0.4923  [0.314, 0.670]  [0.325, 0.657]   0.9396   0.9396  +0.101 
+  mass_unmatched_post        -  0.4674  [0.291, 0.644]  [0.294, 0.651]   0.7207   0.8946  -0.105 
+  d_log_nodes                +  0.5326  [0.362, 0.703]  [0.363, 0.692]   0.7207   0.8946  +1.000  G20
+
+  -> 0 of 12 features establish a sign at BH q <= 0.05. NULL under G11.
+
+================ 4a-X  Sanders PBMC tp0 -> tp6  (POST-OUTCOME -- the draw postdates the label (G22)) ================
+  n = 36, 16 Non-Stable | G19 depth-alone pinned AUC 0.5625 -> does not fire
+  feature                 sign     AUC       DeLong 95%    bootstrap 95%        p    q(BH) rho_dep 
+  total_wasserstein          -  0.4812  [0.284, 0.678]  [0.295, 0.675]   0.8628   0.9374  -0.300 
+  persistent_fraction        -  0.4906  [0.281, 0.700]  [0.283, 0.690]   0.9374   0.9374  -0.103 
+  short_range_fraction       -  0.4844  [0.279, 0.690]  [0.283, 0.695]   0.8875   0.9374  +0.037 
+  long_range_fraction        +  0.5406  [0.343, 0.738]  [0.339, 0.726]   0.6943   0.9374  -0.072 
+  flow_entropy               +  0.6063  [0.417, 0.796]  [0.419, 0.789]   0.2901   0.9374  +0.075 
+  max_flow                   -  0.4469  [0.252, 0.641]  [0.250, 0.653]   0.6037   0.9374  +0.162 
+  n_active_flows             +  0.5313  [0.337, 0.725]  [0.333, 0.717]   0.7652   0.9374  +0.035 
+  max_flow_community         +  0.5156  [0.316, 0.715]  [0.317, 0.711]   0.8875   0.9374  -0.120 
+  flow_concentration         +  0.6094  [0.413, 0.806]  [0.413, 0.795]   0.2758   0.9374  -0.183 
+  mass_unmatched_pre         +  0.5531  [0.353, 0.754]  [0.350, 0.757]   0.6037   0.9374  +0.069 
+  mass_unmatched_post        -  0.4594  [0.261, 0.658]  [0.279, 0.672]   0.6943   0.9374  +0.018 
+  d_log_nodes                +  0.5625  [0.369, 0.756]  [0.367, 0.756]   0.5393   0.9374  +1.000  G20
+
+  -> 0 of 12 features establish a sign at BH q <= 0.05. NULL under G11.
+
+================ secondary: the multivariate sign check ================
+  Pre-stated to be uninformative at 18 events. That pre-statement is not a
+  hedge to be revised after the number.
+
+  4a-P multivariate (log_n_nodes + log_n_edges forced, unpenalised) over 5 reps:
+    AUC 0.5896 | per-rep sd 0.0225 | +/-1.96SE [0.5699, 0.6094] | reps 0.571 0.606 0.580 0.570 0.620
+    -> the interval excludes 0.5: a sign is established
+
+  4a-D multivariate (d_log_nodes + d_log_edges forced, unpenalised) over 5 reps:
+    AUC 0.3490 | per-rep sd 0.0280 | +/-1.96SE [0.3245, 0.3736] | reps 0.364 0.387 0.333 0.314 0.347
+    -> the interval excludes 0.5: a sign is established
+
+  4a-X multivariate (d_log_nodes + d_log_edges forced, unpenalised) over 5 reps:
+    AUC 0.3987 | per-rep sd 0.0152 | +/-1.96SE [0.3854, 0.4121] | reps 0.391 0.397 0.403 0.422 0.381
+    -> the interval excludes 0.5: a sign is established
+There were 44 warnings (use warnings() to see them)
+
+================ 4d: the timing gate (F15), evaluable at last ================
+  F15 is permanently unevaluable in Sigdel: all 50 at-rejection draws carry
+  timepoint = NA. In Sanders the draw time is known, so the gate runs here
+  for the first time on real times rather than a scheduled-vs-scheduled proxy.
+
+  unpaired: 47 tp3 deltas vs 36 tp6 deltas | paired subset: 32 patients with both
+  exact follow-up time: tp3 3.00-3.00 months (med 3.00) | tp6 5.60-6.00 (med 6.00)
+
+  feature                AUC(tp6)       DeLong 95%    q(BH) | rho_time   p_time
+  total_wasserstein       0.4675  [0.341, 0.594]   0.7734 |   -0.046   0.6786 
+  persistent_fraction     0.5579  [0.430, 0.686]   0.7734 |   +0.092   0.4088 
+  short_range_fraction    0.5219  [0.391, 0.653]   0.7734 |   +0.040   0.7194 
+  long_range_fraction     0.4793  [0.349, 0.610]   0.7734 |   -0.039   0.7273 
+  flow_entropy            0.4610  [0.333, 0.589]   0.7734 |   -0.056   0.6145 
+  max_flow                0.4326  [0.302, 0.563]   0.7734 |   -0.110   0.3242 
+  n_active_flows          0.5189  [0.390, 0.648]   0.7734 |   +0.026   0.8176 
+  max_flow_community      0.5851  [0.461, 0.709]   0.7734 |   +0.158   0.1532 
+  flow_concentration      0.4474  [0.321, 0.574]   0.7734 |   -0.073   0.5118 
+
+  multivariate, transport features alone -> which follow-up month: AUC 0.4794
+  CAVEAT, stated with the number: the unpaired form puts the same patient
+  in both classes for the 32 patients with both draws, so it is optimistic.
+  The paired within-patient test below has no such defect.
+
+  ---- paired, within patient (n = 32 with both tp3 and tp6) ----
+  feature                   med tp3    med tp6 n tp6>tp3 p(signed)    q(BH)
+  total_wasserstein         -0.0404    -0.0846   15/32     0.9046   0.9046 
+  persistent_fraction       -0.0221    -0.0482   17/32     0.2032   0.6095 
+  short_range_fraction      -0.0091     0.2142   16/32     0.8034   0.9038 
+  long_range_fraction        0.0585    -0.0412   12/32     0.7053   0.9038 
+  flow_entropy               0.0652     0.0626   12/32     0.2032   0.6095 
+  max_flow                   0.0899    -0.0191   14/32     0.2865   0.6447 
+  n_active_flows            -0.0749     0.0428   16/32     0.6511   0.9038 
+  max_flow_community        -0.2405    -0.0338   22/32     0.0908   0.6095 
+  flow_concentration        -0.0729    -0.0601   16/32     0.6780   0.9038 
+
+  paired: 0 of 9 features move with the follow-up month at BH q <= 0.05
+  F15 rule: timing separates the deltas at AUC >= 0.70 -> the gate does not fire
+
+wrote output/Summaries/Gates/phase4a_sign_checks_SMOKE.csv
+      output/Summaries/Gates/phase4a_multivariate_SMOKE.csv
+      output/Summaries/Gates/phase4a_timing_gate_SMOKE.csv
+      output/Objects/phase4a_results_SMOKE.rds

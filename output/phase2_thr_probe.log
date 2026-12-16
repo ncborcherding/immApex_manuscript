@@ -1,0 +1,12 @@
+Warning message:
+package ‘dplyr’ was built under R version 4.5.2 
+probe on 30,000 of 181,544 top_k-1000 union sequences
+
+thr           edges   isolated components      giant     secs
+0.15         79,537     12,720     13,230     11,449       14
+0.20        446,649      4,835      4,953     24,902       34
+0.25      1,675,123      1,489      1,512     28,467       48
+0.30      4,962,329        415        421     29,575       63
+
+n^2 projection to the 181,544-node top_k-1000 reference:
+  scale factor (181,544/30,000)^2 = 36.6x

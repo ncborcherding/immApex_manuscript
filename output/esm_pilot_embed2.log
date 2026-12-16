@@ -1,0 +1,35 @@
+vocabulary: 134,133 sequences
+to embed: 134,133
+Some weights of EsmModel were not initialized from the model checkpoint at facebook/esm2_t12_35M_UR50D and are newly initialized: ['pooler.dense.bias', 'pooler.dense.weight']
+You should probably TRAIN this model on a down-stream task to be able to use it for predictions and inference.
+model facebook/esm2_t12_35M_UR50D on cpu, hidden 480
+  256/134,133  0s  eta 103s
+  5,376/134,133  3s  eta 81s
+  10,496/134,133  7s  eta 79s
+  15,616/134,133  10s  eta 77s
+  20,736/134,133  15s  eta 80s
+  25,856/134,133  20s  eta 82s
+  30,976/134,133  25s  eta 82s
+  36,096/134,133  29s  eta 79s
+  41,216/134,133  34s  eta 77s
+  46,336/134,133  40s  eta 76s
+  51,456/134,133  45s  eta 73s
+  56,576/134,133  52s  eta 71s
+  61,696/134,133  58s  eta 68s
+  66,816/134,133  63s  eta 64s
+  71,936/134,133  69s  eta 59s
+  77,056/134,133  74s  eta 55s
+  82,176/134,133  80s  eta 51s
+  87,296/134,133  86s  eta 46s
+  92,416/134,133  92s  eta 41s
+  97,536/134,133  98s  eta 37s
+  102,656/134,133  103s  eta 32s
+  107,776/134,133  109s  eta 27s
+  112,896/134,133  115s  eta 22s
+  118,016/134,133  121s  eta 17s
+  123,136/134,133  128s  eta 11s
+  128,256/134,133  134s  eta 6s
+  133,376/134,133  141s  eta 1s
+embedded 134,133 in 142s
+  sanity: all finite, max abs 6.530
+cache now 134,133 x 480 -> output/Objects/ESM/emb_cache.npz

@@ -1,0 +1,69 @@
+Warning messages:
+1: package ‘dplyr’ was built under R version 4.5.2 
+2: package ‘readr’ was built under R version 4.5.2 
+=== abort B: coarse cost geometry, 181,544-node reference ===
+reference built in 20.4 min, 16,779,124 edges, 13,190 components
+K floor = 13,190 (one community per component, at any resolution)
+  res 0.0001     K 20,200    (28 s)
+K is floored above the target band: no resolution can reach K ~ 2000.
+Using the smallest probed resolution.  NOTE: that is the LEAST
+favourable admissible partition for abort B, not the most -- the
+statistic FALLS as the giant component is cut finer.  The best
+achievable value under a cap on K is reported below in closed form.
+  res 1e-06      K 13,193    (29 s)
+r* = 1e-06  ->  K = 13,193  (2 probes)
+community size: min 1  median 1  max 121,055  | singletons 13,015
+coarse graph: 13,190 components, giant 4, 6 inter-community edges
+materialising the dense coarse cost at K = 13,193 ...
+coarse cost in 15 s
+
+==================== ABORT B (G5) ====================
+  reference         181,544 nodes, 16,779,124 edges, threshold 0.20, top_k 1000
+  isolated nodes    13,015 (7.2%) | fine components 13,190
+  K floor           13,190  (one community per component, any r)  <- VIOLATES stopifnot(K <= 5000)
+  r*                1e-06  ->  K = 13,193   <- target K ~ 2000 UNREACHABLE
+  coarse components 13,190 (giant 4 of 13,193 communities)
+  verification      CONFIRMED (174,042,044 far entries, both routes agree)
+  finite distances  min 0.000  median 0.000  max 1.000 | far 2.000
+  epsilon floor     max(C)/700 = 0.0029
+
+  mean(C == 2*max(finite))        0.9999   <- the pre-registered stat
+  same, off-diagonal only         1.0000
+  closed form                     1 - sum_c K_c^2 / K^2, and
+    coarse components == fine components   CONFIRMED (the bijection holds)
+    communities in the giant component     4
+    communities elsewhere (one per island) 13,189
+    to clear 0.5 the giant would need      > 31,842 communities
+    giant component holds                  168,158 nodes
+    => mean community size needed          5.3 nodes
+
+  best frac_far any admissible partition reaches, by cap on K:
+    K cap     feasible  best frac  K_giant   mean size   dense cost
+    5,000     NO (K floor) -          -         -           0.19 GB
+    20,000    yes       0.8840     6,811     24.7 nodes  2.98 GB
+    50,000    yes       0.4580     36,811    4.6 nodes   18.63 GB
+  A cap that clears 0.5 only by driving mean community size toward 1 has
+  abandoned the abstraction: coarse = TRUE exists to avoid that dense cost.
+
+  rule: fraction > 0.5  =>  the cost carries no geometry
+  ABORT B: PHASE 2 DOES NOT RUN (0.9999 against the 0.50 rule)
+
+  The cost is mostly a constant.  The Sinkhorn kernel is near-constant
+  off-diagonal, so the transport distance collapses to a rescaled total
+  variation distance on clonotype frequencies -- a quantity that needs
+  no graph and no reference, and that family D already measures.
+  Pre-registered as an abort, so it is an abort.
+
+  And it is not a tuning failure.  Restricted to the connected part the
+  statistic is identically 0 by construction, so the number above is a
+  measure of how fragmented the reference is, nothing else.  Clearing
+  0.5 would need the giant component cut into > 31,842 communities
+  (mean size 5.3 nodes), against the plan's K ~ 2,000 target and
+  its stopifnot(K <= 5000).  No admissible partition clears it.
+
+  Separately, and independently of the 0.5 rule: the plan's coarse
+  recipe is infeasible here.  K cannot go below 13,190, so
+  stopifnot(K <= 5000) and the K ~ 2000 target both fail on the
+  reference's component structure, not on tuning.
+
+wrote output/Summaries/Gates/phase2_abortB_top1000.rds

@@ -1,0 +1,20 @@
+
+=== Sigdel: 189 samples, 7 depths x 20 repeats ===
+  depth    500: 188/189 retained | median ICC 0.989 | n features ICC>0.8: 10/11
+  depth  1,000: 179/189 retained | median ICC 0.994 | n features ICC>0.8: 11/11
+  depth  2,500: 173/189 retained | median ICC 0.998 | n features ICC>0.8: 11/11
+  depth  5,000: 166/189 retained | median ICC 0.999 | n features ICC>0.8: 11/11
+  depth 10,000: 161/189 retained | median ICC 0.999 | n features ICC>0.8: 11/11
+  depth 20,000: 155/189 retained | median ICC 1.000 | n features ICC>0.8: 11/11
+  depth 40,000: 139/189 retained | median ICC 1.000 | n features ICC>0.8: 11/11
+
+=== Sanders: 54 samples, 7 depths x 20 repeats ===
+  depth    500:  54/ 54 retained | median ICC 0.986 | n features ICC>0.8: 8/11
+  depth  1,000:  54/ 54 retained | median ICC 0.994 | n features ICC>0.8: 10/11
+  depth  2,500:  54/ 54 retained | median ICC 0.998 | n features ICC>0.8: 11/11
+  depth  5,000:  54/ 54 retained | median ICC 0.999 | n features ICC>0.8: 11/11
+  depth 10,000:  54/ 54 retained | median ICC 0.999 | n features ICC>0.8: 11/11
+  depth 20,000:  53/ 54 retained | median ICC 1.000 | n features ICC>0.8: 11/11
+  depth 40,000:  50/ 54 retained | median ICC 1.000 | n features ICC>0.8: 11/11
+
+wrote output/Summaries/DepthStability/family_D_depth_icc.csv

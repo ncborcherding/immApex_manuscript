@@ -1,0 +1,18 @@
+Warning messages:
+1: package ‘dplyr’ was built under R version 4.5.2 
+2: package ‘readr’ was built under R version 4.5.2 
+=== ATTACK 4: independent cohort ===
+Sanders retained: 53 patients, 20 L1 events (38%)
+
+selected on Sigdel: wmean_32, wmean_320, wmean_70, wmean_78, wmean_346, wmean_278, wmean_477
+
+4a. Sigdel-trained ESM model -> Sanders L1:
+    AUC natural 0.3136 [0.155, 0.472] | auto 0.6864 (dir '>')  <-- DIRECTION DISCREPANCY
+There were 19 warnings (use warnings() to see them)
+
+4b. Sanders-INTERNAL, same estimand:
+    C(depth+D) 0.5634 -> C(depth+D+E) 0.5425 | Delta_E -0.0209
+    (Sigdel gave +0.0743)
+
+=== ATTACK 2: templates per clonotype ===
+    with templates/clonotype in BOTH arms: C 0.5400 -> 0.6132 | Delta_E +0.0732 (was +0.0743)

@@ -1,0 +1,27 @@
+Warning messages:
+1: package ‘dplyr’ was built under R version 4.5.2 
+2: package ‘readr’ was built under R version 4.5.2 
+=== abort A: reference build, top_k 1000, threshold 0.30 ===
+union: 200,259 rows -> 181,544 unique sequences (90.7% unique)
+building the reference graph on 181,544 unique sequences ...
+Building network: 181544 unique sequences (181544 input rows)
+Network: 181544 nodes, 186674133 edges
+reference built in 40.1 min (2408 s)
+reference: 181,544 nodes, 186,674,133 edges, mean degree 2056.5
+isolated 832 (0.5%) | components 835 | giant 180,708 (99.5%)
+
+==================== ABORT A (G4) ====================
+  top_k                     1000
+  union, all 205 patients   181,544 unique sequences
+  union, 164-patient fold   147,059 unique
+  all-data build            40.1 min  <- upper bound on any fold
+  per-fold, n^2 scaled      26.3 min
+  reference                 181,544 nodes, 186,674,133 edges, mean degree 2056.5
+  giant component           180,708 (99.5%) of 835 components
+
+  rule: per-fold build > ~25 min  =>  top_k 2000 -> 1000
+  ABORT A: EXCEEDS 25 min (26.3 min per fold against the 25 min rule)
+
+wrote output/Objects/family_O_ref_alldata_top1000_t030.rds
+Warning message:
+Network has 186674133 edges (>1M). Consider decreasing threshold. 

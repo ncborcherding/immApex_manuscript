@@ -1,0 +1,53 @@
+================================================================
+TCR Network Analysis Pipeline
+================================================================
+Loading core utilities...
+Loading pipeline modules...
+  Sourcing: 01_import.R
+  Sourcing: 01b_import_sigdel.R
+  Sourcing: 02_networks.R
+  Sourcing: 03_quantify.R
+  Sourcing: 04_unify.R
+  Sourcing: 04b_unify_external.R
+  Sourcing: 05_statistics.R
+  Sourcing: 06_predictions.R
+  Sourcing: 06b_external_validation.R
+  Sourcing: 07_hla_analysis.R
+  Sourcing: 08_longitudinal.R
+  Sourcing: 09_visualizations.R
+All modules loaded.
+================================================================
+
+
+Pipeline ready. Available commands:
+  run_pipeline()           - Run the complete analysis pipeline
+  run_quick_analysis()     - Quick analysis (import -> stats -> viz)
+  list_steps()             - Show available pipeline steps
+
+Warning messages:
+1: package ‘ggplot2’ was built under R version 4.5.2 
+2: package ‘tidyr’ was built under R version 4.5.2 
+3: package ‘readr’ was built under R version 4.5.2 
+4: package ‘purrr’ was built under R version 4.5.2 
+5: package ‘dplyr’ was built under R version 4.5.2 
+6: package ‘lme4’ was built under R version 4.5.2 
+7: package ‘yaml’ was built under R version 4.5.2 
+8: package ‘future’ was built under R version 4.5.2 
+[2026-11-16 18:14:53] INFO: ══ SIGDEL VALIDATION: unify ══
+[2026-11-16 18:14:53] INFO: STEP 04b: EXTERNAL COHORT UNIFICATION (lean)
+[2026-11-16 18:14:53] INFO: ═══════════════════════════════════════════════════════
+[2026-11-16 18:14:53] INFO:   Reading 189 metric files
+[2026-11-16 18:15:06] INFO:   Collected graph metrics: 189 rows x 40 cols
+[2026-11-16 18:15:06] INFO:   Sample metadata file: sigdel_sample_metadata.csv
+[2026-11-16 18:15:06] INFO:   Sample metadata: 327 rows
+[2026-11-16 18:15:06] INFO:   Outcome (from filename group prefix):
+     
+      Stable NonStable
+  AR       0        91
+  STA     98         0
+[2026-11-16 18:15:06] INFO:   Adding within-cohort size-normalized metrics (sensitivity arm)...
+[2026-11-16 18:15:06] INFO:   Residual columns created: 23
+[2026-11-16 18:15:06] INFO:   Wrote output/Sigdel2022/Summaries/unified_graph_metrics.rds
+[2026-11-16 18:15:06] INFO: External unification complete: 189 rows x 74 cols
+[2026-11-16 18:15:06] INFO: unify done | 189 rows, 74 cols
+[2026-11-16 18:15:06] INFO: DONE

@@ -1,0 +1,9 @@
+"feature","median_coef","pct_negative","n_folds"
+"(Intercept)",-0.281285078227964,1,161
+"giant_comp_frac_resid",12.8354851732946,0,60
+"global_clust_coef_resid",6.93810125808188,0,6
+"mean_local_clust_resid",33.24522520422,0,101
+"mean_local_clust_weighted_resid",17.4727694967407,0,27
+"modularity_resid",9.35344462330596,0,160
+"n_communities_resid",0.0348174210800893,0,161
+"n_components_resid",0,0.00775193798449612,129

@@ -1,0 +1,29 @@
+Warning messages:
+1: package ‘dplyr’ was built under R version 4.5.2 
+2: package ‘readr’ was built under R version 4.5.2 
+[2026-11-17 08:03:21] INFO: Loading VDJdb reference from: data/VDJdb/vdjdb.txt
+[2026-11-17 08:03:23] INFO:   VDJdb loaded: 559 unique EBV TCRs, 1262 unique CMV TCRs (score >= 1)
+Warning message:
+Use of .data in tidyselect expressions was deprecated in tidyselect 1.2.0.
+ℹ Please use `"vdjdb.score"` instead of `.data$vdjdb.score` 
+VDJdb: 555 EBV / 1250 CMV distinct TRB CDR3
+Annotating 189 Sigdel D0 networks
+   20/189  0.4 min elapsed, ~3.5 min remaining
+   40/189  0.5 min elapsed, ~2.0 min remaining
+   60/189  2.0 min elapsed, ~4.3 min remaining
+   80/189  3.6 min elapsed, ~5.0 min remaining
+  100/189  4.7 min elapsed, ~4.2 min remaining
+  120/189  5.2 min elapsed, ~3.0 min remaining
+  140/189  5.8 min elapsed, ~2.0 min remaining
+  160/189  6.5 min elapsed, ~1.2 min remaining
+  180/189  7.5 min elapsed, ~0.4 min remaining
+  189/189  7.6 min elapsed, ~0.0 min remaining
+
+written -> output/Sigdel2022/Summaries/family_V_viral.csv
+
+--- Family V summary ---
+  EBV_viral_fraction         non-NA 189/189  distinct  172  median 2.590e-04
+  CMV_viral_fraction         non-NA 189/189  distinct  179  median 5.757e-04
+  EBV_viral_connectivity     non-NA 189/189  distinct   93  median 2.105e-02
+  CMV_viral_connectivity     non-NA 189/189  distinct  134  median 1.994e-02
+  mix_viral_viral            non-NA 189/189  distinct  166  median 9.623e-06

@@ -78,14 +78,213 @@ network:
   distance_threshold: 0.3
   filter_v_gene: TRUE
   distance_normalization: "length"
-  community_resolution: 1.0
+  # 2.0, NOT 1.0. This is the value the primary cohort's bootstrap optimization
+  # selected (output/Objects/Metrics/louvain_resolution_optimization.rds:
+  # optimal_resolution = 2.0, 50 bootstraps over 30 graphs). Quantifying this
+  # cohort at 1.0 would make modularity and n_communities incomparable with the
+  # primary cohort, and nothing in the output would reveal it.
+  #
+  # Caveat worth stating in the methods: the stability landscape is essentially
+  # flat (mean NMI 0.986-0.991 across candidates 0.5-2.0), so 2.0 is matched for
+  # comparability, not because it is meaningfully optimal.
+  community_resolution: 2.0
   min_network_nodes: 10
 
   # Disabled for this cohort: resolution optimization is bootstrapped per-cohort
   # and would introduce a parameter difference against the primary networks.
-  # The primary cohort's selected resolution should be applied instead.
+  # The primary cohort's selected resolution is hard-set above instead.
   resolution_optimization:
     enabled: FALSE
+
+# ------------------------------------------------------------------------------
+# QUANTIFICATION PARAMETERS
+# Mirror of config/config.yml -> quantification. These currently coincide with
+# the code defaults in 03_quantify.R, but load_config() does NO merging between
+# configs, so relying on that agreement is luck. Stated explicitly.
+# ------------------------------------------------------------------------------
+quantification:
+  skip_expensive: TRUE
+  max_nodes_for_efficiency: 500
+  max_nodes_for_paths: 5000
+  use_edge_weights: TRUE
+
+  # External-cohort only. Nothing in either validation arm uses node-level
+  # metrics, and accumulating them for this cohort would hold ~16.5M rows with
+  # CDR3 character keys in memory for the whole loop.
+  collect_node_metrics: FALSE
+
+  # External-cohort only. Quantify the D0 stratum only (189 networks).
+  # The 39 AR follow-ups are confounded with prep/assay version and the 50
+  # at-rejection draws have no counterpart in the Sanders design, so neither is
+  # usable as a between-group contrast. Set to "\\.rds$" to quantify all 327.
+  include_pattern: "_D0_Network\\.rds$"
+
+# ------------------------------------------------------------------------------
+# SIZE NORMALIZATION
+# Mirror of config/config.yml -> size_normalization. This block is REQUIRED.
+#
+# The built-in default list in 04_unify.R omits mean_kcore and mean_strength,
+# two of the four features in the locked primary-cohort model, so without this
+# block the external validation would silently lack mean_kcore_resid and
+# mean_strength_resid. gam_knots would also fall back to 5 against the primary
+# cohort's 10, giving a different spline basis and therefore different residuals.
+# ------------------------------------------------------------------------------
+size_normalization:
+  enabled: TRUE
+  size_column: "n_nodes"
+  log_transform: TRUE
+  always_include_covariate: TRUE
+  residualization_method: "auto"
+  gam_knots: 10
+  generate_diagnostics: FALSE
+
+  # Same list as the primary cohort. Metrics absent from this cohort (the DRTC
+  # columns) are dropped by the intersect() in add_size_normalized_metrics(),
+  # and metrics with fewer than 10 non-NA values (the path metrics, skipped for
+  # every network above max_nodes_for_paths) are skipped there too.
+  metrics_to_normalize:
+    - density
+    - mean_degree
+    - sd_degree
+    - modularity
+    - n_communities
+    - n_components
+    - giant_comp_frac
+    - global_clust_coef
+    - mean_local_clust
+    - mean_local_clust_weighted
+    - mean_betweenness
+    - max_betweenness
+    - betweenness_centralization
+    - global_efficiency
+    - max_kcore
+    - mean_kcore
+    - frac_in_max_core
+    - avg_path_length
+    - diameter
+    - degree_variance
+    - degree_cv
+    - degree_entropy
+    - mean_strength
+    - sd_strength
+    - mean_edge_weight
+    - strength_variance
+    - strength_cv
+
+# ------------------------------------------------------------------------------
+# MODELING
+# Only the keys the external validation actually reads. Feature selection in
+# select_features_in_fold() uses max_na_fraction; everything else is primary-
+# cohort only.
+# ------------------------------------------------------------------------------
+modeling:
+  max_na_fraction: 0.30
+  min_features: 3
+  seed: 42
+
+# ------------------------------------------------------------------------------
+# FROZEN ANALYSIS SPECIFICATION
+# Locked 2026-11-17, commit ae1ff25, before any Family D or Family V feature
+# was computed. Nothing in this block may be changed after the primary
+# increment is run. Every analysis enumerated here gets exactly one row in
+# output/Sigdel2022/Summaries/model_ledger.csv.
+# ------------------------------------------------------------------------------
+frozen_spec:
+  locked_date: "2026-11-17"
+  locked_commit: "ae1ff25"
+
+  holdout:
+    seed: 20261117
+    fraction: 0.20
+    stratify_on: "outcome"
+    manifest: "output/Sigdel2022/Summaries/holdout_manifest.csv"
+    n_holdout: 38          # 18 AR / 20 STA
+    n_working: 151         # 73 AR / 78 STA
+    # Descriptive sign check only. At true AUC 0.60, Hanley-McNeil gives
+    # SE ~0.093 and a one-sided critical value of 0.656: 86% chance of landing
+    # above 0.5, but only 27% power for a formal test at alpha 0.05.
+    role: "descriptive_sign_check"
+
+  cohort_scope:
+    size_floor: 0          # floor DROPPED. It was swept over c(0,1000,5000,7660)
+                           # and drops 21/91 AR vs 7/98 STA, Fisher p = 0.0035.
+                           # A bare n_nodes < 7660 indicator scores AUC 0.580.
+    timepoint: 0
+    prep: "standard"
+
+  model:
+    algorithm: "elastic_net"
+    alpha: 0.5
+    lambda_rule: "lambda.1se"
+    max_features: 7        # EPV 10 on 73 working-set events. NOT swept.
+    forced_unpenalized: ["log_n_nodes", "log_n_edges"]
+
+  resampling:
+    scheme: "repeated_stratified_kfold"
+    k: 5
+    reps: 20
+    seed: 42
+    direction: "<"         # pROC direction pinned. "auto" is forbidden.
+
+  inference:
+    n_permutations: 10000
+    permute_outside_preprocessing: TRUE
+    n_bootstrap: 500
+    bootstrap_fold_keyed: TRUE
+    one_sided: TRUE
+
+  families:
+    T:
+      label: "topology"
+      alpha: 0.05          # full one-sided alpha for the single primary Delta
+      source: "output/Sigdel2022/Summaries/ExternalValidation/external_candidate_features.txt"
+      refit_resid_in_fold: TRUE   # stored *_resid columns are NOT model inputs
+    D:
+      label: "diversity_clonality"
+      alpha: 0.025         # Bonferroni 0.05/2
+      role: "prespecified_control"
+      features: ["hill_q0","hill_q1","hill_q2","hill_qinf","simpson_clonality",
+                 "shannon_clonality","gini","d50","top10_cum_freq",
+                 "cdr3_len_mean","cdr3_len_sd"]
+    V:
+      label: "viral"
+      alpha: 0.025         # Bonferroni 0.05/2
+      features: ["EBV_viral_fraction","CMV_viral_fraction",
+                 "EBV_viral_connectivity","CMV_viral_connectivity",
+                 "mix_viral_viral"]
+      # assortativity_viral and mix_viral_nonv are all-NA even in Sanders.
+
+  primary:
+    estimand: "delta_auc"
+    definition: "C(depth + D + T) - C(depth + D)"
+    falsification_threshold: 0.04
+    falsification_p: 0.05
+    expected_range: [0.00, 0.05]
+    # One-sided power = Phi(Delta/SE - 1.645) with SE ~0.058 at n=151:
+    # ~17% at Delta=0.04, ~47% at Delta=0.09. n ~1250 needed for 80% at 0.05.
+    power_at_threshold: 0.17
+
+  disqualifiers:
+    - "any family CV AUC <= 0.50 fails regardless of permutation p"
+    - "sign disagreement between derivation and validation under one pinned direction"
+    - "any pROC direction='auto' or persisted 1-p flip anywhere in the pipeline"
+    - "Family D must reproduce Sigdel Table 2 D0 Simpson clonality non-separation"
+
+# ------------------------------------------------------------------------------
+# VIRAL SPECIFICITY ANALYSIS (VDJdb)
+# Mirrors config.yml:749. The Sigdel unified table currently carries these 7
+# columns as placeholders: EBV/CMV_viral_fraction are constant 0 across all 189
+# rows and the other five are entirely NA, because 01b_import_sigdel.R omits the
+# viral_labels key so the annotation functions early-return.
+# ------------------------------------------------------------------------------
+viral:
+  enabled: TRUE
+  vdjdb_path: "data/VDJdb/vdjdb.txt"
+  vdjdb_min_score: 1
+  antigens: ["EBV", "CMV", "HCMV"]
+  gene: "TRB"
+  status_method: "logistic"
+  generate_figures: FALSE
 
 # ------------------------------------------------------------------------------
 # LOGGING

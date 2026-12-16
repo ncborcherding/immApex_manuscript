@@ -1,0 +1,33 @@
+Warning messages:
+1: package ‘dplyr’ was built under R version 4.5.2 
+2: package ‘readr’ was built under R version 4.5.2 
+3: package ‘yaml’ was built under R version 4.5.2 
+units: Sanders 54, Sigdel working 151 (holdout excluded)
+
+=== family K3: CDR3 3-mer composition, anchors trimmed ===
+  205 rows x 7995 features
+  [K3/cohort] n=205 (151/54), p=7995 | point estimate ...
+     AUC 0.4973 [0.488, 0.662] | permutation null (50 x 5 reps) ...
+     per-feature screen ...
+  -> AUC 0.4973 [0.488,0.662] p=0.0392 | top feature SNY 0.744 (p=0.0005) | FAIL (target PASS) *** MISMATCH ***
+Error in `bind_rows()`:
+! Can't combine `..1$timestamp` <datetime<UTC>> and `..2$timestamp` <character>.
+Backtrace:
+     ▆
+  1. ├─dplyr::bind_rows(...)
+  2. │ └─vctrs::vec_rbind(!!!dots, .names_to = .id, .error_call = current_env())
+  3. ├─vctrs (local) `<fn>`()
+  4. │ └─vctrs::vec_default_ptype2(...)
+  5. │   └─vctrs:::vec_ptype2_df_fallback(...)
+  6. │     └─vctrs:::vec_ptype2_params(...)
+  7. │       └─vctrs:::vec_ptype2_opts(...)
+  8. └─vctrs (local) `<fn>`()
+  9.   └─vctrs::vec_default_ptype2(...)
+ 10.     ├─base::withRestarts(...)
+ 11.     │ └─base (local) withOneRestart(expr, restarts[[1L]])
+ 12.     │   └─base (local) doWithOneRestart(return(expr), restart)
+ 13.     └─vctrs::stop_incompatible_type(...)
+ 14.       └─vctrs:::stop_incompatible(...)
+ 15.         └─vctrs:::stop_vctrs(...)
+ 16.           └─rlang::abort(message, class = c(class, "vctrs_error"), ..., call = call)
+Execution halted

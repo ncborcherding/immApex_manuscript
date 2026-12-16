@@ -1,0 +1,22 @@
+Warning messages:
+1: package ‘dplyr’ was built under R version 4.5.2 
+2: package ‘tidyr’ was built under R version 4.5.2 
+3: package ‘purrr’ was built under R version 4.5.2 
+4: package ‘yaml’ was built under R version 4.5.2 
+[2026-11-18 09:35:42] INFO: STEP 03: NETWORK QUANTIFICATION
+[2026-11-18 09:35:42] INFO: ═══════════════════════════════════════════════════════
+[2026-11-18 09:35:42] INFO: Found 297 networks to quantify (pattern: \.rds$)
+[2026-11-18 09:35:42] INFO:   skip_expensive=TRUE, use_weights=TRUE, collect_node_metrics=TRUE
+[2026-11-18 09:35:42] INFO:   Running Louvain resolution optimization...
+[2026-11-18 09:38:15] INFO:   Resolution optimization: testing 6 resolutions on 30 networks (50 bootstraps each)
+[2026-11-18 11:04:41] INFO:     Resolution 0.50: mean NMI = 0.9862 (sd = 0.0138), mean communities = 128.8
+[2026-11-18 12:27:59] INFO:     Resolution 0.75: mean NMI = 0.9882 (sd = 0.0088), mean communities = 134.1
+[2026-11-18 13:49:01] INFO:     Resolution 1.00: mean NMI = 0.9896 (sd = 0.0062), mean communities = 138.6
+[2026-11-18 15:12:46] INFO:     Resolution 1.25: mean NMI = 0.9908 (sd = 0.0050), mean communities = 142.4
+[2026-11-18 16:31:56] INFO:     Resolution 1.50: mean NMI = 0.9906 (sd = 0.0047), mean communities = 146.6
+[2026-11-18 17:51:49] INFO:     Resolution 2.00: mean NMI = 0.9910 (sd = 0.0046), mean communities = 152.7
+[2026-11-18 17:51:49] INFO:   Optimal resolution: 2.00 (mean NMI = 0.9910)
+[2026-11-19 03:31:20] INFO: Saved combined node metrics: 13189327 nodes across 297 networks
+[2026-11-19 03:31:20] INFO: Quantification complete: 297 processed, 0 skipped
+
+run_quantify finished in 1075.6 min

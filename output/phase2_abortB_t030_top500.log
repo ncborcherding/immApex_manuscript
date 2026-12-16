@@ -1,0 +1,69 @@
+Warning messages:
+1: package ‘dplyr’ was built under R version 4.5.2 
+2: package ‘readr’ was built under R version 4.5.2 
+=== abort B: coarse cost geometry, 93,726-node reference ===
+reference built in 10.8 min, 56,725,896 edges, 605 components
+components 605 | giant 93,120 (99.4%) | n_other floor 604 | limit 1,250
+component-count form of abort B: FEASIBLE, searching for r*
+  res 1e-05      K 609       (91 s)
+    K_giant 5        n_other 604      m 0.0083  (m below the margin)
+  res 0.0001     K 1,714     (82 s)
+    K_giant 1,110    n_other 604      m 1.8377  (m below the margin)
+  res 0.001      K 3,316     (78 s)
+    K_giant 2,712    n_other 604      m 4.4901  <- COMPLIES
+  res 0.000316228 K 2,895     (84 s)
+    K_giant 2,291    n_other 604      m 3.7930  <- COMPLIES
+  res 0.000177828 K 2,225     (92 s)
+    K_giant 1,621    n_other 604      m 2.6838  (m below the margin)
+  res 0.000237137 K 2,616     (85 s)
+    K_giant 2,012    n_other 604      m 3.3311  <- COMPLIES
+  res 0.000205353 K 2,439     (76 s)
+    K_giant 1,835    n_other 604      m 3.0381  <- COMPLIES
+  res 0.000191095 K 2,360     (90 s)
+    K_giant 1,756    n_other 604      m 2.9073  (m below the margin)
+  res 0.000198096 K 2,357     (81 s)
+    K_giant 1,753    n_other 604      m 2.9023  (m below the margin)
+compliant r* found: m 3.0381 >= 3.00 and K 2,439 <= 5,000
+r* = 0.000205353  ->  K = 2,439  (K_giant 1,835, n_other 604, m 3.04, 9 probes)
+community size: min 1  median 1  max 65,264  | singletons 2,297
+coarse graph: 605 components, giant 1,835, 1,949 inter-community edges
+materialising the dense coarse cost at K = 2,439 ...
+coarse cost in 34 s
+
+==================== ABORT B (G5) ====================
+  reference         93,726 nodes, 56,725,896 edges, threshold 0.30, top_k 500
+  isolated nodes    602 (0.6%) | fine components 605
+  K floor           605  (one community per component, any r)
+  r*                0.000205353  ->  K = 2,439
+  rule              K_giant >= 3.0 x n_other, K <= 5,000
+  m reached         3.0381  (K_giant 1,835 / n_other 604)  <- complies
+  component form    n_other floor 604 vs limit 1,250 -> FEASIBLE
+  mean comm size    50.7 nodes in the giant
+  closed form check 1 - m^2/(m+1)^2 = 0.4340 vs measured 0.4339
+  coarse components 605 (giant 1,835 of 2,439 communities)
+  verification      CONFIRMED (2,580,892 far entries, both routes agree)
+  finite distances  min 0.000  median 2.000  max 3.000 | far 6.000
+  epsilon floor     max(C)/700 = 0.0086
+
+  mean(C == 2*max(finite))        0.4339   <- the pre-registered stat
+  same, off-diagonal only         0.4340
+  closed form                     1 - sum_c K_c^2 / K^2, and
+    coarse components == fine components   CONFIRMED (the bijection holds)
+    communities in the giant component     1,835
+    communities elsewhere (one per island) 604
+    to clear 0.5 the giant would need      > 1,459 communities
+    giant component holds                  93,120 nodes
+    => mean community size needed          63.8 nodes
+
+  best frac_far any admissible partition reaches, by cap on K:
+    K cap     feasible  best frac  K_giant   mean size   dense cost
+    5,000     yes       0.2270     4,396     21.2 nodes  0.19 GB
+    20,000    yes       0.0595     19,396    4.8 nodes   2.98 GB
+    50,000    yes       0.0240     49,396    1.9 nodes   18.63 GB
+  A cap that clears 0.5 only by driving mean community size toward 1 has
+  abandoned the abstraction: coarse = TRUE exists to avoid that dense cost.
+
+  rule: fraction > 0.5  =>  the cost carries no geometry
+  ABORT B: CLEAR (frac_far 0.4339 against the 0.50 rule)
+
+wrote output/Summaries/Gates/phase2_abortB_top500_t030.rds
