@@ -1,0 +1,17 @@
+key,expected,actual,delta,tol,status,ok
+aimc_cells,10,10,0,0,match,TRUE
+aimc_median_dbeta_s42,0.1465,0.146519151153864,1.91511538639999e-05,0.002,match,TRUE
+aimc_p_s42,0.0234,0.0234375,3.74999999999993e-05,5e-04,match,TRUE
+aimc_patients,7,7,0,0,match,TRUE
+aimc_seeds_passing,0,0,0,0,match,TRUE
+g4_auc_depth_3mo,0.982,0.982142857142857,0.000142857142857,0.002,match,TRUE
+g4_auc_network_3mo,0.589,0.589285714285714,0.000285714285714001,0.002,match,TRUE
+g4_best_q_adjusted,0.0238,0.0238387113312183,3.87113312182996e-05,0.002,match,TRUE
+g4_hits_adjusted,1,1,0,0,match,TRUE
+g4_libraries,129,129,0,0,match,TRUE
+gate1_best_q,0.849,0.849074148843156,7.4148843155486e-05,0.002,match,TRUE
+gate1_cells,73,73,0,0,match,TRUE
+gate1_max_delta_auc,0.016,0.0163436037697604,0.000343603769760354,0.002,match,TRUE
+gate1_n_p01,0,0,0,0,match,TRUE
+map_fixed_degree_cv,0.472,0.471733834530748,-0.000266165469251845,0.005,match,TRUE
+map_theta_r2,0.822,0.82195685430001,-4.3145699989644e-05,0.005,match,TRUE
